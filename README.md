@@ -320,7 +320,7 @@ and run as usual.
 | `SDE_SERVER`, `SDE_PORT`, `PORTAL`, `TIMEOUT_MS`, `REPORT_DIR`, `HTML_FILE` | `None`, `1433`, `None`, `4000`, `None`, `None` | What a run uses when the matching flag is not given. A flag always wins. |
 | Thresholds | as listed in the file | Memory, disk, cache, latency, event window, share listing and `.aprx` bounds. |
 | `OPEN_HTML` | `True` | Open the HTML report in the default browser after writing it. `False` never opens it. |
-| `HTML_ORG_NAME` | `New York City Emergency Management` | The line above the title of the HTML report. `""` prints none. |
+| `HTML_ORG_NAME` | `""` | The line above the title of the HTML report. `""` prints none. |
 | `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. |
 
 A check turned off is still in both reports, as Skipped with "turned off in CHECKS_ENABLED". A
