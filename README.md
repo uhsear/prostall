@@ -2,13 +2,13 @@
 
 Diagnose why ArcGIS Pro is slow on this workstation, and never report a finding the machine did
 not produce. Read-only by default: nothing changes, and no host is contacted unless you name it.
-Two flags write: `--report` creates two new files in a folder you name, and `--apply` runs two
-gated fixes. The one read that crosses the network unasked is a project folder that already lives
+Three flags write: `--report` creates three new files in a folder you name, `--html` writes one web
+page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click. The one read that crosses the network unasked is a project folder that already lives
 on a share, as Pro does when it opens the project.
 
 An editor tells you Pro takes five minutes to open, that it hangs for two or three minutes in the
-middle of an edit, and that sometimes the work she saved before the hang is gone afterwards. There
-is no error message. There is no crash dump, because she ended the hang with Task Manager and that
+middle of an edit, and that sometimes the work they saved before the hang is gone afterwards. There
+is no error message. There is no crash dump, because they ended the hang with Task Manager and that
 writes no dump at all.
 
 So you run a diagnostic. It prints a red line at the top of the report, under "act on these first",
@@ -168,7 +168,7 @@ the tool end to end on the machine running this, read-only
 PASS  a real run exits 0, 1, 2 or 3, whatever this machine turns out to be
 PASS  a plain run applies nothing to the machine it is run on  <-- pinned defect
 PASS  and not one record of a real run pairs a verdict with text saying it measured nothing  <-- pinned defect
-PASS  --report writes exactly two files, and creates the directory
+PASS  --report writes exactly three files, and creates the directory
 ----------------------------------------------------------------------
 a verdict needs a measurement: the first review round
 PASS  --ap is a usage error, exit 64 and never the lost-edits code 2  <-- pinned defect
@@ -193,7 +193,7 @@ PASS  a false check, a missing exception, a wrong exception and an accepted argu
 PASS  not one of those four counted as a pass
 PASS  and every one of them printed a line the operator can see
 ----------------------------------------------------------------------
-629 assertions, 0 failed
+674 assertions, 0 failed
 ```
 
 ## Requirements
@@ -255,6 +255,22 @@ report, from the editor's own session, and says which of them it could not read.
 
 Run it in the editor's own session, without elevation, while Pro is closed.
 
+The simplest way is to double-click **`prostall.bat`**, kept in the same folder as `prostall.py`.
+It:
+
+- finds a Python: ArcGIS Pro's own first, which is on every machine with Pro, then the `py`
+  launcher, then `python`;
+- runs the check with `--report "%LOCALAPPDATA%\prostall\reports"`;
+- opens the web page;
+- ends with a one-line result and waits for a key, so the window does not close on you.
+
+It never runs `--apply`. To add options to every run, such as `--sde-server`, set
+`PROSTALL_ARGS` at the top of the file; to send the reports elsewhere, change `REPORT_DIR` there.
+Options typed after it on a command line are passed through, for example
+`prostall.bat --no-open`.
+
+From a command prompt:
+
 ```
 python prostall.py
 ```
@@ -273,9 +289,11 @@ That adds two bounded TCP probes and writes the report as text and as JSON.
 | Flag | Default | What it does |
 |---|---|---|
 | `--self-test` | off | Run the offline assertions and exit. Wins over every other flag. |
-| `--verbose` | off | Print the expected text and the evidence lines as well. |
+| `--verbose` | off | Print the evidence, expected values and details for every check, not only the ones that need action. |
 | `--json` | off | Print the report as JSON on stdout instead of the console form. Stdout is that one document and nothing else, also with `--report`. |
-| `--report DIR` | none | Write the text and JSON reports into this directory, creating it. This is the one write besides `--apply`. Without it nothing is written. |
+| `--report DIR` | none | Write the text, JSON and HTML reports into this directory, creating it. Without it, or `--html`, nothing is written. |
+| `--html FILE` | none | Write the report as one web page to this file, creating its folder, and open it in the browser. See [The HTML report](#the-html-report). |
+| `--no-open` | off | Write the HTML report but do not open it. |
 | `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. A URL, a path or a space in the value is refused with exit 64. |
 | `--sde-port PORT` | `1433` | Port for that probe. |
 | `--portal HOST` | none | TCP-probe this portal host on 443. Without it the probe is skipped. Refused like `--sde-server`. |
@@ -289,9 +307,36 @@ There is no password option and no connection string. Nothing here signs in to a
 `.sde` connection file is recorded by path and never opened, because those files can carry a saved
 credential.
 
+## Configuration
+
+The block at the top of `prostall.py` holds everything an operator is expected to change. Edit it
+and run as usual.
+
+| Setting | Shipped value | What it does |
+|---|---|---|
+| `CHECKS_ENABLED` | every check `True` | One entry per check id. `False` turns that check off. |
+| `ALLOW_APPLY` | `True` | `False` refuses `--apply` with exit 64, so that copy can never change the machine. |
+| `FIXES_ENABLED` | both `True` | `False` turns off one fix: `AP-01` (cache aside) or `AP-02` (GPU preference). |
+| `SDE_SERVER`, `SDE_PORT`, `PORTAL`, `TIMEOUT_MS`, `REPORT_DIR`, `HTML_FILE` | `None`, `1433`, `None`, `4000`, `None`, `None` | What a run uses when the matching flag is not given. A flag always wins. |
+| Thresholds | as listed in the file | Memory, disk, cache, latency, event window, share listing and `.aprx` bounds. |
+| `OPEN_HTML` | `True` | Open the HTML report in the default browser after writing it. `False` never opens it. |
+| `HTML_ORG_NAME` | `New York City Emergency Management` | The line above the title of the HTML report. `""` prints none. |
+| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. |
+
+A check turned off is still in both reports, as Skipped with "turned off in CHECKS_ENABLED". A
+check that vanished would read as one that passed. A fix whose check is off is refused, even under
+`--apply`. An id in either table that no check or fix owns, or a value that is not `True` or
+`False`, stops the run with exit 64, so a typo cannot leave a check running that you meant to turn
+off.
+
+Nothing in the block arms `--apply`; it stays a command-line flag. The self-test pins the safe
+defaults, so setting `SDE_SERVER`, `PORTAL`, `REPORT_DIR` or `HTML_FILE` there turns those assertions red
+on purpose: a plain run would then send a packet or write a file. Changing a threshold can also
+fail the assertions that pin a verdict at the shipped value.
+
 ## What it checks
 
-Twenty-eight checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -331,12 +376,30 @@ silent edit loss outranks every performance finding.
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
 | PF-27 | Symbology that does not refresh after a field calculation. |
+| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a build-up of geoprocessing XML log files. The `g*.cache` files themselves are listed, not graded. |
+| PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
+| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
+| PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
 recovery lead for the lost work into the performance section and out of the act-first list.
 
 ### How the newer checks stay honest
+
+- **PF-30, geoprocessing cache.** Python variables are read from the registry (the user and
+  machine environment), not from prostall's own process, because the launcher that started
+  prostall may set Python variables of its own. A clone's release is read from its `conda-meta`
+  record names (`arcpy-3.2.0-....json`), without starting its Python. An old clone Pro is not using
+  is listed and not graded. If which environment Pro uses cannot be read, an old clone makes the
+  check `Info`, not a verdict either way. A third-party package or add-in that breaks the cache
+  build cannot be told apart from a working one by reading files, so the fix names it and the
+  check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure.
+- **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a
+  second installed version. With no supported driver, the check is `Info` unless a host was given
+  on the SQL Server port, because the geodatabase may not be SQL Server at all.
+- **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
+  allowance is this tool's.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -378,13 +441,15 @@ findings a workstation had no way to produce.
 
 ## The five statuses
 
-| Status | Means |
-|---|---|
-| `Pass` | Measured, and it is what it should be. |
-| `Warn` | Measured, and it is a contributing cause. |
-| `Fail` | Measured, and it is a cause. |
-| `Info` | Read, and it decides nothing. |
-| `Skipped` | Not read at all. The probe threw, produced nothing, or was never asked to run. |
+| Status | Console label | Means |
+|---|---|---|
+| `Pass` | `OK` | Measured, and it is what it should be. |
+| `Warn` | `WARNING` | Measured, and it is a contributing cause. |
+| `Fail` | `PROBLEM` | Measured, and it is a cause. |
+| `Info` | `INFO` | Read, and it decides nothing. |
+| `Skipped` | `NOT CHECKED` | Not read at all. The probe threw, produced nothing, was turned off, or was never asked to run. |
+
+The JSON report keeps the five status names; the labels are only how the console prints them.
 
 `Pass`, `Warn` and `Fail` are verdicts. `Info` and `Skipped` are not, and the difference is
 enforced rather than documented:
@@ -408,7 +473,7 @@ enforced rather than documented:
 | 1 | Performance findings, none of them bearing on lost edits. |
 | 2 | At least one finding bearing on lost edits. |
 | 3 | No finding, and nothing was determined either. |
-| 64 | A usage error, or `--report` could not write its files. |
+| 64 | A usage error, or `--report` or `--html` could not write its files. |
 
 Code 3 exists because a wrapper reads the exit code and never sees the note on stderr. A run that
 could read nothing, such as PowerShell blocked or a host that is not Windows, has no finding, and
@@ -444,12 +509,45 @@ nobody will run twice.
 
 ## Output
 
-The console report lists the data-loss block, then the performance block, then a tally, then the
-findings to act on first. `--report` writes the same thing as text, plus a JSON document beside it:
+The console report has three parts. Every check prints its status and one plain sentence saying
+what it found. A `PROBLEM` or `WARNING` also says why it matters, lists the evidence, and points at
+its step in the to-do list. `OK`, `INFO` and `NOT CHECKED` print just the sentence; `--verbose`
+prints the evidence for those too.
+
+```
+== RISKS TO SAVED EDITS =======================================================
+
+PROBLEM      Where projects are stored  [DL-05]
+             1 of 1 recent project(s) are stored on a network drive or in
+             OneDrive, not on this computer.
+             Why it matters: Pro reads and writes many small files while you
+             work. Over a network or a sync folder this makes projects slow to
+             open, causes freezes, and a save that times out can lose edits.
+             What to do: see step 1 below.
+             Found:
+               ONEDRIVE 2026-09-16 20:59  C:\Users\editor\OneDrive - Example\Documents\...
+
+OK           Account being checked  [DL-00]
+             prostall ran as editor, and no other account on this computer has
+             ArcGIS Pro data.
+```
+
+The last part, `WHAT TO DO NEXT`, is a numbered to-do list: the steps that bear on lost edits come
+first, then the ones that affect speed. After the list come:
+
+- the changes `--apply` can make;
+- any automatic fix that was held back, and the check that held it;
+- what `--apply` changed, with the command to undo each change;
+- the checks that could not be completed, each with how to check it by hand.
+
+When almost nothing could be measured, the report says it cannot tell whether anything needs
+fixing, rather than calling the machine fine.
+
+`--report` writes the same thing as text, an HTML page (below), and a JSON document:
 
 ```json
 {
- "prostall": 1,
+ "prostall": 2,
  "taken": "2026-09-17 20:59",
  "user": "editor",
  "elevated": false,
@@ -460,14 +558,15 @@ findings to act on first. `--report` writes the same thing as text, plus a JSON 
  "notes": ["would apply [AP-01] Rename the ESRI local cache folder aside so Pro rebuilds it.",
            "skip [AP-02] PF-11 is already healthy (Pass)"],
  "checks": [{"id": "DL-06", "category": "Storage", "status": "Fail", "dataloss": true,
-             "title": "Documents redirected into OneDrive (Known Folder Move)",
+             "title": "Documents folder synced by OneDrive",
+             "result": "The Documents folder has been moved into OneDrive, ...",
              "observed": "...", "expected": "...", "impact": "...", "fix": "...",
-             "autofixable": false, "detail": ""}]
+             "autofixable": false, "measured": true, "detail": ""}]
 }
 ```
 
-With `--json` and `--report` together, stdout stays one JSON document and the three `report :`
-lines go to stderr.
+Report format 2 added `result` and `measured` to every check. With `--json` and `--report`
+together, stdout stays one JSON document and the `report :` lines go to stderr.
 
 Diff that JSON against a workstation that is known to be fast. That is the fastest way to find what
 is different about this one, and it is why every timestamp in the report is UTC: two machines in
@@ -476,10 +575,71 @@ different time zones would otherwise disagree on every dated line.
 A check-only run still evaluates the fix gates and prints what it would have done. `applied` is
 empty unless `--apply` was given, and the self-test asserts that across a whole run.
 
+### The HTML report
+
+`--html FILE` (and `--report`) writes the same report as one web page, styled after the NYCEM
+brand guide: NYCEM Blue header, Electric Blue headings, Sky Blue accents, the program colours for
+the status badges, and Aptos type (Owners when it is installed). It is a single file with nothing
+fetched from the internet, so it opens the same on a locked-down workstation as in an email.
+
+Once the page is written it opens in your default browser. With both `--html` and `--report`,
+only the `--html` page opens. `--no-open`, or `OPEN_HTML = False` in the configuration block, turns
+this off. A plain run writes no page, so it opens nothing. Off Windows it opens only when there
+is a desktop session, so it never starts a text browser in your terminal. If the page cannot be
+opened, the run says so and carries on.
+
+It has the same checks in the same order as the text report, with the evidence folded under
+each card. In "What to do next", each step also has:
+
+- **Folders involved**: every folder or file path the check found, with a **Copy path** button and
+  an **Open folder** link. A long list of files is shown as the folders that hold them.
+- **Scripts that can help**: short PowerShell scripts for the cleanup the step describes, each with
+  a **Copy script** button. prostall never runs them; you paste them into PowerShell yourself.
+
+| Step | Script | Changes anything? |
+|---|---|---|
+| Leftover session folders (PF-07) | List the session folders with size and project count | No |
+| Leftover session folders (PF-07) | Recycle session folders older than 7 days | Previews first; `$Preview = $false` sends them to the Recycle Bin. Keeps any folder with a project file and any the report flagged |
+| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo |
+| ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
+| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop | Only writes the CSV |
+| Online-only OneDrive files (DL-07) | "Always keep on this device" for the project folder | Downloads the files |
+| Power plan (PF-15) | Switch to High performance | Yes, and prints the command to switch back |
+| Free disk space (PF-13) | List the biggest folders in the profile; open Storage Sense | No |
+| Graphics card (PF-11) | Open Windows graphics settings | No |
+| Geoprocessing cache (PF-30) | Remove the Python variables from your account | Yes, and prints each old value to put back |
+| Geoprocessing cache (PF-30) | Switch Pro back to `arcgispro-py3` with `proswap` | Yes; the old clone is left in place |
+| Geoprocessing cache (PF-30) | Clear the geoprocessing cache files; move the log files aside | Moves them aside and prints the undo |
+| Database drivers (PF-31) | Turn off ODBC tracing for your account; list the SQL Server drivers | The first does, and prints the undo |
+| Name lookup (PF-32) | Time the lookup three times and show the DNS servers | No |
+| Add-ins (PF-33) | List the add-in folders; clear the add-in cache | The second moves it aside and prints the undo |
+
+After the steps, every report, a healthy one included, has an **Optional clean-up** section. A
+cache can slow Pro down while every measurement reads healthy, so these are offered whatever the
+checks found. They are listed lightest first, and any or all of them can be run with Pro closed:
+
+| Script | What it moves aside |
+|---|---|
+| Clear the geoprocessing cache files | Only the `g*.cache` files in the local cache, into a dated folder beside it |
+| Move the whole local cache aside | The local cache folder (map, tile and geoprocessing caches) |
+| Rebuild the search index | `%LOCALAPPDATA%\ESRI\Index` |
+| Clear the add-in cache | `%LOCALAPPDATA%\ESRI\ArcGISPro\AssemblyCache` |
+| Move the geoprocessing log files aside | `%APPDATA%\ESRI\ArcGISPro\ArcToolbox\History` |
+| Do all of the above at once | All four folders, in one paste |
+| Reset ArcGIS Pro's settings (soft reset) | Esri's soft reset: the `ArcGISPro*` folders under `%LOCALAPPDATA%\ESRI`, `%APPDATA%\ESRI\ArcGISPro`, and the `HKCU\Software\ESRI\ArcGISPro` key after a `.reg` backup on the Desktop. Previews first; `$Preview = $false` resets. Favorites, recent projects, sign-in and options go back to defaults |
+
+Pro rebuilds every one of these on its next start, so that first start is slower than usual.
+
+No script deletes a file outright. Each multi-line script is one `& { }` block, so when a guard
+stops it (for example because ArcGIS Pro is still open), the whole paste stops. A script that moves
+or recycles Pro's files checks that Pro is closed first.
+
 ## Limits
 
 - It reads a workstation. It does not read a server. Nothing here opens a geodatabase, runs a
   query, or signs in to a portal, and the two network probes are TCP connects that send nothing.
+  With `--sde-server`, PF-32 also times the name lookup for that host, which asks the DNS server and
+  sends nothing to the host.
 - Off Windows almost every check reports `Info` or `Skipped`, and the run exits 3. That is correct
   behaviour and not a port: an unreadable registry is not an absent value, and the tool says so rather than guessing.
 - Several readings need Pro's own configuration. Run it in the editor's session. DL-00 exists to
@@ -544,10 +704,18 @@ empty unless `--apply` was given, and the self-test asserts that across a whole 
   `wevtutil` output is decoded as UTF-8 with replacement characters, so a non-ASCII event field can
   be garbled.
 - A character that the console code page cannot hold prints as a `\uXXXX` escape when output is
-  redirected. The `--report` files and `--json` are encoded for you and are not affected.
+  redirected. The `--report`, `--html` and `--json` output is encoded for you and is not affected.
 - The report carries the account name, local paths, connection file names (names only, never
   contents), exclusion paths and layer names. Read it before you send it to anyone.
-- If `--report` cannot be written, the exit code is 64 whatever the findings were.
+- `prostall.bat` waits for a key at the end, so it is for people, not for scheduled tasks. Call
+  `prostall.py` directly from a script.
+- `prostall.bat` must keep Windows line endings (`.gitattributes` makes git keep them). Saved with
+  Unix line endings, cmd.exe can fail to find its labels.
+- If `--report` or `--html` cannot be written, the exit code is 64 whatever the findings were.
+- The HTML report finds paths in the evidence text by pattern. A path in an unusual sentence can
+  be cut short or missed; the full evidence is always under the card.
+- The **Open folder** link uses `file:///`. Some browsers and policies block those links from a
+  page; **Copy path** and pasting into File Explorer's address bar always works.
 
 ## Sources
 
@@ -583,6 +751,20 @@ Every Windows, Esri and Defender behaviour the newer checks rely on, and where i
   `CIMDocument.md`). The specification does not say that an `.aprx` holds those documents as JSON
   inside a zip. That was read from real Pro projects on the test workstation, where the relative
   `.` home folder was resolved as described above.
+- The geoprocessing cache as `g*.cache` files in the local cache, built once per release, and the
+  causes named for a slow build (old Python environments, Python variables, a third-party
+  package):
+  [How to delete ArcGIS Pro temporary files](https://support.esri.com/en-us/knowledge-base/how-to-delete-arcgis-pro-temporary-files-000026912),
+  [Optimise and improve Creating Geoprocessing Cache](https://community.esri.com/t5/arcgis-pro-ideas/optimise-and-improve-creating-geoprocessing-cache/idi-p/1638656),
+  [Creating Geoprocessing Cache sits there forever](https://community.esri.com/t5/arcgis-pro-questions/arcgis-pro-2-8-creating-geoprocessing-cache-sits/td-p/1085889).
+- The soft reset folders and registry key:
+  [How to perform an ArcGIS Pro soft reset](https://support.esri.com/en-us/knowledge-base/how-to-perform-an-arcgis-pro-soft-reset-000027631).
+- Several ODBC driver versions installed side by side:
+  [Underlying DBMS error](https://support.esri.com/en-us/knowledge-base/error-arcgis-pro-database-connection-underlying-dbms-er-000039635).
+- Not yet confirmed on the test workstation, and to be checked against a real one before the
+  verdict is trusted: the `PythonCondaEnv` registry value PF-30 reads for the active environment,
+  the geoprocessing history folder path, and whether an add-in folder is registered as a value
+  name or as its data (PF-33 accepts either).
 
 ## Related
 
