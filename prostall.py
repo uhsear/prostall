@@ -117,7 +117,7 @@ OPEN_HTML = True        # open the HTML report in the browser once written;
                         # --no-open turns it off for one run
 
 # The line printed above the title of the HTML report. "" prints none.
-HTML_ORG_NAME = "New York City Emergency Management"
+HTML_ORG_NAME = ""
 
 # Where Pro is assumed to be installed when the registry does not say.
 DEFAULT_PRO_EXE = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
@@ -4299,8 +4299,12 @@ def check_paths(check):
     return paths
 
 
+# PowerShell ends a single-quoted string at any of these, not only at '.
+_PS_SINGLE_QUOTES = re.compile("['\u2018\u2019\u201a\u201b]")
+
+
 def _ps_quote(text):
-    return "'%s'" % text.replace("'", "''")
+    return "'%s'" % _PS_SINGLE_QUOTES.sub(lambda m: m.group(0) * 2, text)
 
 
 _PRO_CLOSED = ("    if (Get-Process ArcGISPro -ErrorAction SilentlyContinue) {\n"
@@ -8152,6 +8156,13 @@ def self_test():
           and "&lt;b onclick=&quot;x&quot;&gt;&amp;" in render_html(leaky),
           "text from the machine is escaped, so a path holding < or & cannot "
           "break the page  <-- pinned defect")
+    check(_ps_quote(r"C:\GIS\Bob's") == r"'C:\GIS\Bob''s'",
+          "a ' in a path is doubled inside the script's quotes")
+    check(_ps_quote(u"Bob\u2019s $(x)") == u"'Bob\u2019\u2019s $(x)'",
+          "and so is a curly quote, which PowerShell also reads as the end of "
+          "the string  <-- pinned defect")
+    check('class="org"' not in sick_html,
+          "with HTML_ORG_NAME empty, the page names no organisation")
     check(find_paths(r"No value named C:\Program Files\ArcGIS\Pro\bin"
                      r"\ArcGISPro.exe under HKCU\x, so")
           == [r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"],
