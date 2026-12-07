@@ -227,10 +227,14 @@ for the path. The reads that only exist on Windows are run twice, once with the 
 off, so each host walks the branch the other one takes and the count stays equal.
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
-for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
-`Get-SmbClientConfiguration`, `wevtutil qe` for the event logs, `tasklist` for the process list and
-`powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
-writes one.
+for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement`,
+`Get-SmbClientConfiguration`, `Get-ScheduledTask` and `Get-ScheduledTaskInfo` (for Pro's indexing
+task) and `Get-Process` (for the indexing server), `wevtutil qe` for the event logs, `tasklist` for
+the process list and `powercfg /getactivescheme` for the power plan. While Windows Search is
+running, PowerShell also asks its index how many items sit under each project folder (PF-43). It
+asks the service control manager for the state of that service through `advapi32`, and never
+asks the index while the service is stopped or disabled. It reads a project file with `zipfile`
+and never writes one.
 
 ## The existing alternatives
 
@@ -336,7 +340,7 @@ fail the assertions that pin a verdict at the shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-three checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -366,7 +370,7 @@ silent edit loss outranks every performance finding.
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
-| PF-08 | The catalog search index, and whether it indexes network connections. |
+| PF-08 | The catalog search index, and whether it indexes network connections. It also reads Pro's scheduled indexing task (state and last result), the indexed paths in `IndexingConfig.cfg`, and the indexing server's memory. These add notes and never a verdict; anything that could not be read says "not read". The task's name carries your account, so it is never read or printed. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
@@ -380,6 +384,7 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-43 | Whether the Windows Search indexer is crawling your recent project folders. It counts the indexed items under each local folder, up to 1000, and only while the service is running: asking the index can start a stopped service, so a stopped or disabled service is never queried. It is `Pass` or `Info`, never `Warn`, because whether the indexer locks geodatabase files is not established. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -650,7 +655,8 @@ or recycles Pro's files checks that Pro is closed first.
   path, which is measured directly.
 - The event log is read through `wevtutil`, unelevated. The Application and System logs answer
   there. The SMB client connectivity log answered "Access is denied" on the test workstation, so
-  DL-13 names it as unreadable unless the run is elevated. No WMI and no scheduled tasks are read.
+  DL-13 names it as unreadable unless the run is elevated. No WMI is read, and the only scheduled
+  task read is Pro's own indexing task, for PF-08.
 - The `Application Hang` provider name is the one Windows Error Reporting writes, but the test
   workstation had no hang event to read it from. The query that names it ran there and returned
   an empty list, not an error. `Application Error`, `Microsoft-Windows-Kernel-Power` and `EventLog`
