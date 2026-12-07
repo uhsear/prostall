@@ -411,6 +411,9 @@ recovery lead for the lost work into the performance section and out of the act-
   client events are listed by id and level and are not interpreted, so a log holding only those
   is `Info` and stays out of the act-first list: a laptop off the VPN raises them without any Pro
   hang.
+- **DL-03, PF-05 and PF-08, user.config.** A `user.config` that cannot be read or is not XML
+  leaves these checks `Info` and unmeasured, instead of reporting settings nobody saw. A setting
+  missing from a readable file prints as `<absent>` and is not called "off".
 - **PF-02 and PF-03, SMB and share latency.** Multichannel is on by default in Windows. Off, it
   warns only when a recent project is on a share. The listing time is graded at 400 ms (Warn) and
   1500 ms (Fail). Those are this tool's allowances, not a published figure. Only the first two

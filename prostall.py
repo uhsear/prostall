@@ -560,6 +560,10 @@ def parse_user_config(text):
     it finds and never writes it back. First value wins: the names are unique
     within a section, and a later duplicate is a merge artefact.
 
+    Returns None when there is no text or it is not XML, and {} when the XML
+    holds no settings. The two differ: None is a file nobody could read, and
+    {} is a file that was read and names nothing.
+
     ElementTree's default parser does not resolve external entities and does
     not expand custom ones - it raises on an undefined entity instead - so a
     user.config cannot make this read a file off a share. Malformed XML is a
@@ -569,13 +573,13 @@ def parse_user_config(text):
     from xml.etree import ElementTree   # imported here so a run with no
                                         # user.config never pays for it
 
-    out = {}
     if not text or not text.strip():
-        return out
+        return None
     try:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError:
-        return out
+        return None
+    out = {}
     for node in root.iter("setting"):
         name = node.get("name")
         if not name or name in out:
@@ -682,6 +686,18 @@ def decide_backup(config_path, settings, home_class):
             expected="A readable user.config for the installed Pro release.",
             fix="In Pro, open Project > Options > General and look at "
                 "\"Create backups of project\".")
+    if settings is None:
+        return dict(
+            cid="DL-03", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read or parsed.",
+            observed="user.config at %s could not be read or parsed, so the "
+                     "backup settings were not measured this run."
+                     % config_path,
+            expected="A readable user.config for the installed Pro release.",
+            fix="In Pro, open Project > Options > General and look at "
+                "\"Create backups of project\".")
     enabled = cfg(settings, "CreateProjectBackups")
     interval = cfg(settings, "CreateProjectBackupsIntervalMinutes")
     limit = cfg(settings, "SaveProProjectLimit")
@@ -707,15 +723,19 @@ def decide_backup(config_path, settings, home_class):
     elif str(enabled) == "True":
         result = "Project backups are on, every %s minutes." % interval
         fix = ""
+    elif enabled is None:
+        result = ("The backup setting is not written in user.config, so Pro "
+                  "is using its default.")
+        fix = ""
     else:
         result = "Project backups are off."
         fix = ""
     return dict(
         cid="DL-03", category="ArcGISPro", dataloss=True, status=status,
         title=title, result=result,
-        observed=["CreateProjectBackups = %s" % enabled,
-                  "CreateProjectBackupsIntervalMinutes = %s" % interval,
-                  "SaveProProjectLimit = %s" % limit,
+        observed=[cfg_line(settings, "CreateProjectBackups"),
+                  cfg_line(settings, "CreateProjectBackupsIntervalMinutes"),
+                  cfg_line(settings, "SaveProProjectLimit"),
                   "recent project storage: %s" % home_class,
                   "user.config: %s" % config_path],
         expected="Understood as a project-file backup only. On a network or "
@@ -1285,6 +1305,17 @@ def decide_rendering(config_path, settings):
                      "could not be read.",
             expected="A readable user.config.",
             fix="In Pro, open Project > Options > Display to see them.")
+    if settings is None:
+        return dict(
+            cid="PF-05", category="Display", status="Info", measured=False,
+            title=title,
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read or parsed.",
+            observed="user.config at %s could not be read or parsed, so the "
+                     "display settings were not measured this run."
+                     % config_path,
+            expected="A readable user.config.",
+            fix="In Pro, open Project > Options > Display to see them.")
     names = ("RenderingEngine", "RenderingQuality", "EnableRenderingAntialiasing",
              "AntialiasingMode", "TextAntialiasingMode", "EnableVSync",
              "StereoscopicMode", "ManageFeatureCaching",
@@ -1374,9 +1405,13 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
                                                 res_files),
              "Cached connection files indexed: %d" % connection_copies,
              "Index status last written: %s" % status_stamp]
-    lines.extend([cfg_line(settings, n) for n in
-                  ("IndexLocalContent", "IndexNetworkConnections",
-                   "SkipServerConnections", "RunEvenLoggedOut")])
+    if settings is None:
+        lines.append("user.config settings: could not be read or parsed, so "
+                     "they were not measured this run.")
+    else:
+        lines.extend([cfg_line(settings, n) for n in
+                      ("IndexLocalContent", "IndexNetworkConnections",
+                       "SkipServerConnections", "RunEvenLoggedOut")])
     network = cfg(settings, "IndexNetworkConnections")
     status = "Info"
     if connection_copies >= INDEX_MANY_CONNECTIONS or network == "True":
@@ -1386,6 +1421,18 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
         why.append("indexes network folders")
     if connection_copies >= INDEX_MANY_CONNECTIONS:
         why.append("holds %d cached connection files" % connection_copies)
+    if settings is None and status == "Info":
+        return dict(
+            cid="PF-08", category="ArcGISPro", status="Info", measured=False,
+            title="Pro search index",
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read or parsed, so the index settings are unknown.",
+            observed=lines,
+            expected="Network-connection indexing off on a machine whose data "
+                     "is on a share, and a handful of connection copies, not "
+                     "dozens.",
+            fix="In Pro, open Project > Options > General > Search Index to "
+                "see the settings.")
     return dict(
         cid="PF-08", category="ArcGISPro", status=status,
         title="Pro search index",
@@ -3215,9 +3262,15 @@ def user_config_path(env):
 
 
 def read_settings(env, path):
-    """The parsed user.config, or an empty mapping."""
+    """The parsed user.config, or None when there is none or it did not read.
+
+    None and {} are different answers. A mapping, even an empty one, is a file
+    that was read: a key missing from it is genuinely absent. None is a file
+    that was never read, and the checks that take it say so and stay
+    undetermined instead of reporting a setting nobody saw.
+    """
     if not path:
-        return {}
+        return None
     return parse_user_config(env.read_text(path))
 
 
@@ -6021,9 +6074,15 @@ def self_test():
     check(settings["CreateProjectBackups"] == "True", "a setting is read")
     check(settings["CreateProjectBackupsIntervalMinutes"] == "3",
           "and so is its neighbour")
-    check(parse_user_config("") == {}, "no text is an empty mapping")
-    check(parse_user_config("<configuration>") == {},
-          "malformed XML is a missing answer, not a traceback")
+    check(parse_user_config("") is None and parse_user_config(None) is None,
+          "no text is None, a file nobody read, and not an empty mapping  "
+          "<-- pinned defect")
+    check(parse_user_config("<configuration>") is None,
+          "malformed XML is a missing answer, not a traceback and not an "
+          "empty mapping  <-- pinned defect")
+    check(parse_user_config("<configuration/>") == {},
+          "well-formed XML with no settings is an empty mapping, a file that "
+          "was read")
     check(parse_user_config(
         "<c><setting name='A'><value>1</value></setting>"
         "<setting name='A'><value>2</value></setting></c>")["A"] == "1",
@@ -7942,6 +8001,57 @@ def self_test():
           and whole is False and exact_cut is False,
           "the stand-in scan flags a cut walk, and not one that ended on its "
           "limit with nothing left")
+
+    # user.config: None is a file nobody read, {} is a file that was read.
+    config_at = r"C:\Users\editor\user.config"
+    check(read_settings(fake_healthy(), None) is None,
+          "no user.config path reads as None, not as empty settings  "
+          "<-- pinned defect")
+    unread = fake_healthy()
+    del unread._text[_norm(config_at)]
+    check(read_settings(unread, config_at) is None,
+          "a user.config that cannot be read is None")
+    garbled_config = fake_healthy()
+    garbled_config._text[_norm(config_at)] = "<configuration><oops"
+    check(read_settings(garbled_config, config_at) is None,
+          "and so is one that is not XML  <-- pinned defect")
+    check(read_settings(fake_healthy(), config_at)["CreateProjectBackups"]
+          == "False", "a good one reads as a mapping")
+    for env_name, env_obj in (("unreadable", unread),
+                              ("garbled", garbled_config)):
+        records = run(env_obj, opts_with())["checks"]
+        for cid in ("DL-03", "PF-05"):
+            record = by_id(records, cid)
+            check(record["status"] == "Info" and record["measured"] is False
+                  and "off" not in record["result"].lower().split(),
+                  "a %s user.config leaves %s undetermined instead of "
+                  "reporting settings nobody saw  <-- pinned defect"
+                  % (env_name, cid))
+    bare = decide_backup("c", {}, "LOCAL")
+    check("CreateProjectBackups = <absent>" in _join(bare["observed"])
+          and "off" not in bare["result"].lower().split()
+          and "not written" in bare["result"],
+          "a backup key missing from a readable user.config prints <absent> "
+          "and is not called off  <-- pinned defect")
+    check("Project backups are off." == decide_backup(
+        "c", {"CreateProjectBackups": "False"}, "LOCAL")["result"],
+          "a backup setting that is explicitly False is still off")
+    check(decide_backup("c", None, "ONEDRIVE")["measured"] is False
+          and decide_backup("c", None, "ONEDRIVE")["status"] == "Info",
+          "the backup decision takes None as unread")
+    check(decide_rendering("c", None)["measured"] is False
+          and decide_rendering("c", None)["status"] == "Info"
+          and "look normal" not in decide_rendering("c", None)["result"],
+          "the display decision takes None as unread")
+    unread_index = decide_index(0, 0, 0, "s", None)
+    check(unread_index["status"] == "Info"
+          and unread_index.get("measured", True) is False
+          and "look normal" not in unread_index["result"],
+          "the index decision takes None as unread and does not say the "
+          "settings look normal  <-- pinned defect")
+    check(decide_index(0, 0, 12, "s", None)["status"] == "Warn",
+          "but a dozen cached connections warn whether or not the settings "
+          "were read")
 
     # Defender: the controls the mutation sweep found unpinned.
     no_hide = decide_defender({"HideExclusionsFromLocalAdmins": False,
