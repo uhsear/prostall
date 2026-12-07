@@ -8449,6 +8449,97 @@ def _self_test_body():
                if "Rename-Item" in code or "Recycle" in t]),
           "a script that moves or recycles Pro's files first checks that Pro "
           "is closed")
+
+    def script_of(cid, title_part, observed="", detail=""):
+        """The one script for a check whose title holds title_part, or None."""
+        found = [code for t, w, code in cleanup_scripts(
+            dict(id=cid, observed=observed, detail=detail))
+            if title_part in t]
+        return found[0] if found else None
+
+    def in_order(code, *parts):
+        """Whether every part is in code and their first places run in order.
+
+        Unlike str.index it cannot raise, so a script that lost a line turns
+        one assertion red and does not end the whole self-test.
+        """
+        at = [code.find(part) for part in parts]
+        return -1 not in at and at == sorted(at)
+
+    def changes_nothing(code):
+        return not [verb for verb in ("Remove-", "Set-", "Rename-", "Move-",
+                                      "Clear-", "New-Item", "powercfg /set",
+                                      "reg add", "attrib")
+                    if verb in code]
+
+    plan = script_of("PF-15", "High performance")
+    check(plan is not None
+          and in_order(plan, "$before =",
+                       "powercfg /setactive %s" % HIGH_PERFORMANCE_PLAN,
+                       "$LASTEXITCODE", "To undo: powercfg /setactive $before"),
+          "the power plan script records the active plan before it changes "
+          "it, switches to the High performance GUID, checks the exit code, "
+          "and prints the way back")
+    check(plan is not None
+          and in_order(plan, "$LASTEXITCODE", "Write-Warning", "return",
+                       "    powercfg /getactivescheme\n"),
+          "and stops with a warning, before it reports the new plan, when the "
+          "plan is hidden")
+    cache_stub = r"C:\Users\o'brien\ESRI\Cache"
+    cache_script = script_of("PF-06", "Move the cache", cache_stub)
+    check(cache_script is not None
+          and "$Cache = " + _ps_quote(check_paths(
+              dict(id="PF-06", observed=cache_stub, detail=""))[0])
+          in cache_script
+          and "o''brien" in cache_script,
+          "the cache script aims at the folder the check named, with the "
+          "apostrophe in the path doubled  <-- pinned defect")
+    check(cache_script is not None
+          and in_order(cache_script, "Get-Process ArcGISPro",
+                       "Test-Path -LiteralPath $Cache",
+                       "Rename-Item -LiteralPath $Cache", "To undo"),
+          "it checks that Pro is closed and the folder exists before the "
+          "rename, and prints the undo")
+    check(script_of("PF-06", "Move the cache", "no folder named here") is None,
+          "and a check that named no folder gets no script aimed at nothing")
+    lookup = script_of("PF-32", "name lookup", "gisdb01 -> 10.1.1.5 in 90 ms")
+    check(lookup is not None and "Resolve-DnsName -Name 'gisdb01'" in lookup
+          and "-DnsOnly" in lookup and "Get-DnsClientServerAddress" in lookup
+          and changes_nothing(lookup),
+          "the lookup script times the name the check reported, with the "
+          "name quoted, and only reads")
+    check(script_of("PF-32", "name lookup", "gis db -> x") is None
+          and script_of("PF-32", "name lookup", "a'b -> x") is None
+          and script_of("PF-32", "name lookup", 'a"b -> x') is None,
+          "a host name with a space or a quote gets no script at all, so "
+          "text from the machine never becomes code  <-- pinned defect")
+    addins = script_of("PF-33", "List the add-in")
+    check(addins is not None
+          and "HKCU:\\Software\\ESRI\\ArcGISPro\\Settings\\Add-In Folders"
+          in addins
+          and "HKLM:\\SOFTWARE\\ESRI\\ArcGISPro\\Settings\\Add-In Folders"
+          in addins
+          and "Test-Path -LiteralPath $path" in addins
+          and changes_nothing(addins),
+          "the add-in script reads both hives, tests each folder, and only "
+          "reads")
+    check(script_of("PF-33", "Clear the add-in cache") is not None,
+          "and the same step offers the add-in cache clean-up beside it")
+    crash = script_of("DL-09", "crash files")
+    check(crash is not None and "ESRI\\ErrorReports" in crash
+          and "CrashDumps" in crash and "*.dmp" in crash
+          and in_order(crash, "No crash files found", "Compress-Archive")
+          and "Move-Item" not in crash and "Remove-" not in crash,
+          "the crash-file script collects dumps from both folders, stops "
+          "when there are none, zips them and moves nothing")
+    events = script_of("DL-13", "events")
+    check(events is not None and "Get-WinEvent" in events
+          and "LogName='Application'" in events
+          and "LogName='System'" in events
+          and "AddDays(-%d)" % EVENT_WINDOW_DAYS in events
+          and "Export-Csv" in events and changes_nothing(events),
+          "the events script reads the Application and System logs over the "
+          "same window the check reports, writes a CSV and changes nothing")
     check("Scripts that can help" in sick_html
           and "Scripts that can help" not in healthy_html,
           "scripts are offered only for steps, so a healthy machine gets none")
