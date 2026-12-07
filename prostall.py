@@ -447,8 +447,10 @@ def exit_code(checks):
     3 no finding and nothing was measured either.
 
     3 exists because a wrapper reading the code cannot see the stderr note. A
-    run that could read nothing (PowerShell blocked, a host that is not
-    Windows) has no finding, and 0 would tell the wrapper the machine is fine.
+    run on a host whose registry could not be read, in practice one that is not
+    Windows, has no finding, and 0 would tell the wrapper the machine is fine.
+    Blocked PowerShell is not 3: the registry checks still answer, and DL-04,
+    PF-02 and PF-17 report Info.
     """
     if act_first(checks):
         return 2
@@ -3338,7 +3340,7 @@ def probe_sde_reach(env, facts, opts):
     host = opts.get("sde_server")
     port = opts.get("sde_port")
     probe = env.tcp(host, port, opts["timeout"]) if host else None
-    return decide_tcp(
+    found = decide_tcp(
         "DL-10", "Network", "Connection to the database server",
         host, port, probe, SDE_LATENCY_WARN_MS,
         impact="A slow or unreliable connection to the database server turns "
@@ -3348,6 +3350,12 @@ def probe_sde_reach(env, facts, opts):
             "wired connection. If it is still slow or closed, give these "
             "results to the network or database team.",
         dataloss=True)
+    if found["status"] == "Fail":
+        found["fix"] += (" A named SQL Server instance listens on its own "
+                         "port, and Oracle or PostgreSQL do not use 1433. If "
+                         "the server is one of those, run prostall again "
+                         "with --sde-port <its port>.")
+    return found
 
 
 def probe_sde_files(env, facts):
@@ -6907,6 +6915,26 @@ def self_test():
           "check reports Info or Skipped rather than a verdict  "
           "<-- pinned defect")
 
+    # Exit 3 belongs to the host. Blocked PowerShell leaves the registry
+    # checks answering, so it never reaches 3.
+    off_windows = FakeEnv(envvars={}, tree={})
+    off_windows.windows = False
+    check(exit_code(run(off_windows, opts_with())["checks"]) == 3,
+          "a host whose registry cannot be read, in practice one that is not "
+          "Windows, exits 3: no finding, and nothing measured either")
+    no_powershell = fake_healthy()
+    no_powershell._ps = {}
+    blocked_run = run(no_powershell, opts_with())
+    blocked_status = dict([(c["id"], c["status"])
+                           for c in blocked_run["checks"]])
+    check([blocked_status[cid] for cid in ("DL-04", "PF-02", "PF-17")]
+          == ["Info", "Info", "Info"],
+          "blocked PowerShell shows as Info on DL-04, PF-02 and PF-17")
+    check(exit_code(blocked_run["checks"]) == 0,
+          "and does not exit 3, because the registry checks still answer: "
+          "the README named it as the example of code 3  "
+          "<-- pinned defect")
+
     # ---------------------------------------------- a probe that dies mid-run
     class BrokenEnv(FakeEnv):
         def reg(self, path, name):
@@ -7490,6 +7518,23 @@ def self_test():
           "names the flag, rather than probed and reported as a failure")
     check(run_main(["--sde-server", ""])[0] == 64,
           "so is an empty host name")
+    for named in ("gisdb01\\GIS", "gisdb01,1433", "gisdb01:1433",
+                  "gisdb01,"):
+        check("--sde-port" in (host_problem(named) or ""),
+              "%r is refused with a pointer to --sde-port, not probed as a "
+              "name that was never found  <-- pinned defect" % named)
+    check(host_problem("fe80::1") is None
+          and host_problem("2001:db8::1") is None,
+          "while an IPv6 literal with colons is still a host")
+    code, _out, err = run_main(["--sde-server", "gisdb01\\GIS"])
+    check(code == 64 and "--sde-server" in err and "--sde-port" in err,
+          "a named instance given to --sde-server exits 64 and names both "
+          "flags  <-- pinned defect")
+    code, out, _err = run_main(["--help"])
+    check("Without it or --html, nothing is written anywhere" in " ".join(
+        out.split()) and "--no-open" in out,
+        "the --report help says --html writes too, and that the page opens "
+        "unless --no-open is given  <-- pinned defect")
 
     # A name that never resolved says nothing about the server.
     real_getaddrinfo = socket.getaddrinfo
@@ -7528,6 +7573,27 @@ def self_test():
                          (False, 5, "refused"), 250, "i", "f")
     check(refused["status"] == "Fail",
           "while a host that resolved and refused the connection still fails")
+    closed = fake_healthy()
+    closed._tcp["gisdb01"] = (False, 4000, "no answer within 4000 ms")
+    closed._tcp["gis.example.org"] = (False, 4000, "no answer within 4000 ms")
+    closed_run = run(closed, opts_with(sde_server="gisdb01",
+                                       portal="gis.example.org"))
+    check(by_id(closed_run["checks"], "DL-10")["status"] == "Fail"
+          and "named SQL Server instance" in by_id(closed_run["checks"],
+                                                   "DL-10")["fix"]
+          and "--sde-port" in by_id(closed_run["checks"], "DL-10")["fix"],
+          "a closed database port tells the operator that a named instance "
+          "or a database that is not SQL Server listens elsewhere  "
+          "<-- pinned defect")
+    check(by_id(closed_run["checks"], "PF-19")["status"] == "Fail"
+          and "--sde-port" not in by_id(closed_run["checks"], "PF-19")["fix"],
+          "and the portal check, which has no such port, does not say it")
+    open_db = fake_healthy()
+    open_db._tcp["gisdb01"] = (True, 20, None)
+    check("--sde-port" not in by_id(
+        run(open_db, opts_with(sde_server="gisdb01"))["checks"],
+        "DL-10")["fix"],
+        "and a database that answered carries no such advice")
 
     # Every address a name resolves to is tried, inside one deadline.
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -8496,11 +8562,20 @@ class _Parser(argparse.ArgumentParser):
         sys.exit(USAGE_ERROR)
 
 
+# host,port, host:port and host\instance, as the Pro connection dialog shows
+# them. An IPv6 literal has no single colon before digits, so it never matches.
+_PORT_OR_INSTANCE = re.compile(r"^[^\s/\\,:]+(,\S*|:\d+|\\[^\s/\\,:]+)$")
+
+
 def host_problem(host):
     """Why this is not a host name, or None. A URL pasted as a host is the
     common typo, and a probe of it would blame a server nobody asked about."""
     if not host or not host.strip():
         return "it is empty"
+    if _PORT_OR_INSTANCE.match(host):
+        return "it holds a port or a named instance (host,port, host:port " \
+               "or host\\instance), so give the host only. A geodatabase " \
+               "that listens on another port needs that port in --sde-port"
     if re.search(r"[\s/\\?#@]", host):
         return "it holds a space, a slash or another character a host name " \
                "cannot (give the host only, with no scheme and no path)"
@@ -8541,8 +8616,9 @@ def _parse(argv):
                     help="print the report as JSON instead of the console form")
     ap.add_argument("--report", metavar="DIR", default=REPORT_DIR,
                     help="write the text, JSON and HTML reports into this "
-                         "directory. "
-                         "Without it nothing is written anywhere.")
+                         "directory, and open the HTML report in your "
+                         "browser unless --no-open is given. "
+                         "Without it or --html, nothing is written anywhere.")
     ap.add_argument("--html", metavar="FILE", default=HTML_FILE,
                     help="also write the report as a web page to this file, "
                          "with copyable folder paths and cleanup scripts. "
