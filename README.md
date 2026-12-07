@@ -560,6 +560,7 @@ fixing, rather than calling the machine fine.
  "elevated": false,
  "act_first": ["DL-05", "DL-03", "DL-06"],
  "fixable": ["PF-06"],
+ "apply_requested": false,
  "counts": {"Fail": 2, "Warn": 3, "Pass": 7, "Info": 8, "Skipped": 2},
  "applied": [],
  "notes": ["would apply [AP-01] Rename the ESRI local cache folder aside so Pro rebuilds it.",

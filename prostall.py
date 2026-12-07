@@ -4000,6 +4000,7 @@ def run(env, opts):
         "counts": dict(counts(checks)),
         "act_first": [c["id"] for c in act_first(checks)],
         "fixable": [c["id"] for c in fixable(checks)],
+        "apply_requested": bool(opts.get("apply", False)),
         "applied": applied,
         "notes": notes,
     }
@@ -4055,16 +4056,46 @@ def next_steps(document):
     return [(n + 1, c) for n, c in enumerate(ordered)]
 
 
+def _parse_note(note):
+    """(kind, fix id, rest) for a fix note such as "refused [AP-01] ...", or
+    None for a line that is not one."""
+    match = re.match(r"(\w+(?: \w+)?) \[([\w-]+)\] ?(.*)$", note)
+    return match.groups() if match else None
+
+
+def offered_fixes(document):
+    """The checks still worth offering "run again with --apply" for.
+
+    A fix the gate turned away (skip) is dropped: --apply would only refuse it
+    again, and the report says why. After an --apply run a fix that was
+    applied, failed or was held back is dropped too, because the report has
+    just said what happened to it. document["fixable"] is left alone, since
+    the finding is real whatever became of its fix.
+    """
+    targets = dict([(f[0], f[1]) for f in FIXES])
+    ran = bool(document.get("apply_requested"))
+    spent = set()
+    for note in document["notes"]:
+        parts = _parse_note(note)
+        if parts and (parts[0] == "skip"
+                      or (ran and parts[0] in ("refused", "failed"))):
+            spent.add(targets.get(parts[1]))
+    if ran:
+        spent.update([targets.get(r["id"]) for r in document["applied"]])
+    return [cid for cid in document["fixable"] if cid not in spent]
+
+
 def _fix_notes(document):
     """(fix id, plain sentence) for each fix that was held back or failed."""
     out = []
     titles = dict([(f[0], (f[4].__doc__ or "").strip().splitlines()[0])
                    for f in FIXES])
+    targets = dict([(f[0], f[1]) for f in FIXES])
     for note in document["notes"]:
-        match = re.match(r"(\w+(?: \w+)?) \[([\w-]+)\] ?(.*)$", note)
-        if not match:
+        parts = _parse_note(note)
+        if not parts:
             continue
-        kind, fid, rest = match.groups()
+        kind, fid, rest = parts
         what = titles.get(fid, fid).rstrip(".")
         if kind == "refused":
             bid = rest.split(":")[0]
@@ -4075,6 +4106,11 @@ def _fix_notes(document):
             out.append((fid, "%s: tried and failed (%s)." % (what, rest)))
         elif kind == "off":
             out.append((fid, "%s: turned off in FIXES_ENABLED." % what))
+        elif kind == "skip" and targets.get(fid) in document["fixable"]:
+            # Only for a finding the fix was meant for: a skip on a healthy
+            # check is the gate working, not something the reader must act on.
+            out.append((fid, "%s: not done. %s." % (what, rest[:1].upper()
+                                                    + rest[1:].rstrip("."))))
     return out
 
 
@@ -4131,12 +4167,13 @@ def render(document, verbose=False):
                                "  ", "      "))
             lines.extend(_wrap(check["fix"], "      "))
 
-    if document["fixable"]:
+    offered = offered_fixes(document)
+    if offered:
         lines.append("")
         lines.extend(_wrap("prostall can make %d of these changes for you. "
                            "Close ArcGIS Pro, then run prostall again with "
-                           "--apply:" % len(document["fixable"]), ""))
-        for cid in document["fixable"]:
+                           "--apply:" % len(offered), ""))
+        for cid in offered:
             check = by_id(document["checks"], cid)
             lines.extend(_wrap("- %s [%s]" % (check["title"], cid),
                                "  ", "    "))
@@ -5217,12 +5254,13 @@ def render_html(document):
                    'and press Enter. Scripts that change anything check that '
                    'ArcGIS Pro is closed first.</p>')
 
-    if document["fixable"]:
+    offered = offered_fixes(document)
+    if offered:
         out.append('<div class="box"><p><b>prostall can make %d of these '
                    'changes for you.</b> Close ArcGIS Pro, then run prostall '
                    'again with <code>--apply</code>:</p><ul>'
-                   % len(document["fixable"]))
-        for cid in document["fixable"]:
+                   % len(offered))
+        for cid in offered:
             check = by_id(document["checks"], cid)
             out.append('<li><a href="#%s">%s</a> [%s]</li>'
                        % (_h(cid), _h(check["title"]), _h(cid)))
@@ -6921,6 +6959,67 @@ def self_test():
           "the editor  <-- pinned defect")
     check(misprofiled.written == [],
           "nothing at all was written to the wrong profile")
+
+    # --apply refusals reach the report, and the offer to run --apply stops.
+    refusing = [dict(c, status="Fail") if c["id"] == "DL-00" else c
+                for c in document["checks"]]
+    refused_applied, refused_notes = apply_fixes(refusing, fake_sick(), {},
+                                                 True)
+    refused_doc = dict(document, checks=refusing, applied=refused_applied,
+                       notes=refused_notes, apply_requested=True,
+                       fixable=[c["id"] for c in fixable(refusing)])
+    refused_text = " ".join("\n".join(render(refused_doc)).split())
+    check(refused_applied == [] and refused_doc["fixable"]
+          == ["PF-06", "PF-11"],
+          "with DL-00 failing an --apply run applies nothing, and the "
+          "findings stay fixable")
+    check("would write into this profile" in refused_text
+          and "Automatic fixes not done this time" in refused_text,
+          "the refusal reason is in the plain report, not only under "
+          "--verbose  <-- pinned defect")
+    check("prostall can make" not in refused_text
+          and offered_fixes(refused_doc) == [],
+          "and the report does not tell the reader to run --apply again over "
+          "the refusal it just printed  <-- pinned defect")
+    check("would write into this profile" in render_html(refused_doc)
+          and "prostall can make" not in render_html(refused_doc),
+          "the web page says the same, and offers nothing  <-- pinned defect")
+    gone_doc = dict(refused_doc, notes=[
+        "skip [AP-01] the target it would change is gone",
+        "failed [AP-02] OSError: Access is denied", "off [AP-02] x",
+        "an unrelated line"], fixable=["PF-06"])
+    gone_text = " ".join("\n".join(render(gone_doc)).split())
+    check("The target it would change is gone" in gone_text,
+          "a fix whose target vanished says so")
+    check("tried and failed (OSError: Access is denied)" in gone_text
+          and "turned off in FIXES_ENABLED" in gone_text
+          and "unrelated" not in gone_text,
+          "beside a fix that failed and one that was turned off, and a line "
+          "that is no fix note is left out")
+    check(_parse_note("would apply [AP-01] x") == ("would apply", "AP-01", "x")
+          and _parse_note("not a note") is None,
+          "a fix note is read into its kind, id and text, and a stray line "
+          "is ignored")
+    sick_check_only = run(fake_sick(), opts_with())
+    check(sick_check_only["apply_requested"] is False
+          and offered_fixes(sick_check_only) == sick_check_only["fixable"]
+          and "prostall can make" in "\n".join(render(sick_check_only)),
+          "a check-only run still offers --apply for every finding, even one "
+          "whose fix is held back for now: closing Pro clears that")
+    sick_apply = run(fake_sick(), opts_with(apply=True))
+    sick_text = "\n".join(render(sick_apply))
+    check(sick_apply["apply_requested"] is True and sick_apply["applied"]
+          and offered_fixes(sick_apply) == [],
+          "after --apply, a fix that was applied or held back is no longer "
+          "offered  <-- pinned defect")
+    check("Changed by --apply" in sick_text
+          and "prostall can make" not in sick_text,
+          "and the report shows what changed instead  <-- pinned defect")
+    healthy_apply = run(fake_healthy(), opts_with(apply=True))
+    check("not done" not in "\n".join(render(healthy_apply))
+          and [n for n in healthy_apply["notes"] if n.startswith("skip")],
+          "a skip on a check that is healthy is the gate working, and the "
+          "report does not list it as a fix that failed")
 
     # ---------------------------------------------------- end to end, healthy
     healthy = run(fake_healthy(), opts_with())
