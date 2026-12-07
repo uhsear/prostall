@@ -336,7 +336,7 @@ fail the assertions that pin a verdict at the shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-four checks. The fourteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -355,6 +355,7 @@ silent edit loss outranks every performance finding.
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. |
+| DL-14 | Whether Controlled Folder Access, a Defender setting, has blocked Pro from writing in the last 14 days. A logged block of a Pro process under block mode is `Fail`. With no block logged, it is `Warn` only when a project folder is protected and Pro is not shown as allowed, worded as "might". Off, audit-only, and Defender not being the active scanner are `Pass` or `Info`. |
 | PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. |
 
 **Performance**
@@ -371,7 +372,7 @@ silent edit loss outranks every performance finding.
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
-| PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
+| PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`, graded only while Defender is the active scanner. In passive, EDR block, not running or not installed it is `Info` and names the product Windows Security Center shows as on. Other antivirus products beside a working Defender are named and never change the verdict. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
@@ -380,6 +381,7 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-51 | How many enabled filter drivers are registered in the antivirus altitude range (320000 to 329999). Two or more is `Info`, never a verdict: registered is not loaded, and a slowdown from two is unconfirmed. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -422,7 +424,25 @@ recovery lead for the lost work into the performance section and out of the act-
   exclusion written as `%APPDATA%\ESRI` covers the system profile, not the editor's folder, and is
   reported that way. An asterisk in a folder path stands for exactly one folder, and the folders it
   names and their subfolders are covered. The baseline is this tool's, not an Esri list. Review it
-  against your antivirus standard.
+  against your antivirus standard. The running mode (`AMRunningMode`) is read first, as text that
+  Windows does not translate. Only `Normal` makes Defender the scanner whose exclusions are
+  graded. A client with another antivirus and no Defender for Endpoint usually has Defender
+  switched off by Windows, which shows as a failed read, not as a mode. Windows Security Center's
+  `productState` is decoded with two masks (`0xF000` for on, snoozed, expired or off; `0xF0` for
+  current signatures), and a product whose program file is gone is called a leftover entry.
+- **DL-14, Controlled Folder Access.** Controlled Folder Access protects Documents, Pictures,
+  Music, Videos and Favorites, in the user's folders and in Public, and a redirected folder where
+  it now lives. It works only while Defender is the active scanner with real-time protection on.
+  Block-disk-modification and audit-disk-modification modes (3 and 4) touch boot sectors only, so
+  they never block a project save. Blocks (event 1123) and audits (1124) are read from the
+  Defender log by field name. Event 1127 and 1128 are sector writes and are ignored. The User
+  field is never printed, and the profile name is taken out of every path. An unreadable allowed
+  list is unknown: Windows also trusts apps by reputation, and no list shows them, so the check
+  never says Pro is "not allowed" from a hidden list.
+- **PF-51, antivirus filters.** Each service under `HKLM\SYSTEM\CurrentControlSet\Services` with an
+  `Instances` key and a `Start` other than 4 is read for its `Altitude`, which is a decimal string.
+  `fltmc` needs administrator rights, so it is not used. Only `Services\<name>\Instances` is
+  scanned. A passive-mode Defender still registers `WdFilter`.
 - **PF-22, the `.aprx`.** The project file is opened only when DL-12 found Pro closed. Pro running,
   or a process list that could not be read, refuses the read, because a read holds the file open
   while Pro may be saving it. Only the three newest recent projects are opened.
@@ -683,6 +703,13 @@ or recycles Pro's files checks that Pro is closed first.
   no database session.
 - The Defender text that stands in for hidden lists is recognised in English only. On a localised
   Windows build it would be compared as a path, and every baseline folder would read as missing.
+- Four Defender strings are UNCONFIRMED, because no Microsoft page lists them and no machine here
+  produced them: the running modes `SxS Passive Mode` and `Not running`, the layout of a
+  Controlled Folder Access event (field names `Path` and `Process Name`, and the seventh and eighth
+  values as the fallback), and the `productState` bit layout, which is community knowledge checked
+  on one machine. A block read by position is a `Warn` marked UNCONFIRMED layout, never a `Fail`.
+  The Passive, SxS, EDR block, third-party and Controlled Folder Access block branches were
+  exercised against a stand-in machine only.
 - PF-17 reads an exclusion that ends in `\*` as covering the folders below the ESRI folder, not
   the ESRI folder itself, so a trailing-wildcard exclusion reports `NOT EXCLUDED`. It also drops a
   contextual exclusion whatever it restricts, even one that restricts only `ScanTrigger:OnAccess`.
