@@ -133,7 +133,6 @@ MIN_FREE_DISK_PCT = 10.0
 CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
-CACHE_OLD_DAYS = 90
 CACHE_STALE_RATIO = 0.8
 CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
@@ -594,20 +593,24 @@ def cfg_line(settings, name):
     return "%s = %s" % (name, "<absent>" if value is None else value)
 
 
-def cache_triggers(total_bytes, files, oldest_age_days, stale_files):
-    """Size and staleness are separate triggers. Returns (big, stale).
+def cache_triggers(total_bytes, files, cache_files, stale_files):
+    """Size and staleness are separate triggers. Returns (big, stale, ratio).
+
+    files counts every file and gates the size trigger. cache_files counts the
+    *.cache files alone, and stale_files is how many of those are old, so the
+    stale ratio has the same population on both sides.
 
     The original tested staleness with an absolute count, which was dead code
     on a folder Pro keeps well under fifty files: fourteen files, of which all
     fourteen were orphaned caches two years old, reported Pass - exactly the
-    state the check's own Expected text calls the failure. Proportional, with
-    an absolute age backstop.
+    state the check's own Expected text calls the failure. It is proportional
+    now. An age backstop on the single oldest file was removed: any folder
+    older than three months holds one old file, so it fired on nearly every
+    machine and printed "mostly old files (0%)".
     """
     big = (total_bytes >= CACHE_BIG_BYTES or files >= CACHE_BIG_FILES)
-    ratio = (float(stale_files) / float(files)) if files else 0.0
-    stale = ((stale_files > 0 and ratio >= CACHE_STALE_RATIO)
-             or (oldest_age_days is not None
-                 and oldest_age_days > CACHE_OLD_DAYS))
+    ratio = (float(stale_files) / float(cache_files)) if cache_files else 0.0
+    stale = stale_files > 0 and ratio >= CACHE_STALE_RATIO
     return big, stale, ratio
 
 
@@ -1287,7 +1290,7 @@ def decide_rendering(config_path, settings):
         detail="Source: %s" % config_path)
 
 
-def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
+def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
                   stale_files):
     """PF-06. The local display and geoprocessing cache.
 
@@ -1302,7 +1305,7 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
             result="There is no local cache folder yet.",
             observed="%s  <absent>" % path,
             expected="Present, modest and self-clearing.")
-    big, stale, ratio = cache_triggers(total_bytes, files, oldest_age_days,
+    big, stale, ratio = cache_triggers(total_bytes, files, cache_files,
                                        stale_files)
     if big or stale:
         why = []
@@ -1310,8 +1313,10 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
             why.append("is large (%s in %d files)"
                        % (format_bytes(total_bytes), files))
         if stale:
-            why.append("is mostly old files Pro no longer uses (%.0f%% older "
-                       "than %d days)" % (ratio * 100.0, CACHE_STALE_DAYS))
+            why.append("is mostly old cache files Pro no longer uses (%d of "
+                       "%d, %.0f%%, are older than %d days)"
+                       % (stale_files, cache_files, ratio * 100.0,
+                          CACHE_STALE_DAYS))
         result = "The local cache %s." % " and ".join(why)
     else:
         result = ("The local cache is a normal size (%s)."
@@ -3462,11 +3467,11 @@ def probe_caches(env, facts):
     total = sum([e.size for e in files])
     now = env.now()
     oldest = min([e.mtime for e in files]) if files else now
-    stale = len([e for e in files
-                 if e.name.lower().endswith(".cache")
-                 and (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
+    cache_files = [e for e in files if e.name.lower().endswith(".cache")]
+    stale = len([e for e in cache_files
+                 if (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
     return decide_caches(path, True, total, len(files), stamp(oldest),
-                         (now - oldest) / 86400.0, stale)
+                         len(cache_files), stale)
 
 
 def probe_index(env, facts):
@@ -6015,35 +6020,42 @@ def self_test():
     check(cfg_line(settings, "CreateProjectBackups")
           == "CreateProjectBackups = True", "a present one prints its value")
 
-    big, stale, ratio = cache_triggers(0, 14, 700.0, 14)
+    big, stale, ratio = cache_triggers(0, 14, 14, 14)
     check(stale and not big,
           "fourteen files of which all fourteen are orphaned is stale: the "
           "absolute count this replaced was dead code on a folder Pro keeps "
           "under fifty files, and reported PASS on exactly the state its own "
           "expected text calls the failure  <-- pinned defect")
     check(abs(ratio - 1.0) < 1e-9, "and the stale fraction is reported as 100%")
-    check(cache_triggers(0, 100, 1.0, 50)[1] is False,
+    check(cache_triggers(0, 100, 100, 50)[1] is False,
           "half stale is not stale: the trigger is proportional, not a count")
-    check(cache_triggers(0, 100, 1.0, 85)[1] is True,
+    check(cache_triggers(0, 100, 100, 85)[1] is True,
           "eighty-five percent stale is")
-    check(cache_triggers(0, 3, 400.0, 0)[1] is True,
-          "and an old folder with nothing stale in it still trips the age "
-          "backstop")
-    check(cache_triggers(2 * 1024 ** 3, 1, 1.0, 0)[0] is True,
+    check(cache_triggers(0, 100, 100, 79)[1] is False
+          and cache_triggers(0, 100, 100, 80)[1] is True,
+          "and the ratio boundary is eighty percent, inclusive")
+    check(cache_triggers(0, 1000, 1000, 20)[1] is False,
+          "a thousand files with twenty stale is not stale, however old the "
+          "oldest one is: the oldest file is no longer an input at all  "
+          "<-- pinned defect")
+    check(cache_triggers(0, 100, 10, 10)[1] is True
+          and abs(cache_triggers(0, 100, 10, 10)[2] - 1.0) < 1e-9,
+          "ten cache files, all stale, among ninety fresh files of other "
+          "kinds is stale: the ratio counts cache files on both sides, where "
+          "it had divided by every file and read ten percent  "
+          "<-- pinned defect")
+    check(cache_triggers(0, 100, 0, 0)[1] is False,
+          "a folder with no cache files in it is not stale")
+    check(cache_triggers(2 * 1024 ** 3, 1, 1, 0)[0] is True,
           "two gigabytes is big by size")
-    check(cache_triggers(2 * 1024 ** 3 - 1, 1, 1.0, 0)[0] is False,
+    check(cache_triggers(2 * 1024 ** 3 - 1, 1, 1, 0)[0] is False,
           "one byte under it is not")
-    check(cache_triggers(0, 20000, 1.0, 0)[0] is True,
+    check(cache_triggers(0, 20000, 1, 0)[0] is True,
           "and twenty thousand files is big by count")
-    check(cache_triggers(0, 19999, 1.0, 0)[0] is False,
+    check(cache_triggers(0, 19999, 1, 0)[0] is False,
           "one file under it is not: both size triggers are pinned to their "
           "numbers, so reading the constant back would not prove them")
-    check(cache_triggers(0, 10, 90.0, 0)[1] is False,
-          "ninety days old is not yet old enough to trip the age backstop")
-    check(cache_triggers(0, 10, 91.0, 0)[1] is True,
-          "ninety-one days is: the backstop is ninety days, and it is what "
-          "catches a folder too small to trip either size trigger")
-    check(cache_triggers(0, 0, None, 0) == (False, False, 0.0),
+    check(cache_triggers(0, 0, 0, 0) == (False, False, 0.0),
           "an empty folder divides by nothing and triggers nothing")
     cache_root = r"C:\Users\editor\AppData\Local\ESRI\Local Caches"
     aged_cache = probe_caches(
@@ -6051,6 +6063,34 @@ def self_test():
                 tree={cache_root: [("new.cache", 1024, 20, 0, False),
                                    ("old.cache", 1024, 40, 0, False),
                                    ("old.log", 1024, 40, 0, False)]}), {})
+    check(aged_cache["status"] == "Pass"
+          and "mostly old" not in aged_cache["result"],
+          "and one of two is half, under the eighty percent ratio, so that "
+          "cache passes")
+
+    def cache_run(items):
+        return probe_caches(
+            FakeEnv(envvars={"LOCALAPPDATA": r"C:\Users\editor\AppData\Local"},
+                    tree={cache_root: items}), {})
+
+    one_ancient = cache_run([("g%d.cache" % n, 1024, 5, 0, False)
+                             for n in range(49)]
+                            + [("g49.cache", 1024, 400, 0, False)])
+    check(one_ancient["status"] == "Pass"
+          and "mostly old" not in one_ancient["result"],
+          "one cache file four hundred days old among forty-nine fresh ones "
+          "passes: the single oldest file used to trip a ninety-day "
+          "backstop and print 'mostly old files (0%)'  <-- pinned defect")
+    mixed_cache = cache_run([("a%d.cache" % n, 1024, 60, 0, False)
+                             for n in range(10)]
+                            + [("b%d.log" % n, 1024, 1, 0, False)
+                               for n in range(90)])
+    check(mixed_cache["status"] == "Warn"
+          and "10 of 10" in mixed_cache["result"]
+          and "100%" in mixed_cache["result"],
+          "ten stale cache files beside ninety fresh logs warn, and the "
+          "result names its population: ten of ten cache files, not ten of "
+          "a hundred files  <-- pinned defect")
     check("1 cache file(s) older than 30 days"
           in _join(aged_cache["observed"]),
           "of two cache files aged twenty and forty days one is stale: the "
@@ -6236,9 +6276,22 @@ def self_test():
 
     check(decide_caches("p", False, 0, 0, "n/a", None, 0)["status"] == "Info",
           "no cache folder is not a finding")
-    check(decide_caches("p", True, 1024, 3, "s", 2.0, 0)["status"] == "Pass",
+    check(decide_caches("p", True, 1024, 3, "s", 3, 0)["status"] == "Pass",
           "a small fresh cache passes")
-    stale_cache = decide_caches("p", True, 4096 * 14, 14, "s", 700.0, 14)
+    sparse_stale = decide_caches("p", True, 4096 * 1000, 1000, "s", 1000, 20)
+    check(sparse_stale["status"] == "Pass"
+          and "mostly old" not in sparse_stale["result"],
+          "a thousand files with twenty stale passes, and its text never says "
+          "'mostly old'  <-- pinned defect")
+    big_only = decide_caches("p", True, 3 * 1024 ** 3, 10, "s", 10, 0)
+    check(big_only["status"] == "Warn" and "is large" in big_only["result"]
+          and "mostly old" not in big_only["result"],
+          "a large cache with nothing stale names size alone")
+    both_cache = decide_caches("p", True, 3 * 1024 ** 3, 10, "s", 10, 10)
+    check("is large" in both_cache["result"]
+          and "10 of 10" in both_cache["result"],
+          "and one that is both names both triggers")
+    stale_cache = decide_caches("p", True, 4096 * 14, 14, "s", 14, 14)
     check(stale_cache["status"] == "Warn",
           "fourteen orphaned cache files warn  <-- pinned defect")
     check(stale_cache["autofixable"] is True, "and the cache has a fix here")

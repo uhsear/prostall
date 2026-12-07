@@ -79,7 +79,6 @@ PASS  a percent variable is expanded from the environment this run reads, never 
 ...
 PASS  fourteen files of which all fourteen are orphaned is stale: the absolute count this replaced was dead code on a folder Pro keeps under fifty files, and reported PASS on exactly the state its own expected text calls the failure  <-- pinned defect
 PASS  half stale is not stale: the trigger is proportional, not a count
-PASS  and an old folder with nothing stale in it still trips the age backstop
 PASS  one file under it is not: both size triggers are pinned to their numbers, so reading the constant back would not prove them
 PASS  of two cache files aged twenty and forty days one is stale: the window is thirty days, and the forty-day log sitting beside them is not counted because it is not a cache file  <-- pinned defect
 ----------------------------------------------------------------------
