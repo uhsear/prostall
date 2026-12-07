@@ -1206,36 +1206,123 @@ def decide_protemp(folders, temp_root):
 
 # ------------------------------------------------------- performance section
 
-def decide_pro_version(version, real, build, install_dir, exe_version):
-    """PF-04. The installed release. Always Info: a version is a fact.
+def pro_release(real, version, exe_version):
+    """"3.8.1": the release from the executable, else RealVersion, else Version.
 
-    A verdict would need a support matrix that goes stale, so this records the
-    build for the case instead of grading it.
+    The executable is the only source Esri's patches always update. The
+    registry Version and RealVersion keep the release the installer first
+    wrote, so a patched 3.8 still reads 3.8.0 there.
+    """
+    for source in (exe_version, real, version):
+        match = re.match(r"\s*(\d+)\.(\d+)(?:\.(\d+))?", "%s" % (source or ""))
+        if match:
+            return ".".join([part for part in match.groups() if part])
+    return None
+
+
+def fixed_file_version(fixed):
+    """"a.b.c.d" from the 13 DWORDs of a VS_FIXEDFILEINFO, or None.
+
+    The first DWORD must be the signature 0xFEEF04BD. dwFileVersionMS and
+    dwFileVersionLS are the fifth and sixth.
+    """
+    if fixed[0] != 0xFEEF04BD:
+        return None
+    return "%d.%d.%d.%d" % (fixed[4] >> 16, fixed[4] & 0xFFFF,
+                            fixed[5] >> 16, fixed[5] & 0xFFFF)
+
+
+def _update_key(name):
+    """The numeric parts of an Updates subkey name: "3.8_0_1" -> (3, 8, 0, 1)."""
+    return tuple([int(part) for part in re.findall(r"\d+", name)])
+
+
+def decide_pro_version(version, real, build, install_dir, exe_present,
+                       exe_version, updates):
+    """PF-04. The installed release and patch, read from ArcGISPro.exe.
+
+    version, real, build, install_dir: registry values, or None. exe_present:
+    whether ArcGISPro.exe exists. exe_version: its "a.b.c.d" file version, or
+    None when it could not be read. updates: [(subkey, name, qfe_id)] from the
+    registry Updates key, for display and for the patch cross-check.
+
+    Info is the normal answer: a version is a fact, and a patch list would go
+    stale. Warn only when the executable and the registry name different
+    releases, which an interrupted upgrade or a half-removed install leaves.
     """
     title = "ArcGIS Pro version"
-    if not version and not exe_version:
+    registry = real or version
+    release = pro_release(real, version, exe_version)
+    if not release:
         return dict(
             cid="PF-04", category="ArcGISPro", status="Info", measured=False,
             title=title,
-            result="Could not check: ArcGIS Pro was not found in the registry "
-                   "or on disk.",
-            observed="The ArcGIS Pro registry key and the executable were both "
-                     "absent, so the installed version could not be read.",
+            result="Could not check: the ArcGIS Pro version could not be "
+                   "read from the registry or from ArcGISPro.exe.",
+            observed="The ArcGIS Pro registry key had no version%s, so the "
+                     "installed version could not be read."
+                     % (" and ArcGISPro.exe has no readable file version"
+                        if exe_present else " and ArcGISPro.exe was absent"),
             expected="A resolvable installed version.",
             fix="Confirm ArcGIS Pro is installed for all users, then run "
                 "prostall again.")
+    exe_mm = major_minor(exe_version)
+    mismatch = bool(exe_mm and major_minor(registry)
+                    and exe_mm != major_minor(registry))
+    # UNCONFIRMED: Esri documents no Updates layout. The subkey name
+    # "3.8_0_1" is read as release 3.8 and patch 1 from one machine.
+    same = sorted([(_update_key(sub), sub, name, qfe)
+                   for sub, name, qfe in updates
+                   if exe_mm and _update_key(sub)[:2]
+                   == tuple([int(p) for p in exe_mm.split(".")])
+                   and len(_update_key(sub)) >= 3])
+    exe_patch = int(exe_version.split(".")[2]) if (
+        exe_version and exe_version.count(".") >= 2
+        and exe_version.split(".")[2].isdigit()) else None
+    listed_patch = same[-1][0][-1] if same else None
+
+    parts = ["file %s" % exe_version if exe_version
+             else ("file version not read" if exe_present
+                   else "ArcGISPro.exe not found"),
+             "registry %s" % registry if registry else "registry not read"]
+    observed = ["Version = %s" % (version or "<absent>"),
+                "RealVersion = %s" % (real or "<absent>"),
+                "BuildNumber = %s" % (build or "<absent>"),
+                "InstallDir = %s" % (install_dir or "<absent>"),
+                "ArcGISPro.exe file version = %s" % (exe_version or "<absent>")]
+    for sub, name, qfe in sorted(updates, key=lambda u: _update_key(u[0])):
+        observed.append("Update %s = %s (%s)"
+                        % (sub, name or "<no name>", qfe or "<no QFE_ID>"))
+    if exe_patch and listed_patch == exe_patch:
+        parts.append("Patch %d installed" % exe_patch)
+    elif exe_patch and listed_patch is not None:
+        observed.append("ArcGISPro.exe is patch %d but the newest Updates key "
+                        "for it is patch %d, so the two disagree."
+                        % (exe_patch, listed_patch))
+    elif exe_patch:
+        observed.append("ArcGISPro.exe is patch %d but the registry has no "
+                        "Updates key for this release." % exe_patch)
+
+    if mismatch:
+        return dict(
+            cid="PF-04", category="ArcGISPro", status="Warn", title=title,
+            result="ArcGISPro.exe is release %s but the registry records %s: "
+                   "the installation is inconsistent." % (exe_mm,
+                                                          major_minor(registry)),
+            observed=observed,
+            expected="The executable and the registry name the same release.",
+            impact="Tools that read the registry, and support, are told one "
+                   "release while another one runs, and an interrupted "
+                   "upgrade can leave features missing.",
+            fix="Repair ArcGIS Pro from Apps in Settings, or run its "
+                "installer again, then run prostall again.")
     return dict(
-        cid="PF-04", category="ArcGISPro", status="Info",
-        title=title,
-        result="ArcGIS Pro %s is installed%s." % (
-            real or version or exe_version,
-            (", build %s" % build) if build else ""),
-        observed=["Version = %s" % (version or "<absent>"),
-                  "RealVersion = %s" % (real or "<absent>"),
-                  "BuildNumber = %s" % (build or "<absent>"),
-                  "InstallDir = %s" % (install_dir or "<absent>"),
-                  "ArcGISPro.exe file version = %s" % (exe_version or "<absent>")],
-        expected="The current patch for the installed release.",
+        cid="PF-04", category="ArcGISPro", status="Info", title=title,
+        result="ArcGIS Pro %s (%s)." % (release, "; ".join(parts)),
+        observed=observed,
+        expected="The current patch for the installed release. prostall "
+                 "cannot see newer patches offline; compare with Esri's "
+                 "patch list.",
         impact="Some display problems are specific to a Pro release, so "
                "support will ask for this.",
         fix="Note this version on any support case, and check whether Esri "
@@ -2639,6 +2726,57 @@ def stamp(epoch):
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(epoch))
 
 
+def _load_version_dll():
+    """version.dll with the argument types the three calls need.
+
+    Without argtypes and restype ctypes passes and returns C ints, which
+    truncates the 64-bit pointers in these calls.
+    """
+    import ctypes   # imported here so a non-Windows run never loads it
+    from ctypes import wintypes
+    version = ctypes.WinDLL("version", use_last_error=True)
+    version.GetFileVersionInfoSizeW.argtypes = [
+        wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    version.GetFileVersionInfoW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID]
+    version.GetFileVersionInfoW.restype = wintypes.BOOL
+    version.VerQueryValueW.argtypes = [
+        wintypes.LPCVOID, wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.UINT)]
+    version.VerQueryValueW.restype = wintypes.BOOL
+    return version
+
+
+def read_file_version(load_dll, path):
+    """"a.b.c.d" from a file's fixed version block, or None on any failure.
+
+    load_dll returns the version.dll handle. It is a parameter so the self-test
+    can make each of the three calls fail in turn.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        version = load_dll()
+        size = version.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(path, 0, size, buffer):
+            return None
+        block = wintypes.LPVOID()
+        length = wintypes.UINT()
+        if not version.VerQueryValueW(buffer, "\\", ctypes.byref(block),
+                                      ctypes.byref(length)):
+            return None
+        if length.value < 52:   # sizeof(VS_FIXEDFILEINFO)
+            return None
+        return fixed_file_version(
+            (wintypes.DWORD * 13).from_address(block.value))
+    except Exception:
+        return None
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -2777,6 +2915,17 @@ class Env(object):
             return bool(path) and os.path.isfile(path)
         except OSError:
             return False
+
+    def file_version(self, path):
+        """The numeric file version "a.b.c.d" of an executable, or None.
+
+        Reads the fixed version block, which is numbers and so does not
+        depend on the Windows display language. None means it could not be
+        read: no file, no version resource, or not Windows.
+        """
+        if not self.windows or not path:
+            return None
+        return read_file_version(_load_version_dll, path)
 
     def subdirs(self, path):
         """Immediate subdirectory names, newest first is not promised."""
@@ -3415,13 +3564,18 @@ def probe_pro_version(env, facts):
     install = env.reg(PRO_REG_KEY, "InstallDir")
     exe = pro_exe_path(env)
     facts["pro_exe"] = exe
-    exe_version = None
-    if env.isfile(exe):
-        exe_version = "present on disk"
-    return decide_pro_version(env.reg(PRO_REG_KEY, "Version"),
-                              env.reg(PRO_REG_KEY, "RealVersion"),
+    exe_present = env.isfile(exe)
+    exe_version = env.file_version(exe) if exe_present else None
+    version = env.reg(PRO_REG_KEY, "Version")
+    real = env.reg(PRO_REG_KEY, "RealVersion")
+    facts["pro_release"] = pro_release(real, version, exe_version)
+    updates_key = PRO_REG_KEY + r"\Updates"
+    updates = [(name, env.reg(updates_key + "\\" + name, "Name"),
+                env.reg(updates_key + "\\" + name, "QFE_ID"))
+               for name in env.reg_subkeys(updates_key)]
+    return decide_pro_version(version, real,
                               env.reg(PRO_REG_KEY, "BuildNumber"),
-                              install, exe_version)
+                              install, exe_present, exe_version, updates)
 
 
 def probe_rendering(env, facts):
@@ -3570,8 +3724,9 @@ def probe_geoprocessing(env, facts):
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
-    return decide_geoprocessing(env.reg(PRO_REG_KEY, "Version"), cache,
-                                gp_files, python_vars, active, clones, history)
+    release = facts.get("pro_release") or env.reg(PRO_REG_KEY, "Version")
+    return decide_geoprocessing(release, cache, gp_files, python_vars, active,
+                                clones, history)
 
 
 def probe_odbc(env, facts, opts):
@@ -5259,7 +5414,7 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None):
+                 dns=None, fileversions=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -5281,6 +5436,8 @@ class FakeEnv(Env):
         self._zips = dict([(_norm(k), v) for k, v in (zips or {}).items()])
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
+        self._fileversions = dict([(_norm(k), v)
+                                   for k, v in (fileversions or {}).items()])
         self.zip_reads = []
         self.written = []
 
@@ -5311,6 +5468,9 @@ class FakeEnv(Env):
 
     def isdir(self, path):
         return _norm(path) in self._tree
+
+    def file_version(self, path):
+        return self._fileversions.get(_norm(path))
 
     def isfile(self, path):
         parent = _norm(ntpath.dirname(path.replace("/", "\\")))
@@ -5539,6 +5699,8 @@ def fake_healthy():
                      "DirectoryCacheLifetime": 10,
                      "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None)},
         events=QUIET_LOGS,
+        fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
+                      "3.4.0.55405"},
         zips={projects + r"\Roads.aprx": (aprx_texts(".", "Roads.gdb", 0),
                                           False)})
 
@@ -5627,6 +5789,8 @@ def fake_sick():
         text={home + r"\user.config": USER_CONFIG_XML % ("True", "3", "FULL",
                                                          "True")},
         procs=["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
+        fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
+                      "3.4.0.55405"},
         mem=(8.0, 1.0),
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
@@ -6197,11 +6361,197 @@ def self_test():
     check("10 more folder(s) not listed" in _join(many["observed"]),
           "and a long list is truncated with a count of what it left out")
 
-    check(decide_pro_version(None, None, None, None, None)["status"] == "Info",
+    p38_none = decide_pro_version(None, None, None, None, False, None, [])
+    check(p38_none["status"] == "Info" and p38_none["measured"] is False,
           "no Pro install found: undetermined, and no verdict on a version "
           "nobody read")
-    check(decide_pro_version("3.4", "3.4.0", "5", "d", "e")["status"] == "Info",
-          "a version is a fact, so this check never carries a verdict")
+    p38_blind = decide_pro_version(None, None, None, None, True, None, [])
+    check(p38_blind["measured"] is False
+          and "could not be read" in p38_blind["observed"],
+          "an executable whose version cannot be read and no registry value "
+          "is undetermined and says so, not a version taken from nowhere")
+    check(decide_pro_version("3.4", "3.4.0", "5", "d", True, "3.4.0.5",
+                             [])["status"] == "Info",
+          "a version that matches the registry is a fact, so it carries no "
+          "verdict")
+
+    p38_update = ("3.8_0_1", "ArcGIS Pro 3.8 Patch 1 (3.8.1)",
+                  "QFE-38-PRO-Update381")
+    p38_mine = decide_pro_version("3.8.0.4371", "3.8.0", "4371",
+                                  "C:\\Program Files\\ArcGIS\\Pro\\", True,
+                                  "3.8.1.4371", [p38_update])
+    check(p38_mine["result"] == "ArcGIS Pro 3.8.1 (file 3.8.1.4371; registry "
+                                "3.8.0; Patch 1 installed).",
+          "a patched 3.8 reports the executable's 3.8.1 and Patch 1, not the "
+          "3.8.0 the registry kept and not the words 'present on disk'  "
+          "<-- pinned defect")
+    check("present on disk" not in p38_mine["result"]
+          + _join(p38_mine["observed"]),
+          "the old placeholder for the file version is gone  "
+          "<-- pinned defect")
+    check("Update 3.8_0_1 = ArcGIS Pro 3.8 Patch 1 (3.8.1) "
+          "(QFE-38-PRO-Update381)" in _join(p38_mine["observed"]),
+          "the Updates entry is listed with its name and QFE id, for display")
+    check("cannot see newer patches offline" in p38_mine["expected"],
+          "the expected line says newer patches are not visible offline")
+    p38_old = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                                 "3.7.2.1", [])
+    check(p38_old["status"] == "Warn" and "3.7" in p38_old["result"]
+          and "3.8" in p38_old["result"] and p38_old["fix"],
+          "an executable from another release than the registry names is "
+          "Warn, with a fix: the install is inconsistent  <-- pinned defect")
+    check(decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                             "3.8.0.4371", [])["status"] == "Info",
+          "the same release in both is not a mismatch")
+    p38_bare = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                                  "3.8.1.4371", [])
+    check("Patch" not in p38_bare["result"]
+          and "no Updates key" in _join(p38_bare["observed"]),
+          "with no Updates key there is no patch line, and the observed "
+          "lines say the key was not there")
+    p38_unread = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                                    None, [p38_update])
+    check(p38_unread["result"] == "ArcGIS Pro 3.8.0 (file version not read; "
+                                  "registry 3.8.0).",
+          "an executable whose version could not be read falls back to the "
+          "registry and says the file version was not read")
+    p38_exe_only = decide_pro_version(None, None, None, None, True,
+                                      "3.8.1.4371", [])
+    check(p38_exe_only["status"] == "Info" and p38_exe_only.get("measured") is not False
+          and "registry not read" in p38_exe_only["result"]
+          and p38_exe_only["result"].startswith("ArcGIS Pro 3.8.1"),
+          "the executable alone gives the version, and the result says the "
+          "registry was not read")
+    p38_no_exe = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", False,
+                                    None, [])
+    check("ArcGISPro.exe not found" in p38_no_exe["result"]
+          and p38_no_exe["result"].startswith("ArcGIS Pro 3.8.0"),
+          "a registry version with no executable on disk is reported, with "
+          "the missing executable named")
+    p38_ten = decide_pro_version(
+        "3.8.0.1", "3.8.0", "1", "d", True, "3.8.10.1",
+        [("3.8_0_10", "n10", "q10"), ("3.8_0_2", "n2", "q2"),
+         ("3.8_0_1", "n1", "q1")])
+    p38_ten_lines = [line for line in p38_ten["observed"]
+                     if line.startswith("Update ")]
+    check([line.split(" ")[1] for line in p38_ten_lines]
+          == ["3.8_0_1", "3.8_0_2", "3.8_0_10"]
+          and "Patch 10 installed" in p38_ten["result"],
+          "Updates keys are ordered by their numbers, so patch 10 follows "
+          "patch 2 and is the newest  <-- pinned defect")
+    p38_newer = decide_pro_version("3.8.0.1", "3.8.0", "1", "d", True,
+                                   "3.8.2.1", [p38_update])
+    check("Patch" not in p38_newer["result"]
+          and "patch 2 but the newest Updates key for it is patch 1"
+          in _join(p38_newer["observed"]),
+          "an executable newer than the newest Updates key is said to "
+          "disagree, and no patch is claimed")
+    p38_behind = decide_pro_version("3.8.0.1", "3.8.0", "1", "d", True,
+                                    "3.8.1.1", [("3.8_0_2", "n", "q")])
+    check("patch 1 but the newest Updates key for it is patch 2"
+          in _join(p38_behind["observed"]),
+          "an Updates key newer than the executable is said to disagree too")
+    p38_other = decide_pro_version("3.8.0.1", "3.8.0", "1", "d", True,
+                                   "3.8.1.1", [("3.7_0_2", "n", "q")])
+    check("Patch" not in p38_other["result"]
+          and "no Updates key for this release" in _join(p38_other["observed"]),
+          "an Updates key left from an earlier release is not counted as a "
+          "patch of this one")
+    class P38Dll(object):
+        """version.dll with each of the three calls able to fail in turn."""
+        def __init__(self, size=100, info=True, query=True, length=52):
+            self.size, self.info, self.query = size, info, query
+            self.length = length
+
+        def GetFileVersionInfoSizeW(self, path, handle):
+            return self.size
+
+        def GetFileVersionInfoW(self, path, handle, size, buffer):
+            return self.info
+
+        def VerQueryValueW(self, buffer, sub_block, block, length):
+            length._obj.value = self.length
+            return self.query
+
+    def p38_dll(**kwargs):
+        return lambda: P38Dll(**kwargs)
+
+    def p38_boom():
+        raise OSError("version.dll is not there")
+
+    check(read_file_version(p38_dll(size=0), "x") is None
+          and read_file_version(p38_dll(info=False), "x") is None
+          and read_file_version(p38_dll(query=False), "x") is None
+          and read_file_version(p38_dll(length=51), "x") is None,
+          "a file with no version block, a failed read or a block shorter "
+          "than VS_FIXEDFILEINFO has no version")
+    check(read_file_version(p38_boom, "x") is None,
+          "a version.dll that cannot be loaded is no version, not a crash")
+    p38_block = [0xFEEF04BD, 0x10000, 0, 0, (3 << 16) | 8, (1 << 16) | 4371]
+    check(fixed_file_version(p38_block + [0] * 7) == "3.8.1.4371",
+          "the fixed block's two version DWORDs are split into four numbers")
+    check(fixed_file_version([0xDEADBEEF] + p38_block[1:] + [0] * 7) is None,
+          "a block without the VS_FIXEDFILEINFO signature is not trusted")
+    check(pro_release("3.8.0", "3.8.0.4371", "3.8.1.4371") == "3.8.1"
+          and pro_release("3.8.0", "3.8.0.4371", None) == "3.8.0"
+          and pro_release(None, "3.4", None) == "3.4"
+          and pro_release(None, None, "junk") is None,
+          "the release comes from the executable, then RealVersion, then "
+          "Version, and is None when none of them parses")
+
+    def p38_env(exe_version, subkeys=None, install=None):
+        install = install or "C:\\Program Files\\ArcGIS\\Pro\\"
+        exe = install.rstrip("\\") + "\\bin\\ArcGISPro.exe"
+        return FakeEnv(
+            reg={PRO_REG_KEY: {"Version": "3.8.0.4371",
+                               "RealVersion": "3.8.0",
+                               "BuildNumber": "4371",
+                               "InstallDir": install},
+                 PRO_REG_KEY + "\\Updates\\3.8_0_1":
+                     {"Name": "ArcGIS Pro 3.8 Patch 1 (3.8.1)",
+                      "QFE_ID": "QFE-38-PRO-Update381"},
+                 r"HKCU\Software\ESRI\ArcGISPro\Settings":
+                     {"ProductDisplayVersion": "ArcGIS Pro 3.5.2"}},
+            subkeys=subkeys if subkeys is not None
+            else {PRO_REG_KEY + "\\Updates": ["3.8_0_1"]},
+            tree={install.rstrip("\\") + "\\bin":
+                  [("ArcGISPro.exe", 900000, 30, 0, False)]},
+            fileversions={exe: exe_version} if exe_version else {})
+
+    p38_facts = {}
+    p38_live = probe_pro_version(p38_env("3.8.1.4371"), p38_facts)
+    check("3.8.1" in p38_live["result"] and "Patch 1" in p38_live["result"]
+          and p38_facts["pro_release"] == "3.8.1",
+          "this machine's values through the probe: 3.8.1, Patch 1, and the "
+          "release is kept for the checks that need it")
+    check("3.5.2" not in p38_live["result"] + _join(p38_live["observed"]),
+          "the stale display version in the user's registry is never read or "
+          "printed")
+    p38_unread_facts = {}
+    p38_unread_run = probe_pro_version(p38_env(None), p38_unread_facts)
+    check("file version not read" in p38_unread_run["result"]
+          and p38_unread_facts["pro_release"] == "3.8.0",
+          "when the file version cannot be read the probe falls back to "
+          "RealVersion and says so")
+    p38_custom = probe_pro_version(
+        p38_env("3.8.1.4371", install="D:\\Apps\\Pro\\"), {})
+    check("3.8.1" in p38_custom["result"],
+          "the executable is found under a non-default InstallDir")
+    p38_noupd = probe_pro_version(p38_env("3.8.1.4371", subkeys={}), {})
+    check("Patch" not in p38_noupd["result"],
+          "with no Updates subkeys the probe claims no patch")
+    p38_mixed = probe_pro_version(p38_env("3.7.2.1"), {})
+    check(p38_mixed["status"] == "Warn",
+          "an old executable under a newer registry is Warn through the "
+          "probe as well")
+    p38_gp = fake_sick()
+    check("Pro release = 3.8.1" in _join(
+              probe_geoprocessing(p38_gp, {"pro_release": "3.8.1"})["observed"])
+          and "Pro release = 3.4" in _join(
+              probe_geoprocessing(p38_gp, {})["observed"]),
+          "the geoprocessing check judges clones against the release PF-04 "
+          "read from the executable, and falls back to the registry Version "
+          "when PF-04 did not run  <-- pinned defect")
 
     check(decide_rendering(None, {})["status"] == "Info",
           "no settings file: the display settings are undetermined")
@@ -6691,6 +7041,9 @@ def self_test():
         check(got.get(cid) == expected_run[cid],
               "the sick workstation reports %s %s  [got %s]"
               % (cid, expected_run[cid], got.get(cid)))
+    check("file 3.4.0.55405" in [c for c in document["checks"]
+                                 if c["id"] == "PF-04"][0]["result"],
+          "the whole run reads the executable's file version into PF-04")
     check(len(document["checks"]) == len(expected_run),
           "every registered check produced exactly one record")
     check(len(set([c["id"] for c in document["checks"]]))
@@ -7327,6 +7680,26 @@ def self_test():
     guid, plan_name = live.power_plan()
     check((guid is None) == (plan_name is None),
           "and the power plan answers both parts or neither")
+    live_version = live.file_version(sys.executable)
+    check(live_version is None
+          or re.match(r"^\d+\.\d+\.\d+\.\d+$", live_version) is not None,
+          "a file version read answers four numbers or None, on either "
+          "platform, and never a traceback")
+    check(live.windows is False or live_version is not None,
+          "on Windows the running interpreter has a readable file version")
+    version_dir = tempfile.mkdtemp(prefix="prostall-version-")
+    try:
+        check(live.file_version(os.path.join(version_dir, "no-such.exe"))
+              is None, "a file that does not exist has no version")
+        live_plain = os.path.join(version_dir, "plain.txt")
+        with open(live_plain, "w") as handle:
+            handle.write("no version resource in here")
+        check(live.file_version(live_plain) is None
+              and live.file_version("") is None,
+              "a file with no version resource, and an empty path, answer "
+              "None")
+    finally:
+        shutil.rmtree(version_dir, ignore_errors=True)
 
     # The same reads with the platform switched off, so both hosts walk the
     # branch the other one takes.
@@ -7337,6 +7710,7 @@ def self_test():
           and offline.processes("ArcGISPro.exe") is None
           and offline.network_drives() == []
           and offline.memory() == (None, None)
+          and offline.file_version(sys.executable) is None
           and offline.power_plan() == (None, None),
           "off Windows every Windows read answers absence, never a guess")
     check(offline.defender_preferences()[0] is None
