@@ -488,12 +488,13 @@ command that undoes them.
 
 | Id | Acts on | What it does |
 |---|---|---|
-| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running. |
+| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). PF-06 still warns about such a folder but offers no fix. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro. |
 
-Four gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
-`Fail` (an `Info` check is refused as not determined, never called healthy), and a per-user fix is
-refused when the session check failed. AP-01 also needs DL-12 to be a `Pass`: Pro running, or a
+Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
+`Fail` (an `Info` check is refused as not determined, never called healthy), it must be marked
+auto-fixable (PF-06 is not when its folder is a drive root, a shell folder or holds project files),
+and a per-user fix is refused when the session check failed. AP-01 also needs DL-12 to be a `Pass`: Pro running, or a
 process list nobody could read, refuses it. That last one matters on a
 remoted-in support session, where the per-user fix would write into the support account's hive and
 report success while changing nothing for the editor.
@@ -561,11 +562,13 @@ fixing, rather than calling the machine fine.
              "title": "Documents folder synced by OneDrive",
              "result": "The Documents folder has been moved into OneDrive, ...",
              "observed": "...", "expected": "...", "impact": "...", "fix": "...",
-             "autofixable": false, "measured": true, "detail": ""}]
+             "autofixable": false, "measured": true, "detail": "", "paths": []}]
 }
 ```
 
-Report format 2 added `result` and `measured` to every check. With `--json` and `--report`
+Report format 2 added `result` and `measured` to every check. `paths` lists the folders a check
+measured; PF-06 and DL-07 fill it, and the scripts and the Open folder links for those two use it.
+With `--json` and `--report`
 together, stdout stays one JSON document and the `report :` lines go to stderr.
 
 Diff that JSON against a workstation that is known to be fast. That is the fastest way to find what
@@ -600,10 +603,10 @@ each card. In "What to do next", each step also has:
 |---|---|---|
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
 | Leftover session folders (PF-07) | Recycle session folders older than 7 days | Previews first; `$Preview = $false` sends them to the Recycle Bin. Keeps any folder with a project file and any the report flagged |
-| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo |
+| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01 |
 | ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
 | Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop | Only writes the CSV |
-| Online-only OneDrive files (DL-07) | "Always keep on this device" for the project folder | Downloads the files |
+| Online-only OneDrive files (DL-07) | "Always keep on this device" for each project folder prostall inspected | Downloads the files. Never offered for a folder above `ArcGIS\Projects` |
 | Power plan (PF-15) | Switch to High performance | Yes, and prints the command to switch back |
 | Free disk space (PF-13) | List the biggest folders in the profile; open Storage Sense | No |
 | Graphics card (PF-11) | Open Windows graphics settings | No |
@@ -712,8 +715,10 @@ or recycles Pro's files checks that Pro is closed first.
 - `prostall.bat` must keep Windows line endings (`.gitattributes` makes git keep them). Saved with
   Unix line endings, cmd.exe can fail to find its labels.
 - If `--report` or `--html` cannot be written, the exit code is 64 whatever the findings were.
-- The HTML report finds paths in the evidence text by pattern. A path in an unusual sentence can
-  be cut short or missed; the full evidence is always under the card.
+- The HTML report finds paths in the evidence text by pattern, except for DL-07 and PF-06, which
+  list the folders the check measured. A path in an unusual sentence can be cut short or missed;
+  the full evidence is always under the card. The scripts for DL-07 and PF-06 never use a pattern
+  match: they act only on the measured folders.
 - The **Open folder** link uses `file:///`. Some browsers and policies block those links from a
   page; **Copy path** and pasting into File Explorer's address bar always works.
 

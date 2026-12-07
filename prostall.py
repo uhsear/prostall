@@ -305,7 +305,7 @@ def _join(value):
 
 def make_check(cid, category, title, status, observed, expected="", impact="",
                fix="", autofixable=False, dataloss=False, detail="",
-               measured=True, result=""):
+               measured=True, result="", paths=()):
     """Build one check record, or refuse.
 
     Four refusals, each one a defect somebody shipped:
@@ -317,6 +317,12 @@ def make_check(cid, category, title, status, observed, expected="", impact="",
        body that lies by accident; this catches one that lies on purpose.
     4. AutoFixable with no fix text. The summary offers those to the operator
        by id, so a fixable flag with nothing behind it is an offer of nothing.
+
+    paths is the folders the check measured, as the probe read them. A script
+    that acts on a folder is built from this list and never from the report
+    text: a path scraped from prose ends at the first " and " or ", ", which
+    turns a tenant named "Department of Planning and Development" into the
+    user's whole profile.
     """
     if status not in STATUSES:
         raise ValueError("status %r is not one of %s"
@@ -345,6 +351,7 @@ def make_check(cid, category, title, status, observed, expected="", impact="",
         "autofixable": bool(autofixable),
         "measured": bool(measured),
         "detail": detail,
+        "paths": [p for p in paths],
     }
 
 
@@ -871,14 +878,15 @@ def decide_placeholders(roots, inspected, placeholders):
                    "lock a file while Pro is writing to it.",
             fix="Move the projects out of OneDrive (see DL-05 and DL-06). "
                 "Until then, right-click the project folder and choose "
-                "\"Always keep on this device\".")
+                "\"Always keep on this device\".",
+            paths=list(roots))
     return dict(
         cid="DL-07", category="Storage", dataloss=True, status="Pass",
         title=title,
         result="No online-only files in the project folders.",
         observed="%d entries inspected under %s; no dehydrated item found."
                  % (inspected, "; ".join(roots)),
-        expected="No dehydrated items.")
+        expected="No dehydrated items.", paths=list(roots))
 
 
 def decide_offline_files(policy_value):
@@ -1286,12 +1294,51 @@ def decide_rendering(config_path, settings):
         detail="Source: %s" % config_path)
 
 
+# How deep the cache scan looks. The generated PowerShell uses depth - 1.
+CACHE_SCAN_DEPTH = 4
+
+# What a folder holds when it is somebody's work and not a cache.
+WORK_SUFFIXES = (".aprx", ".gdb", ".gdbtable", ".atbx")
+
+
+def _folder_key(path):
+    return (path or "").replace("/", "\\").rstrip("\\").lower()
+
+
+def cache_target_problem(path, shell_folders, names):
+    """Why this folder must not be moved aside as a cache, or None.
+
+    The Cache Path setting names whatever folder somebody typed into it, and
+    renaming that folder breaks every project path that runs through it. A
+    drive or share root, a Windows shell folder (or any folder that holds
+    one), and a folder with project or geodatabase files in it are never a
+    cache, so they are refused whatever their size.
+    """
+    key = _folder_key(path)
+    if not key:
+        return "no cache folder is named"
+    parts = [p for p in key.split("\\") if p]
+    if re.match(r"^[a-z]:$", key) or (key.startswith("\\\\")
+                                      and len(parts) <= 2):
+        return "it is a drive or share root"
+    for folder in shell_folders:
+        other = _folder_key(folder)
+        if other and (other == key or other.startswith(key + "\\")):
+            return "it is, or holds, %s" % folder
+    for name in names:
+        if name.lower().endswith(WORK_SUFFIXES):
+            return "it holds project or geodatabase files (%s)" % name
+    return None
+
+
 def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
-                  stale_files):
+                  stale_files, problem=None):
     """PF-06. The local display and geoprocessing cache.
 
     Not a data-loss cause. It is the one folder that grows unattended and that
     Pro does not reliably purge, so it is the cheapest thing to fix first.
+    problem is why cache_target_problem refused the folder: the check still
+    reports, but it offers no fix and no script that would rename it.
     """
     title = "Pro local cache"
     if not exists:
@@ -1300,7 +1347,7 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
             title=title,
             result="There is no local cache folder yet.",
             observed="%s  <absent>" % path,
-            expected="Present, modest and self-clearing.")
+            expected="Present, modest and self-clearing.", paths=[path])
     big, stale, ratio = cache_triggers(total_bytes, files, oldest_age_days,
                                        stale_files)
     if big or stale:
@@ -1315,26 +1362,33 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
     else:
         result = ("The local cache is a normal size (%s)."
                   % format_bytes(total_bytes))
+    observed = [path,
+                "%s in %d files; oldest %s; %d cache file(s) older than %d days"
+                % (format_bytes(total_bytes), files, oldest, stale_files,
+                   CACHE_STALE_DAYS),
+                "stale fraction %.0f%%; size trigger %s; staleness trigger %s"
+                % (ratio * 100.0, big, stale)]
+    if problem:
+        observed.append("not safe to move aside: %s" % problem)
     return dict(
         cid="PF-06", category="Cache", status="Warn" if (big or stale) else "Pass",
-        title=title, result=result,
-        observed=[path,
-                  "%s in %d files; oldest %s; %d cache file(s) older than %d days"
-                  % (format_bytes(total_bytes), files, oldest, stale_files,
-                     CACHE_STALE_DAYS),
-                  "stale fraction %.0f%%; size trigger %s; staleness trigger %s"
-                  % (ratio * 100.0, big, stale)],
+        title=title, result=result, paths=[path],
+        observed=observed,
         expected="A display and geoprocessing cache Pro is actually reusing, "
                  "not months of orphaned cache files. Pro does not reliably "
                  "purge these.",
         impact="A bloated cache slows Pro's start-up and map drawing over "
                "time. It does not affect saved data.",
-        fix="With Pro closed, run prostall with --apply to move the cache "
-            "folder aside; Pro builds a fresh one on the next start. prostall "
-            "renames the folder and never deletes it, and prints the command "
-            "to undo. To stop it growing, tick \"Clear cache when the "
-            "application closes\" in Project > Options > Display.",
-        autofixable=True)
+        fix=(("The cache folder is set to %s, and prostall will not move it "
+              "aside: %s. Point Pro's local cache at a folder of its own, "
+              "then run prostall again. " % (path, problem)) if problem else
+             "With Pro closed, run prostall with --apply to move the cache "
+             "folder aside; Pro builds a fresh one on the next start. "
+             "prostall renames the folder and never deletes it, and prints "
+             "the command to undo. ")
+            + "To stop it growing, tick \"Clear cache when the "
+              "application closes\" in Project > Options > Display.",
+        autofixable=not problem)
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
@@ -3198,14 +3252,25 @@ def onedrive_roots(env):
                         env.getenv("OneDriveConsumer")) if r]
 
 
-def documents_path(env):
-    """The Documents shell folder, expanded, or None."""
+def documents_path(env, name="Personal"):
+    """The Documents shell folder (or another one, by its value name), or None."""
     for key in (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"):
-        value = env.reg(key, "Personal")
+        value = env.reg(key, name)
         if value:
             return expand_vars(env, value)
     return None
+
+
+def protected_folders(env):
+    """The folders a cache must never be, or contain: where a person's work lives."""
+    return [f for f in ([documents_path(env), documents_path(env, "Desktop"),
+                         env.getenv("USERPROFILE")] + onedrive_roots(env)) if f]
+
+
+def cache_problem(env, path, names):
+    """cache_target_problem for this machine's shell folders."""
+    return cache_target_problem(path, protected_folders(env), names)
 
 
 def recent_projects(env, limit=12):
@@ -3436,7 +3501,7 @@ def probe_caches(env, facts):
     facts["cache_path"] = path
     if not env.isdir(path):
         return decide_caches(path, False, 0, 0, "n/a", None, 0)
-    entries, _ = env.scan(path, depth=4, limit=30000)
+    entries, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
     files = [e for e in entries if not e.isdir]
     total = sum([e.size for e in files])
     now = env.now()
@@ -3445,7 +3510,8 @@ def probe_caches(env, facts):
                  if e.name.lower().endswith(".cache")
                  and (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
     return decide_caches(path, True, total, len(files), stamp(oldest),
-                         (now - oldest) / 86400.0, stale)
+                         (now - oldest) / 86400.0, stale,
+                         cache_problem(env, path, [x.name for x in entries]))
 
 
 def probe_index(env, facts):
@@ -3893,6 +3959,9 @@ def apply_gate(checks, target, per_user):
                        "nothing known to fix" % target)
     if check["status"] not in ("Fail", "Warn"):
         return False, "%s is already healthy (%s)" % (target, check["status"])
+    if not check["autofixable"]:
+        return False, ("%s carries no automatic fix on this machine, so "
+                       "--apply leaves it alone. Follow its fix text" % target)
     if per_user:
         session = by_id(checks, "DL-00")
         if session is not None and session["status"] == "Fail":
@@ -3906,6 +3975,10 @@ def fix_cache_aside(env, checks, facts):
     path = facts.get("cache_path")
     if not path or not env.isdir(path):
         return None
+    entries, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
+    why = cache_problem(env, path, [x.name for x in entries])
+    if why:
+        raise ValueError("%s was not renamed: %s" % (path, why))
     moved = "%s.prostall-%s" % (path,
                                 time.strftime("%Y%m%d%H%M%S",
                                               time.gmtime(env.now())))
@@ -4273,13 +4346,31 @@ def find_paths(text):
     return found
 
 
+def is_projects_root(path):
+    """Is this the Projects folder, or something below it?
+
+    A script that tells OneDrive to keep every file in a folder must never get
+    a shallower one: Documents, a tenant root or the profile.
+    """
+    drive, rest = ntpath.splitdrive(path or "")
+    parts = [p.lower() for p in re.split(r"[\\/]+", rest) if p]
+    return bool(drive) and any([parts[n:n + 2] == ["arcgis", "projects"]
+                                for n in range(len(parts))])
+
+
 def folder_of(path):
     """The folder to open for a path: a file's parent, or the path itself."""
     return ntpath.dirname(path) if _FILE_EXT.search(path) else path
 
 
 def check_paths(check):
-    """The paths a person may want to open for this check."""
+    """The paths a person may want to open for this check.
+
+    The folders the check measured come first and are used as they are. Only
+    a check that carries none has its paths read out of its text.
+    """
+    if check.get("paths"):
+        return list(check["paths"])
     paths = find_paths("\n".join([check["observed"], check["detail"]]))
     if check["id"] == "PF-07":
         # The session folders are listed by name under one root. The ones
@@ -4345,6 +4436,34 @@ _CACHE_PATH = (
     # a trailing backslash would put the dated folder inside the cache
     "    $cache = $cache.TrimEnd('\\')\n")
 
+# Pro's cache folder is whatever the Cache Path setting names, so the same
+# refusal as cache_target_problem runs here, at the time the script runs. It
+# leaves $why set to the reason, or empty when the folder may be moved.
+_CACHE_GUARD = (
+    "    $cacheUnsafe = {\n"
+    "        param($p)\n"
+    "        $full = $p.TrimEnd('\\')\n"
+    "        if ($full -match '^[A-Za-z]:$' -or $full -match "
+    "'^\\\\\\\\[^\\\\]+\\\\[^\\\\]+$') { return 'it is a drive or share root' }\n"
+    "        $shell = @([Environment]::GetFolderPath('Desktop'), "
+    "[Environment]::GetFolderPath('MyDocuments'), $env:USERPROFILE, "
+    "$env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer) |\n"
+    "                 Where-Object { $_ }\n"
+    "        foreach ($s in $shell) {\n"
+    "            $s = $s.TrimEnd('\\')\n"
+    "            if ($s -eq $full -or $s.StartsWith($full + '\\', "
+    "[StringComparison]::OrdinalIgnoreCase)) {\n"
+    "                return \"it is, or holds, $s\"\n"
+    "            }\n"
+    "        }\n"
+    "        $held = Get-ChildItem -LiteralPath $p -Recurse -Depth %d -Force "
+    "-ErrorAction SilentlyContinue |\n"
+    "                Where-Object { $_.Name -match "
+    "'\\.(aprx|gdb|gdbtable|atbx)$' } | Select-Object -First 1\n"
+    "        if ($held) { return \"it holds $($held.FullName)\" }\n"
+    "    }\n"
+    "    $why = & $cacheUnsafe $cache\n" % (CACHE_SCAN_DEPTH - 1))
+
 _GP_FILES = (
     "    $files = @(Get-ChildItem -LiteralPath $cache -File -Filter 'g*.cache' "
     "-ErrorAction SilentlyContinue |\n"
@@ -4375,19 +4494,26 @@ def _aside_script(*folders):
     return "& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + body + "}"
 
 
+_CACHE_REFUSED = ("    if ($why) { Write-Warning \"Not touching $cache because "
+                  "$why.\"; return }\n")
+
+
 def _gp_cache_script():
-    return "& {\n" + _PRO_CLOSED + _STAMP + _CACHE_PATH + _GP_FILES + "}"
+    return ("& {\n" + _PRO_CLOSED + _STAMP + _CACHE_PATH + _CACHE_GUARD
+            + _CACHE_REFUSED + _GP_FILES + "}")
 
 
 def _whole_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + "    & $aside $cache\n}")
+            + _CACHE_GUARD + _CACHE_REFUSED + "    & $aside $cache\n}")
 
 
 def _everything_script():
     exprs = dict(_FOLDERS)
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + "    & $aside $cache\n"
+            + _CACHE_GUARD
+            + "    if ($why) { Write-Warning \"Not touching $cache because "
+              "$why.\" } else { & $aside $cache }\n"
             + "".join(["    & $aside (%s)\n" % exprs[f]
                        for f in ("index", "addins", "history")])
             + "    Write-Host 'Done. Pro rebuilds these folders the next time "
@@ -4616,7 +4742,8 @@ def cleanup_scripts(check):
     only after a preview run that changes nothing.
     """
     cid = check["id"]
-    paths = check_paths(check)
+    # The folders the check measured. Never check_paths: that reads prose.
+    paths = list(check.get("paths") or [])
     out = []
     if cid == "PF-07":
         keep = re.findall(r"ArcGISProTemp\w+", check["detail"])
@@ -4672,7 +4799,7 @@ def cleanup_scripts(check):
             "            Write-Host \"Recycled: $($_.FullName)\"\n"
             "        }\n"
             "}" % (", ".join([_ps_quote(k) for k in keep]), _PRO_CLOSED)))
-    elif cid == "PF-06" and paths:
+    elif cid == "PF-06" and paths and check["autofixable"]:
         out.append((
             "Move the cache aside",
             "Does what --apply does: renames the cache folder so Pro builds a "
@@ -4680,7 +4807,7 @@ def cleanup_scripts(check):
             "Once Pro has worked well for a week, the renamed folder can go.",
             "& {\n"
             "    $Cache = %s\n"
-            "%s"
+            "%s%s%s"
             "    if (-not (Test-Path -LiteralPath $Cache)) {\n"
             "        Write-Warning \"There is no cache folder at $Cache.\"; "
             "return\n"
@@ -4693,7 +4820,8 @@ def cleanup_scripts(check):
             "    Write-Host \"To undo, close Pro and run: Rename-Item "
             "-LiteralPath '$(Join-Path (Split-Path $Cache) $name)' -NewName "
             "'$(Split-Path $Cache -Leaf)'\"\n"
-            "}" % (_ps_quote(paths[0]), _PRO_CLOSED)))
+            "}" % (_ps_quote(paths[0]), _PRO_CLOSED, _CACHE_GUARD,
+                   _CACHE_REFUSED)))
     elif cid == "DL-09":
         out.append((
             "Collect the crash files for a support case",
@@ -4737,21 +4865,28 @@ def cleanup_scripts(check):
             "        Export-Csv -LiteralPath $csv -NoTypeInformation\n"
             "    Write-Host \"Saved to $csv\"\n"
             "}" % EVENT_WINDOW_DAYS))
-    elif cid == "DL-07" and len(paths) > 0:
-        folder = ntpath.dirname(paths[0]) or paths[0]
+    elif cid == "DL-07" and [p for p in paths if is_projects_root(p)]:
+        # Only the project folders the check measured, quoted whole. A
+        # shallower folder would pin every file in the profile.
+        roots = [p for p in paths if is_projects_root(p)]
         out.append((
             "Keep the project folder on this computer",
-            "Tells OneDrive to download everything in the folder and keep it "
-            "here, the same as right-clicking it and choosing \"Always keep "
-            "on this device\". A stopgap until the projects move out of "
-            "OneDrive.",
+            "Tells OneDrive to download everything in the project folder and "
+            "keep it here, the same as right-clicking it and choosing "
+            "\"Always keep on this device\". A stopgap until the projects "
+            "move out of OneDrive.",
             "& {\n"
-            "    $Folder = %s\n"
-            "    attrib +P -U \"$Folder\"\n"
-            "    attrib +P -U \"$Folder\\*\" /S /D\n"
-            "    Write-Host \"OneDrive will download and keep everything under "
-            "$Folder.\"\n"
-            "}" % _ps_quote(folder)))
+            "    foreach ($Folder in @(%s)) {\n"
+            "        if ($Folder -notmatch '\\\\ArcGIS\\\\Projects(\\\\|$)') {\n"
+            "            Write-Warning \"$Folder is not a project folder, so it "
+            "was not pinned.\"; continue\n"
+            "        }\n"
+            "        attrib +P -U \"$Folder\"\n"
+            "        attrib +P -U \"$Folder\\*\" /S /D\n"
+            "        Write-Host \"OneDrive will download and keep everything "
+            "under $Folder.\"\n"
+            "    }\n"
+            "}" % ", ".join([_ps_quote(p) for p in roots])))
     elif cid == "PF-15":
         out.append((
             "Switch to the High performance power plan",
@@ -8249,6 +8384,221 @@ def self_test():
           and "Turn off ODBC tracing" not in healthy_html,
           "a step for a new check carries its own scripts, and only on the "
           "machine that needs them")
+
+    # ------------------------------------------ script targets come from facts
+    print("-" * 70)
+    print("scripts act on the folders the probes measured, not on report text")
+
+    def retenant(env, old, new):
+        """The same stand-in machine with its OneDrive folder renamed."""
+        env._tree = dict([(k.replace(old.lower(), new.lower()),
+                           (shown.replace(old, new), kids))
+                          for k, (shown, kids) in env._tree.items()])
+        env._zips = dict([(k.replace(old.lower(), new.lower()), v)
+                          for k, v in env._zips.items()])
+        env._env = dict([(k, v.replace(old, new)) for k, v in env._env.items()])
+        for values in env._reg.values():
+            for name in values:
+                if isinstance(values[name], str):
+                    values[name] = values[name].replace(old, new)
+        return env
+
+    tenants = [r"OneDrive - Department of Planning and Development",
+               r"OneDrive - City of St. Petersburg",
+               r"OneDrive - Acme, Inc",
+               r"OneDrive - Parcels 2024",
+               r"OneDrive - O'Brien"]
+    for tenant in tenants:
+        tenant_run = run(retenant(fake_sick(), "OneDrive - Example", tenant),
+                         opts_with())
+        pin_record = by_id(tenant_run["checks"], "DL-07")
+        projects = r"C:\Users\editor\%s\Documents\ArcGIS\Projects" % tenant
+        pin_scripts = [code for t, w, code in cleanup_scripts(pin_record)]
+        check(pin_record["status"] == "Warn" and pin_record["paths"] == [projects]
+              and check_paths(pin_record) == [projects],
+              "the project folder a tenant name with a word, a stop or a "
+              "comma in it is carried whole, as measured  <-- pinned defect")
+        check(len(pin_scripts) == 1
+              and "@(%s)" % _ps_quote(projects) in pin_scripts[0]
+              and "'C:\\Users\\editor'" not in pin_scripts[0],
+              "and the keep-on-this-device script names that folder and not "
+              "the profile above it  <-- pinned defect")
+    check("O''Brien" in cleanup_scripts(pin_record)[0][2],
+          "an apostrophe in the folder name is doubled inside the script's "
+          "quotes")
+
+    deep_root = r"D:\Parcels 2024\St. Lucie\Acme, Inc\ArcGIS\Projects"
+    two_roots = make_check(**decide_placeholders(
+        [r"C:\Users\a\ArcGIS\Projects", deep_root], 9, ["x"]))
+    check(two_roots["paths"] == [r"C:\Users\a\ArcGIS\Projects", deep_root]
+          and "'%s'" % deep_root in cleanup_scripts(two_roots)[0][2]
+          and r"'C:\Users\a\ArcGIS\Projects'" in cleanup_scripts(two_roots)[0][2],
+          "every project folder that was inspected is pinned, not only the "
+          "first  <-- pinned defect")
+    check("'\\\\ArcGIS\\\\Projects(\\\\|$)'" in cleanup_scripts(two_roots)[0][2],
+          "and the script itself refuses a folder that is not a project "
+          "folder")
+    shallow = make_check(**decide_placeholders(
+        [r"C:\Users\bob", r"C:\Users\bob\OneDrive - X\Documents"], 9, ["x"]))
+    check(cleanup_scripts(shallow) == [],
+          "a folder shallower than ArcGIS\\Projects gets no pin script, "
+          "because it would pin the profile  <-- pinned defect")
+    mixed = make_check(**decide_placeholders(
+        [r"C:\Users\bob", r"C:\Users\bob\ArcGIS\Projects"], 9, ["x"]))
+    check(cleanup_scripts(mixed)[0][2].count("'C:\\Users\\bob'") == 0
+          and "'C:\\Users\\bob\\ArcGIS\\Projects'" in cleanup_scripts(mixed)[0][2],
+          "and in a mixed list only the project folder is pinned")
+    unmeasured = make_check("DL-07", "Storage", "t", "Warn", "measured",
+                            fix="f", detail=r"see C:\Users\bob\ArcGIS\Projects")
+    check(cleanup_scripts(unmeasured) == [],
+          "a record that carries no measured folder gets no script, however "
+          "much its text looks like a path  <-- pinned defect")
+    check([is_projects_root(p) for p in (
+              r"C:\Users\a\ArcGIS\Projects", r"c:/users/a/arcgis/projects/x",
+              r"\\srv\share\ArcGIS\Projects", r"C:\Users\a\ArcGIS",
+              r"C:\ArcGIS\ProjectsOld", r"ArcGIS\Projects", "", None)]
+          == [True, True, True, False, False, False, False, False],
+          "the project-folder test needs a drive or share, and both names in "
+          "order, whole")
+
+    # PF-06, and AP-01: the folder that was measured is the folder that moves
+    def cache_machine(path, children, extra=None):
+        env = fake_sick()
+        env._procs = []
+        env._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+            "Cache Path"] = path
+        env._tree[_norm(path)] = (path, children)
+        for sub, kids in (extra or {}).items():
+            env._tree[_norm(sub)] = (sub, kids)
+        return env
+
+    stale_files = [("g%d.cache" % n, 4096, 700, 0, False) for n in range(14)]
+    spaced = r"D:\GIS and Mapping\ProCache"
+    spaced_env = cache_machine(spaced, stale_files)
+    spaced_run = run(spaced_env, opts_with(apply=True))
+    spaced_check = by_id(spaced_run["checks"], "PF-06")
+    spaced_script = cleanup_scripts(spaced_check)[0][2]
+    check(spaced_check["paths"] == [spaced] and check_paths(spaced_check)
+          == [spaced] and "$Cache = %s\n" % _ps_quote(spaced) in spaced_script,
+          "a cache folder with ' and ' in its name is the script's target "
+          "whole, not cut at the word  <-- pinned defect")
+    check([w for w in spaced_env.written if w[0] == "rename"][0][1] == spaced
+          and spaced_run["applied"][0]["result"].startswith(spaced + " -> "),
+          "and --apply renames that same folder, so the script and the fix "
+          "agree")
+    comma = r"D:\Acme, Inc\St. Lucie\Parcels 2024\Cache"
+    comma_check = by_id(run(cache_machine(comma, stale_files), opts_with())
+                        ["checks"], "PF-06")
+    check(comma_check["paths"] == [comma]
+          and "$Cache = %s\n" % _ps_quote(comma)
+          in cleanup_scripts(comma_check)[0][2],
+          "so is one with a comma, a full stop and a number in it  "
+          "<-- pinned defect")
+    apostrophe = r"D:\O'Brien\Cache"
+    apostrophe_check = by_id(run(cache_machine(apostrophe, stale_files),
+                                 opts_with())["checks"], "PF-06")
+    check("$Cache = 'D:\\O''Brien\\Cache'\n"
+          in cleanup_scripts(apostrophe_check)[0][2],
+          "and one with an apostrophe has it doubled")
+
+    # AP-01 and the cache scripts refuse a folder that is not a cache
+    check([cache_target_problem(p, [], []) is not None
+           for p in ("D:", "D:\\", "d:/", "\\\\srv\\share", "\\\\srv\\share\\",
+                     "")]
+          == [True] * 6,
+          "a drive root, a share root and no folder at all are never a "
+          "cache  <-- pinned defect")
+    check(cache_target_problem(r"D:\Pro\Cache", [], []) is None
+          and cache_target_problem("\\\\srv\\share\\cache", [], []) is None,
+          "a folder below a root is not refused for being near one")
+    shell = [r"C:\Users\editor\Documents", r"C:\Users\editor"]
+    check([cache_target_problem(p, shell, []) is not None for p in (
+              r"C:\Users\editor\Documents", r"c:\users\EDITOR\documents",
+              r"C:\Users\editor", "C:\\Users\\editor\\", r"C:\Users",
+              "C:/Users/editor")]
+          == [True] * 6
+          and cache_target_problem(r"C:\Users\editor2\Cache", shell, []) is None
+          and cache_target_problem(r"C:\Users\edit", shell, []) is None
+          and cache_target_problem(r"C:\Users\editor\AppData\Local\ESRI"
+                                   r"\Local Caches", shell, []) is None,
+          "a shell folder, a folder that holds one, and the profile are "
+          "refused, whatever the case or the slashes, and a sibling that only "
+          "shares the prefix is not  <-- pinned defect")
+    check([cache_target_problem(r"D:\GIS", [], [n]) is not None
+           for n in ("Roads.APRX", "Parcels.gdb", "a00000001.gdbtable",
+                     "Tools.atbx")] == [True] * 4
+          and cache_target_problem(r"D:\GIS", [], ["g1.cache", "x.aprx.bak",
+                                                   "notes.txt"]) is None,
+          "a folder holding a project, a geodatabase, a table or a toolbox is "
+          "refused, and the extension is matched at the end of the name "
+          "only  <-- pinned defect")
+
+    refused_cases = [
+        ("D:\\GIS", stale_files + [("Roads.aprx", 9, 1, 0, False)], None),
+        ("D:\\Data", stale_files, {"D:\\Data\\Parcels.gdb": [
+            ("a00000001.gdbtable", 9, 1, 0, False)]}),
+        ("D:\\", stale_files, None),
+        (r"C:\Users\editor", stale_files, None),
+        (r"C:\Users\editor\OneDrive - Example", stale_files, None),
+        (r"C:\Users\editor\OneDrive - Example\Documents", stale_files, None),
+    ]
+    for path, kids, extra in refused_cases:
+        if extra:
+            kids = kids + [("Parcels.gdb", 0, 1, 0, True)]
+        held = cache_machine(path, kids, extra)
+        held_run = run(held, opts_with(apply=True))
+        held_check = by_id(held_run["checks"], "PF-06")
+        check(held_check["status"] == "Warn"
+              and held_check["autofixable"] is False
+              and "not safe to move aside" in held_check["observed"]
+              and "will not move it" in held_check["fix"]
+              and cleanup_scripts(held_check) == [],
+              "a big cache folder that is really somebody's work still warns, "
+              "but offers no fix and no script that renames it  "
+              "<-- pinned defect")
+        check([r for r in held_run["applied"] if r["id"] == "AP-01"] == []
+              and [w for w in held.written if w[0] == "rename"] == []
+              and "PF-06" not in held_run["fixable"]
+              and [n for n in held_run["notes"] if n.startswith("skip [AP-01]")
+                   and "no automatic fix" in n],
+              "and --apply leaves it alone and says why  <-- pinned defect")
+    late = cache_machine(r"D:\Late", stale_files)
+    late_facts = {"cache_path": r"D:\Late"}
+    late._tree[_norm(r"D:\Late")] = (r"D:\Late", stale_files
+                                     + [("Roads.aprx", 9, 1, 0, False)])
+    raises(lambda: fix_cache_aside(late, [], late_facts),
+           "a folder that gained a project since the check ran is refused at "
+           "the moment of the rename, not trusted from the report")
+    check([w for w in late.written if w[0] == "rename"] == [],
+          "and nothing was renamed  <-- pinned defect")
+    check(apply_gate([make_check("PF-06", "c", "t", "Warn", "measured",
+                                 fix="f")], "PF-06", False)[0] is False,
+          "the apply gate refuses a check that is not marked auto-fixable")
+
+    # the same refusal, inside the generated PowerShell
+    cache_scripts = [("whole", _whole_cache_script()),
+                     ("gp", _gp_cache_script()),
+                     ("all", _everything_script()),
+                     ("one", cleanup_scripts(spaced_check)[0][2])]
+    check(all(["$cacheUnsafe" in code and "$why" in code
+               and "GetFolderPath('MyDocuments')" in code
+               and "GetFolderPath('Desktop')" in code
+               and "$env:USERPROFILE" in code and "$env:OneDrive," in code
+               for name, code in cache_scripts]),
+          "every script that renames the cache folder checks for a drive "
+          "root, a shell folder and the profile first")
+    check(all(["|".join([s[1:] for s in WORK_SUFFIXES]) in code
+               and "-Depth %d " % (CACHE_SCAN_DEPTH - 1) in code
+               for name, code in cache_scripts]),
+          "and for the same file types, to the same depth, as the probe")
+    check(all([code.index("& $cacheUnsafe") < code.index(move)
+               for name, code in cache_scripts
+               for move in ("& $aside $cache", "Move-Item -Destination",
+                            "Rename-Item -LiteralPath $Cache")
+               if move in code])
+          and all(["if ($why)" in code for name, code in cache_scripts]),
+          "and the check comes before the move, and stops it  "
+          "<-- pinned defect")
 
     # --------------------------------- geoprocessing and database start-up
     print("-" * 70)
