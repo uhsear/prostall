@@ -374,7 +374,7 @@ silent edit loss outranks every performance finding.
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
-| PF-26 | Whether a roaming profile carries the ESRI settings folder. |
+| PF-26 | Whether the ESRI settings folder lives on a roaming profile or a network-redirected AppData (Warn), or in an FSLogix or Citrix profile container (Info). |
 | PF-27 | Symbology that does not refresh after a field calculation. |
 | PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a build-up of geoprocessing XML log files. The `g*.cache` files themselves are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
