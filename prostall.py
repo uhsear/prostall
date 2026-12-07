@@ -6300,6 +6300,11 @@ def _self_test_body():
     stale_cache = decide_caches("p", True, 4096 * 14, 14, "s", 700.0, 14)
     check(stale_cache["status"] == "Warn",
           "fourteen orphaned cache files warn  <-- pinned defect")
+    big_cache = decide_caches("p", True, CACHE_BIG_BYTES, 50, "s", 2.0, 0)
+    check(big_cache["status"] == "Warn" and "is large" in big_cache["result"]
+          and "mostly old" not in big_cache["result"],
+          "a cache that is large but fresh warns for its size alone, and "
+          "does not say its files are old")
     check(stale_cache["autofixable"] is True, "and the cache has a fix here")
     check("never deletes" in stale_cache["fix"],
           "which renames the folder aside and prints the undo, because a "
@@ -8716,14 +8721,38 @@ def _self_test_body():
         check(json.loads(out)["prostall"] == 2 and "web page" in err,
               "with --json the page is still written and stdout stays one "
               "document")
+        no_dir = os.path.join(html_dir, "not-a-folder")
+        handle = io.open(no_dir, "w", encoding="utf-8")
+        handle.write("a file where the page's folder should be")
+        handle.close()
+        code, out, err = with_env(fake_healthy,
+                                  ["--html", os.path.join(no_dir, "r.html")])
+        check(code == 64 and "could not write the HTML report" in err,
+              "a page that cannot be written is a usage error naming the "
+              "reason, after the console report was already printed")
+
+        class NoBrowser(FakeEnv):
+            def open_file(self, path):
+                return "no program is registered for .html"
+
+        stuck = fake_healthy()
+        stuck.__class__ = NoBrowser
+        code, out, err = with_env(lambda: stuck, ["--html", target])
+        check("Could not open the web page automatically (no program is "
+              "registered for .html)" in out
+              and "Opened the web page" not in out and code in (0, 1, 2, 3),
+              "a browser that will not open says why and points at the file, "
+              "rather than claiming the page opened")
     finally:
         globals()["OPEN_HTML"] = quiet_open
         shutil.rmtree(html_dir, ignore_errors=True)
 
     # ------------------------------------------------- the one-click launcher
-    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "prostall.bat")
-    if os.path.isfile(launcher):
+    def launcher_checks(launcher):
+        """Assert on the launcher. Without the file there is nothing to
+        assert: prostall.py is one file and works when copied on its own."""
+        if not os.path.isfile(launcher):
+            return False
         handle = open(launcher, "rb")
         try:
             batch = handle.read().decode("ascii")
@@ -8737,6 +8766,169 @@ def _self_test_body():
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+        return True
+
+    launcher_dir = os.path.dirname(os.path.abspath(__file__))
+    launcher_checks(os.path.join(launcher_dir, "prostall.bat"))
+    check(launcher_checks(os.path.join(launcher_dir, "no-such-launcher.bat"))
+          is False,
+          "a missing launcher is skipped, not failed, so the script still "
+          "self-tests when it is copied somewhere on its own")
+
+    # ----------------------------------- reads and renders the main run skips
+    print("-" * 70)
+    print("the rest of the reading layer and the report, one branch at a time")
+    off_windows = Env()
+    off_windows.windows = False
+    check(off_windows.reg_values(r"HKCU\Software\ESRI") == {},
+          "off Windows a key has no values to list, rather than an error")
+
+    real_startfile = getattr(os, "startfile", None)
+    real_platform = sys.platform
+    real_popen = subprocess.Popen
+    launched = []
+
+    def fake_popen(argv, **kwargs):
+        launched.append(argv)
+
+    def opened_with(windows, platform, display):
+        opener = Env()
+        opener.windows = windows
+        opener.getenv = lambda name: display if name == "DISPLAY" else None
+        sys.platform = platform
+        del launched[:]
+        try:
+            return opener.open_file("page.html"), list(launched)
+        finally:
+            sys.platform = real_platform
+
+    def set_startfile(func):
+        """Make func os.startfile, or remove the name when func is None."""
+        if func is None:
+            vars(os).pop("startfile", None)
+        else:
+            os.startfile = func
+
+    page = os.path.abspath("page.html")
+    set_startfile(lambda path: launched.append(["startfile", path]))
+    subprocess.Popen = fake_popen
+    try:
+        check(opened_with(True, "win32", None) == (None, [["startfile", page]]),
+              "on Windows the page is handed to the shell's default program")
+        check(opened_with(False, "darwin", None) == (None, [["open", page]]),
+              "on a Mac it is opened with open")
+        check(opened_with(False, "linux", ":0") == (None, [["xdg-open", page]]),
+              "on Linux with a desktop it is opened with xdg-open")
+        check(opened_with(False, "linux", None)
+              == ("there is no desktop session to open it in", []),
+              "and with no desktop it is not opened at all")
+
+        def popen_fails(argv, **kwargs):
+            raise OSError("xdg-open is not installed")
+
+        subprocess.Popen = popen_fails
+        check(opened_with(False, "linux", ":0")[0]
+              == "xdg-open is not installed",
+              "a launcher that cannot start is a reason, not a traceback")
+        set_startfile(None)
+        check(opened_with(True, "win32", None)[0],
+              "and a Windows-only call on a platform without it is a reason "
+              "too")
+    finally:
+        subprocess.Popen = real_popen
+        set_startfile(real_startfile)
+
+    def lookup(infos):
+        def fake(*args, **kwargs):
+            if isinstance(infos, Exception):
+                raise infos
+            return infos
+        return fake
+
+    real_lookup = socket.getaddrinfo
+    try:
+        socket.getaddrinfo = lookup([
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.6", 0))])
+        found = live.resolve("gisdb01")
+        socket.getaddrinfo = lookup(socket.gaierror(11001, "getaddrinfo "
+                                                            "failed"))
+        missing = live.resolve("gisdb01")
+        socket.getaddrinfo = lookup(UnicodeError("label too long"))
+        unencodable = live.resolve("gisdb01")
+    finally:
+        socket.getaddrinfo = real_lookup
+    check(found[0] == ["10.0.0.5", "10.0.0.6"] and found[2] is None,
+          "a name's addresses are listed once each")
+    check(missing[0] is None and "getaddrinfo failed" in missing[2]
+          and unencodable[0] is None and "label too long" in unencodable[2],
+          "and a name that does not resolve, or cannot be encoded, is "
+          "None with the reason")
+
+    unreadable_cache = fake_healthy()
+    unreadable_cache._unreadable.add(_norm(
+        r"C:\Users\editor\AppData\Local\ESRI\Local Caches"))
+    gp_unread = by_id(run(unreadable_cache, opts_with())["checks"], "PF-30")
+    check("<could not list the geoprocessing cache files>"
+          in gp_unread["observed"]
+          and "no geoprocessing cache file yet" not in gp_unread["observed"],
+          "a cache folder that could not be opened is reported as unread, "
+          "not as holding no geoprocessing files  <-- pinned defect")
+    check(FakeEnv().isfile("") is False and FakeEnv().isfile(None) is False,
+          "an empty path is not a file, the way Env answers it")
+
+    notes_doc = dict(sick_doc, notes=[
+        "failed [AP-02] OSError: access denied",
+        "off [AP-02] turned off in FIXES_ENABLED",
+        "would apply [AP-01] Rename the cache",
+        "something no fix note looks like"])
+    notes_text = " ".join("\n".join(render(notes_doc)).split())
+    check("tried and failed (OSError: access denied)" in notes_text
+          and "turned off in FIXES_ENABLED." in notes_text
+          and "would apply" not in notes_text
+          and "something no fix note" not in notes_text,
+          "a failed fix and a turned-off fix are listed in the report, and a "
+          "note that is neither, or is not a fix note, is not")
+    empty_found = dict(by_id(sick_doc["checks"], "DL-05"), observed="")
+    check("Found:" not in "\n".join(render_check(empty_found, False, step=1)),
+          "a flagged check that observed nothing prints no empty Found list")
+    check(check_paths(dict(id="PF-07", observed="",
+                           detail="ArcGISProTemp12345")) == [],
+          "session folders with no root path to put them under name no path")
+    check([t for t, w, c in cleanup_scripts(dict(id="PF-30", observed="",
+                                                 detail=""))]
+          == ["Clear the geoprocessing cache files"],
+          "a geoprocessing finding with no old clone and no log build-up is "
+          "offered the cache clean-up and nothing else")
+    check([t for t, w, c in cleanup_scripts(dict(id="PF-31", observed="",
+                                                 detail=""))]
+          == ["List the SQL Server drivers"],
+          "an ODBC finding with tracing off is not offered the tracing "
+          "script")
+
+    real_org = globals()["HTML_ORG_NAME"]
+    globals()["HTML_ORG_NAME"] = "Acme <GIS>"
+    try:
+        org_html = render_html(healthy_doc)
+    finally:
+        globals()["HTML_ORG_NAME"] = real_org
+    check('<p class="org">Acme &lt;GIS&gt;</p>' in org_html,
+          "an organisation name is printed above the title, escaped")
+    check(_html_paths([], _Ids()) == [],
+          "a check with no folders lists none")
+    bare_card = "\n".join(_html_check(
+        make_check(cid="X-1", category="Test", title="t", status="Info",
+                   observed="", result="", impact="", detail=""), None,
+        _Ids()))
+    check('id="X-1"' in bare_card and "<details" not in bare_card,
+          "a card with nothing to expand has no empty details block")
+    applied_html = render_html(applied_run)
+    check("Changed by --apply:" in applied_html
+          and "To undo: <code" in applied_html
+          and "reg delete" in applied_html,
+          "every change --apply made is in the HTML report, with its undo "
+          "and a Copy button")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
