@@ -7247,6 +7247,10 @@ def self_test():
           "the report names every change that was made")
     check("To undo: reg delete" in applied_text,
           "and prints the undo for each one beside it")
+    applied_html = render_html(applied_run)
+    check("Changed by --apply:" in applied_html
+          and "To undo:" in applied_html and 'data-label="Copy"' in applied_html,
+          "the web page lists each change with its undo and a copy button")
     check(applying.isdir(cache_record["result"].split(" -> ")[1]),
           "the renamed folder is still there afterwards, with its contents")
     check(not applying.isdir(cache_record["result"].split(" -> ")[0]),
@@ -8619,6 +8623,94 @@ def self_test():
         check("no desktop" in (quiet.open_file(target) or ""),
               "off Windows with no desktop it declines rather than start a "
               "text browser in the terminal")
+        check(quiet.reg_values(r"HKCU\Environment") == {},
+              "and off Windows the registry has no values to read")
+
+        # open_file starts the viewer on each platform, with the starters
+        # stubbed so that no window or process opens during the test.
+        import subprocess
+        starts = []
+        absent = object()
+        real_startfile = getattr(os, "startfile", absent)
+        real_popen = subprocess.Popen
+        real_platform = sys.platform
+        os.startfile = lambda path: starts.append(("startfile", path))
+        subprocess.Popen = lambda argv, **kw: starts.append(("popen", argv))
+        try:
+            opener = Env()
+            opener.windows = True
+            opened_ok = opener.open_file(target)
+            opener.windows = False
+            sys.platform = "darwin"
+            mac_ok = opener.open_file(target)
+            sys.platform = "linux"
+            opener.getenv = lambda name: "x" if name == "DISPLAY" else None
+            linux_ok = opener.open_file(target)
+
+            def refuse(path):
+                raise OSError("the viewer is missing")
+
+            os.startfile = refuse
+            opener.windows = True
+            refused_why = opener.open_file(target)
+        finally:
+            sys.platform = real_platform
+            subprocess.Popen = real_popen
+            if real_startfile is absent:
+                del os.startfile
+            else:
+                os.startfile = real_startfile
+        check(opened_ok is None and starts[0] == ("startfile",
+                                                  os.path.abspath(target)),
+              "on Windows the page opens through the shell association")
+        check(mac_ok is None and starts[1][1][0] == "open"
+              and linux_ok is None and starts[2][1][0] == "xdg-open",
+              "on macOS it uses open, and on Linux with a display xdg-open")
+        check("viewer is missing" in (refused_why or ""),
+              "a viewer that cannot start is reported, not raised")
+
+        # resolve returns every address once, or the reason it failed.
+        def repeated_address(*args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.1", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.1", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.2", 0))]
+
+        def no_such_host(*args, **kwargs):
+            raise socket.gaierror(11001, "getaddrinfo failed")
+
+        real_lookup = socket.getaddrinfo
+        socket.getaddrinfo = repeated_address
+        try:
+            found_addresses = Env().resolve("twice.example")
+            socket.getaddrinfo = no_such_host
+            lost_name = Env().resolve("nowhere.example")
+        finally:
+            socket.getaddrinfo = real_lookup
+        check(found_addresses[0] == ["10.0.0.1", "10.0.0.2"]
+              and found_addresses[2] is None,
+              "a name that resolves lists each address once")
+        check(lost_name[0] is None and "getaddrinfo failed" in lost_name[2],
+              "and one that does not gives the reason and no addresses")
+
+        bad_target = os.path.join(target, "inside", "report.html")
+        code, out, err = with_env(fake_healthy, ["--html", bad_target])
+        check(code == USAGE_ERROR and "could not write the HTML report" in err,
+              "a page that cannot be written is exit 64 with the reason, "
+              "not a traceback")
+
+        def no_browser():
+            stand_in = fake_healthy()
+            stand_in.open_file = lambda path: "no browser is installed"
+            return stand_in
+
+        code, out, err = with_env(no_browser, ["--html", target])
+        check("Could not open the web page automatically" in out
+              and "no browser is installed" in out,
+              "when the page cannot be opened the report says so and names "
+              "the file to open by hand")
         code, out, err = with_env(fake_healthy, ["--json", "--html", target])
         check(json.loads(out)["prostall"] == 2 and "web page" in err,
               "with --json the page is still written and stdout stays one "
