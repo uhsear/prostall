@@ -8096,6 +8096,11 @@ def self_test():
                           "ended (Application Hang 1002)")],
                         [("Application", "x")], 3, [])["status"] == "Warn",
           "a Pro hang found in the logs that were read still warns")
+    check(decide_events([("2026-09-02 14:31:07", "Windows restarted without "
+                          "a clean shutdown (Kernel-Power 41)")],
+                        [("Application", "x")], 3, [])["status"] == "Warn",
+          "a dirty shutdown in the System log still warns when the "
+          "Application log is unread")
     sys_blind = decide_events([], [("System", "Access is denied.")], 3, [])
     check(sys_blind.get("measured", True) and "nothing recorded"
           in sys_blind["result"].lower(),

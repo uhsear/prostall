@@ -411,8 +411,9 @@ recovery lead for the lost work into the performance section and out of the act-
   No event is `Info`, never `Pass`: a hang the editor waits out leaves no event at all. The SMB
   client events are listed by id and level and are not interpreted, so a log holding only those
   is `Info` and stays out of the act-first list: a laptop off the VPN raises them without any Pro
-  hang. If the Application log, which holds the Pro crash and hang events, cannot be read, the
-  check is `Info` and unmeasured, whatever the other logs hold.
+  hang. If the Application log, which holds the Pro crash and hang events, cannot be read and no
+  crash, freeze or dirty shutdown was found in the logs that were read, the check is `Info` and
+  unmeasured. A crash, freeze or dirty shutdown found in another log still makes it `Warn`.
 - **DL-03, PF-05 and PF-08, user.config.** A `user.config` that cannot be read or is not XML
   leaves these checks `Info` and unmeasured, instead of reporting settings nobody saw. A setting
   missing from a readable file prints as `<absent>` and is not called "off".
