@@ -3,8 +3,10 @@
 Diagnose why ArcGIS Pro is slow on this workstation, and never report a finding the machine did
 not produce. Read-only by default: nothing changes, and no host is contacted unless you name it.
 Three flags write: `--report` creates three new files in a folder you name, `--html` writes one web
-page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click. The one read that crosses the network unasked is a project folder that already lives
-on a share, as Pro does when it opens the project.
+page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click.
+
+One read crosses the network without being asked: a project folder that already lives on a share.
+Pro reads that folder too when it opens the project.
 
 An editor tells you Pro takes five minutes to open, that it hangs for two or three minutes in the
 middle of an edit, and that sometimes the work they saved before the hang is gone afterwards. There
@@ -85,7 +87,7 @@ PASS  of two cache files aged twenty and forty days one is stale: the window is 
 ----------------------------------------------------------------------
 every decision, on both sides of its branch
 ...
-PASS  and the title says so, instead of printing the accusation with a PASS in front of it  <-- pinned defect
+PASS  and the result says so, instead of printing the accusation with a PASS in front of it  <-- pinned defect
 PASS  no Offline Files policy value: undetermined, and deliberately NOT inferred from the service start value, which is boot-started on stock Windows either way  <-- pinned defect
 PASS  no crash dump is Info, never Pass: a hang ended from Task Manager writes no dump at all, so no dump is absence of evidence  <-- pinned defect
 PASS  a portal answering in 800 ms passes, though the same 800 ms would warn against the database: the portal is allowed to be slower, and each probe carries its own allowance  <-- pinned defect
@@ -193,15 +195,18 @@ PASS  a false check, a missing exception, a wrong exception and an accepted argu
 PASS  not one of those four counted as a pass
 PASS  and every one of them printed a line the operator can see
 ----------------------------------------------------------------------
-674 assertions, 0 failed
+NNN assertions, 0 failed
 ```
+
+That output is shortened. The last line gives the real count. The count grows with every check
+that is added, so this page does not state it.
 
 ## Requirements
 
 Python 3.9 or newer. Standard library only: `argparse`, `collections`, `json`, `ntpath`, `os`,
-`re`, `socket`, `sys`, `time`, plus `winreg`, `ctypes`, `subprocess`, `shutil` and `zipfile`
-imported inside the functions that need them, and `xml.etree`, `io`, `tempfile` for the parsers
-and the self-test.
+`re`, `socket`, `sys`, `textwrap`, `time`, plus `winreg`, `ctypes`, `subprocess`, `shutil` and
+`zipfile` imported inside the functions that need them, `xml.etree` for the parsers, and `io`,
+`tempfile`, `runpy` and `types` for the self-test.
 It runs on ArcGIS Pro's Python and on a plain `python3`. `arcpy` is not used and the `arcgis`
 package is not needed.
 
@@ -220,7 +225,7 @@ exercises the reading layer itself against a real temporary directory and a real
 and runs the whole tool once, read-only, on the machine you run it on. That run is captured, not
 printed.
 
-The same 629 assertions pass on Windows (Python 3.13) and on Linux (Python 3.12), with identical
+The same assertions pass on Windows (Python 3.13) and on Linux (Python 3.12), with identical
 labels. That matters more than it sounds: the path logic answers questions about Windows paths,
 and two of the bugs it pins are cases where the standard library answers for the host instead of
 for the path. The reads that only exist on Windows are run twice, once with the platform switched
@@ -232,7 +237,25 @@ for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
 `powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
 writes one.
 
-## The existing alternatives
+## Verified on ArcGIS Pro 3.8
+
+The tool was run on 2026-12-07 on a Windows 11 workstation with ArcGIS Pro 3.8.0 (build 4371)
+installed. Every run was read-only. `--apply` was not used.
+
+- **Version.** PF-04 read `Version = 3.8.0.4371`, `RealVersion = 3.8.0` and `BuildNumber = 4371`
+  from `HKLM\SOFTWARE\ESRI\ArcGISPro`. It reported "ArcGIS Pro 3.8.0 is installed, build 4371."
+- **Whole run.** `python prostall.py --json` returned a record for all 32 checks. None of them
+  died. Three were `Skipped` because no `--sde-server` or `--portal` was given. Three more, DL-04,
+  DL-08 and PF-17, had no answer to read in an unelevated session and said so as `Info`.
+- **Pro's own Python.** Pro 3.8 ships Python 3.13. `--self-test` passed with zero failures under
+  `C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe -I`. A `--json` run under
+  that Python gave the same check counts as one under the system Python.
+- **Pro's files.** The checks read `user.config` (DL-03, PF-05, PF-08), the recent `.aprx`
+  projects (PF-22), the graphics preference (PF-11), the cache folder (PF-06) and the add-in
+  folders (PF-33). Each gave a result from what it read.
+
+Not tested on 3.8: an elevated run, a run with `--sde-server` or `--portal`, `--apply`, and any
+other Pro release. Treat a result from those as unproven until you have run it.
 
 ArcGIS Pro ships the [Diagnostic Monitor](https://doc.esri.com/en/arcgis-pro/latest/get-started/arcgis-diagnostic-monitor.html),
 opened with Ctrl+Alt+M while Pro is open, and it is the right tool for what it does. It traces Pro
@@ -258,13 +281,14 @@ Run it in the editor's own session, without elevation, while Pro is closed.
 The simplest way is to double-click **`prostall.bat`**, kept in the same folder as `prostall.py`.
 It:
 
-- finds a Python: ArcGIS Pro's own first, which is on every machine with Pro, then the `py`
+- finds a Python: ArcGIS Pro's own first, in its two usual install folders, then the `py`
   launcher, then `python`;
 - runs the check with `--report "%LOCALAPPDATA%\prostall\reports"`;
 - opens the web page;
 - ends with a one-line result and waits for a key, so the window does not close on you.
 
-It never runs `--apply`. To add options to every run, such as `--sde-server`, set
+It does not add `--apply` itself. It still passes on every option you type after it, so a
+`--apply` typed there runs the fixes. To add options to every run, such as `--sde-server`, set
 `PROSTALL_ARGS` at the top of the file; to send the reports elsewhere, change `REPORT_DIR` there.
 Options typed after it on a command line are passed through, for example
 `prostall.bat --no-open`.
@@ -282,7 +306,9 @@ host is contacted, apart from reading a recent project folder that already sits 
 python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Temp\properf
 ```
 
-That adds two bounded TCP probes and writes the report as text and as JSON.
+That adds two TCP connects, each bounded by `--timeout`, and a name lookup for the database server
+(PF-32), which `--timeout` does not bound. It also writes the report as text, JSON and HTML, and
+opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 
 ## Usage
 
@@ -291,11 +317,11 @@ That adds two bounded TCP probes and writes the report as text and as JSON.
 | `--self-test` | off | Run the offline assertions and exit. Wins over every other flag. |
 | `--verbose` | off | Print the evidence, expected values and details for every check, not only the ones that need action. |
 | `--json` | off | Print the report as JSON on stdout instead of the console form. Stdout is that one document and nothing else, also with `--report`. |
-| `--report DIR` | none | Write the text, JSON and HTML reports into this directory, creating it. Without it, or `--html`, nothing is written. |
+| `--report DIR` | none | Write the text, JSON and HTML reports into this directory, creating it, and open the HTML report in your browser unless `--no-open` is given. Without it or `--html`, nothing is written. |
 | `--html FILE` | none | Write the report as one web page to this file, creating its folder, and open it in the browser. See [The HTML report](#the-html-report). |
 | `--no-open` | off | Write the HTML report but do not open it. |
-| `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. A URL, a path or a space in the value is refused with exit 64. |
-| `--sde-port PORT` | `1433` | Port for that probe. |
+| `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. Give the host name only. A URL, a path, a space, `host,port`, `host:port` or `host\instance` is refused with exit 64. |
+| `--sde-port PORT` | `1433` | Port for that probe. A named SQL Server instance listens on its own port, and Oracle or PostgreSQL do not use 1433, so give the port the server really uses. Otherwise DL-10 reports a closed port as a problem. |
 | `--portal HOST` | none | TCP-probe this portal host on 443. Without it the probe is skipped. Refused like `--sde-server`. |
 | `--timeout MS` | `4000` | Bound on each network probe. |
 | `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
@@ -344,14 +370,14 @@ silent edit loss outranks every performance finding.
 | Id | What it measures |
 |---|---|
 | DL-00 | Whether the tool is running as the account that actually edits. If another profile carries the Pro data, every per-user result below is invalid. |
-| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. |
+| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It finds them by looking under `Documents\ArcGIS\Projects`, to two folder levels. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
-| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits. A junction or symbolic link is not a placeholder. |
+| DL-07 | Dehydrated Files-On-Demand placeholders in `Documents\ArcGIS\Projects`, read from the recall attribute bits. The walk goes two folder levels down and stops at 800 entries. A junction or symbolic link is not a placeholder. |
 | DL-08 | The Offline Files cache, read from the policy value and from nowhere else. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. |
-| DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
+| DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. The port is `--sde-port`, 1433 by default. A named SQL Server instance and a database that is not SQL Server listen elsewhere, so a closed port there is not a fault: give their real port. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. |
@@ -365,10 +391,10 @@ silent edit loss outranks every performance finding.
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
-| PF-06 | The local cache: size, and how much of it is orphaned. |
+| PF-06 | The local cache: its size, its file count, and how many `.cache` files are older than 30 days. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
-| PF-12 | Installed and free memory. |
+| PF-12 | Total and free physical memory, as Windows reports it. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
@@ -472,14 +498,16 @@ enforced rather than documented:
 | 0 | Nothing to act on, and at least one check other than DL-00 and DL-12 passed. |
 | 1 | Performance findings, none of them bearing on lost edits. |
 | 2 | At least one finding bearing on lost edits. |
-| 3 | No finding, and nothing was determined either. |
+| 3 | No finding, and nothing was determined either. In practice this is a host that is not Windows, where the registry cannot be read. |
 | 64 | A usage error, or `--report` or `--html` could not write its files. |
 
-Code 3 exists because a wrapper reads the exit code and never sees the note on stderr. A run that
-could read nothing, such as PowerShell blocked or a host that is not Windows, has no finding, and
-0 would tell the wrapper the machine is fine. DL-00 (who runs the tool) and DL-12 (whether Pro
-runs) can answer on a machine that read nothing else, so a `Pass` from either does not make a run
-determined. A finding outranks code 3.
+Code 3 exists because a wrapper reads the exit code and never sees the note on stderr. A run on a
+host whose registry could not be read has no finding, and 0 would tell the wrapper the machine is
+fine. DL-00 (who runs the tool) and DL-12 (whether Pro runs) can answer on a machine that read
+nothing else, so a `Pass` from either does not make a run determined. A finding outranks code 3.
+
+Blocked PowerShell is not code 3. The registry checks still answer, so the run exits 0, 1 or 2.
+The three checks that need PowerShell, DL-04, PF-02 and PF-17, report `Info` instead.
 
 ## The fixes
 
@@ -670,13 +698,13 @@ or recycles Pro's files checks that Pro is closed first.
   coverage.
 - It does not diagnose a network. `DL-10` says the host answered in so many milliseconds, and PF-03
   says how long a share took to list a folder. Why it was slow is somebody else's tool.
-- Branch coverage of the self-test is 100% on Windows (Python 3.13, `coverage run --branch`). The
-  `coverage` package is not a dependency of this repo, and it was not installed on the Linux host,
-  so the Linux figure was not measured. Two lines are proved against a stand-in and not against
-  the real thing: `Env.reg_write`, the one registry write that only `--apply` reaches, runs against
-  a stand-in `winreg` module and never touches the real registry, and the kill of a hung child
-  runs against a child that sleeps. A mistake in how the real registry reacts would show only
-  under `--apply`.
+- You can measure the branch coverage of the self-test with `coverage run --branch prostall.py
+  --self-test`. The `coverage` package is not a dependency of this repo. This page states no
+  figure, because the figure changes with every commit. Some code is proved against a stand-in and
+  not against the real thing. `Env.reg_write` is the one registry write that only `--apply`
+  reaches. It runs against a stand-in `winreg` module and never touches the real registry. The
+  kill of a hung child runs against a child that sleeps. A mistake in how the real registry
+  reacts would show only under `--apply`.
 - SMB client connectivity events are listed by id and level only and are not interpreted.
 - DL-04 cannot tell which adapter carries the session, so it warns on any physical adapter that is
   up. A Wi-Fi adapter left at the Windows default beside a wired adapter warns even when it carries
@@ -708,7 +736,9 @@ or recycles Pro's files checks that Pro is closed first.
 - The report carries the account name, local paths, connection file names (names only, never
   contents), exclusion paths and layer names. Read it before you send it to anyone.
 - `prostall.bat` waits for a key at the end, so it is for people, not for scheduled tasks. Call
-  `prostall.py` directly from a script.
+  `prostall.py` directly from a script. Add `--no-open` when the script uses `--report` or
+  `--html`, or the run opens the HTML page in a browser. Set `OPEN_HTML = False` in the
+  configuration block to turn that off for every run.
 - `prostall.bat` must keep Windows line endings (`.gitattributes` makes git keep them). Saved with
   Unix line endings, cmd.exe can fail to find its labels.
 - If `--report` or `--html` cannot be written, the exit code is 64 whatever the findings were.
