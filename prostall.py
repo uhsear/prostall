@@ -499,19 +499,53 @@ def is_network_path(path, network_drives=()):
 _ONEDRIVE_SEGMENT = re.compile(r"[\\/]onedrive( -|[\\/])", re.IGNORECASE)
 
 
-def is_onedrive_path(path, onedrive_roots=()):
-    """True when this path sits inside a OneDrive-synced tree."""
+def clean_root(root):
+    """A sync root as a bare backslash path, or "" when it cannot be trusted.
+
+    A drive-only root such as "C:" would otherwise class the whole drive as
+    synced, and a registry value that is not a string is not a path at all.
+    """
+    if not isinstance(root, str):
+        return ""
+    root = root.strip().replace("/", "\\").rstrip("\\")
+    if not root or re.match(r"^[A-Za-z]:$", root):
+        return ""
+    return root
+
+
+def is_onedrive_path(path, onedrive_roots=(), attrs=0):
+    """True when this path sits inside a OneDrive-synced tree.
+
+    attrs is the file attribute bits of the scan entry, when the caller has
+    one. A Files-On-Demand placeholder bit marks a synced item whatever the
+    folder is called or wherever it is mounted, so it backs up the roots.
+    """
     if not path or not path.strip():
         return False
     norm = path.replace("/", "\\")
     low = norm.lower()
     for root in onedrive_roots:
-        if root and low.startswith(root.replace("/", "\\").lower()):
+        root = clean_root(root).lower()
+        # The boundary matters: a bare prefix put OneDrive2 and
+        # "Contoso Archive" inside the roots OneDrive and Contoso.
+        if root and (low == root or low.startswith(root + "\\")):
             return True
-    return bool(_ONEDRIVE_SEGMENT.search("\\" + norm))
+    if _ONEDRIVE_SEGMENT.search("\\" + norm):
+        return True
+    return bool(attrs & PLACEHOLDER_ATTRS)
 
 
-def path_class(path, onedrive_roots=(), network_drives=()):
+def cloud_placeholder_only(path, onedrive_roots, attrs):
+    """True when only the placeholder bits, not a root, class this as synced.
+
+    The bits are generic cloud-file bits that Dropbox, Box and iCloud set as
+    well, so the report says "cloud-synced (placeholder)" for these.
+    """
+    return bool(attrs & PLACEHOLDER_ATTRS) and not is_onedrive_path(
+        path, onedrive_roots)
+
+
+def path_class(path, onedrive_roots=(), network_drives=(), attrs=0):
     """NETWORK, ONEDRIVE or LOCAL.
 
     Network wins over OneDrive: a redirected folder on a share pays SMB latency
@@ -520,7 +554,7 @@ def path_class(path, onedrive_roots=(), network_drives=()):
     """
     if is_network_path(path, network_drives):
         return "NETWORK"
-    if is_onedrive_path(path, onedrive_roots):
+    if is_onedrive_path(path, onedrive_roots, attrs):
         return "ONEDRIVE"
     return "LOCAL"
 
@@ -723,10 +757,12 @@ def decide_backup(config_path, settings, home_class):
                "is overwritten the next time Pro saves settings.")
 
 
-def decide_storage(entries):
+def decide_storage(entries, placeholders=()):
     """DL-05. Where the recently opened projects actually live.
 
-    entries: (path, when, class) newest first.
+    entries: (path, when, class) newest first. placeholders: the paths whose
+    only sign of syncing is a cloud-file placeholder bit, which Dropbox and
+    Box set as well as OneDrive.
 
     One title per check, and the outcome in the result. A title that stated
     the problem made a healthy machine print "[PASS] Active projects live on
@@ -746,7 +782,9 @@ def decide_storage(entries):
     lines = []
     remote = []
     for path, when, cls in entries:
-        lines.append("%-8s %s  %s" % (cls, when, path))
+        lines.append("%-8s %s  %s%s" % (
+            cls, when, path,
+            "  [cloud-synced (placeholder)]" if path in placeholders else ""))
         if cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
     if remote:
@@ -3192,10 +3230,40 @@ def read_settings(env, path):
     return parse_user_config(env.read_text(path))
 
 
+ONEDRIVE_ACCOUNTS_KEY = r"HKCU\Software\Microsoft\OneDrive\Accounts"
+SYNC_ENGINE_KEY = r"HKCU\Software\SyncEngines\Providers\OneDrive"
+
+
 def onedrive_roots(env):
-    return [r for r in (env.getenv("OneDrive"),
-                        env.getenv("OneDriveCommercial"),
-                        env.getenv("OneDriveConsumer")) if r]
+    """Every local folder OneDrive syncs, as clean paths without duplicates.
+
+    The OneDrive variables name only the personal and the main business
+    folder. A SharePoint library synced to a "<Site> - Documents" folder
+    under the user profile is named by none of them, and its folder name is localised, so the registry
+    is the language-neutral source. The scope cache is documented in a
+    community thread; the Business<N> UserFolder value and the SyncEngines
+    MountPoint are UNCONFIRMED, so every value is tolerated missing. HKCU is
+    the interactive user's hive: an elevated run under another administrator
+    reads the wrong one and finds fewer roots.
+    """
+    raw = [env.getenv("OneDrive"), env.getenv("OneDriveCommercial"),
+           env.getenv("OneDriveConsumer")]
+    for account in env.reg_subkeys(ONEDRIVE_ACCOUNTS_KEY):
+        if not account.lower().startswith("business"):
+            continue
+        key = ONEDRIVE_ACCOUNTS_KEY + "\\" + account
+        raw.append(env.reg(key, "UserFolder"))
+        raw.extend(env.reg_values(key + r"\ScopeIdToMountPointPathCache")
+                   .values())
+    for provider in env.reg_subkeys(SYNC_ENGINE_KEY):
+        raw.append(env.reg(SYNC_ENGINE_KEY + "\\" + provider, "MountPoint"))
+    roots = []
+    for value in raw:
+        root = clean_root(expand_vars(env, value)
+                          if isinstance(value, str) else None)
+        if root and root.lower() not in [r.lower() for r in roots]:
+            roots.append(root)
+    return roots
 
 
 def documents_path(env):
@@ -3208,7 +3276,7 @@ def documents_path(env):
     return None
 
 
-def recent_projects(env, limit=12):
+def recent_projects(env, limit=12, placeholders=None):
     """The most recently opened projects, newest first.
 
     Read from the project folders Pro leaves under the Documents tree plus the
@@ -3224,12 +3292,18 @@ def recent_projects(env, limit=12):
         entries, _ = env.scan(root, depth=2, limit=2000)
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
-                out.append((e.path, e.mtime))
-    out.sort(key=lambda pair: pair[1], reverse=True)
+                out.append((e.path, e.mtime, e.attrs))
+    out.sort(key=lambda item: item[1], reverse=True)
     onedrive = onedrive_roots(env)
     network = env.network_drives()
-    return [(path, stamp(when), path_class(path, onedrive, network))
-            for path, when in out[:limit]]
+    found = []
+    for path, when, attrs in out[:limit]:
+        if placeholders is not None and cloud_placeholder_only(
+                path, onedrive, attrs):
+            placeholders.add(path)
+        found.append((path, stamp(when),
+                      path_class(path, onedrive, network, attrs)))
+    return found
 
 
 def probe_session(env, facts):
@@ -3256,8 +3330,9 @@ def probe_backup(env, facts):
 
 
 def probe_storage(env, facts):
-    facts["recent"] = recent_projects(env)
-    return decide_storage(facts["recent"])
+    placeholders = set()
+    facts["recent"] = recent_projects(env, placeholders=placeholders)
+    return decide_storage(facts["recent"], placeholders)
 
 
 def probe_kfm(env, facts):
@@ -5945,6 +6020,119 @@ def self_test():
     check(path_class("C:/GIS/a.aprx") == "LOCAL",
           "forward slashes are normalised, because a shell folder value can "
           "carry either separator")
+
+    check(not is_onedrive_path(r"C:\Users\ed\OneDrive2\a.aprx",
+                               [r"C:\Users\ed\OneDrive"]),
+          "a root does not match a sibling folder that merely starts with its "
+          "name: the bare prefix put OneDrive2 inside OneDrive  <-- pinned "
+          "defect")
+    check(not is_onedrive_path(r"C:\Users\ed\Contoso Archive\a.aprx",
+                               [r"C:\Users\ed\Contoso"]),
+          "the same boundary holds for a library folder  <-- pinned defect")
+    check(is_onedrive_path(r"C:\Users\ed\Contoso", [r"C:\Users\ed\Contoso"])
+          and is_onedrive_path(r"c:\users\ED\contoso\x\a.aprx",
+                               [r"C:\Users\ed\Contoso" + "\\"]),
+          "the root itself matches, case is ignored and a trailing "
+          "backslash on the root is stripped")
+    check(not is_onedrive_path(r"C:\GIS\a.aprx", ["C:\\", "C:", "", "\\"])
+          and clean_root("C:\\") == "" and clean_root(None) == ""
+          and clean_root(7) == "" and clean_root(r"C:/a/b/") == r"C:\a\b",
+          "a drive-only root is ignored, because it would class the whole "
+          "drive as synced, and a value that is not a path is dropped  "
+          "<-- pinned defect")
+    check(is_onedrive_path(r"C:\GIS\a.aprx", (), 0x400000)
+          and is_onedrive_path(r"C:\GIS\a.aprx", (), 0x40000)
+          and path_class(r"C:\GIS\a.aprx", (), (), 0x400000) == "ONEDRIVE",
+          "a path with a recall bit is synced, whatever its folder is "
+          "called, because the folder name is localised")
+    check(not is_onedrive_path(r"C:\GIS\a.aprx", (), 0x80000)
+          and not is_onedrive_path(r"C:\GIS\a.aprx", (), 0x100000)
+          and path_class(r"C:\GIS\a.aprx", (), (), 0x80000 | 0x20) == "LOCAL",
+          "the pinned and unpinned bits alone leave a path LOCAL, because "
+          "attrib +p sets them on a plain local folder  <-- pinned defect")
+    check(cloud_placeholder_only(r"C:\GIS\a.aprx", [r"D:\x"], 0x400000)
+          and not cloud_placeholder_only(r"D:\x\a.aprx", [r"D:\x"], 0x400000)
+          and not cloud_placeholder_only(r"C:\GIS\a.aprx", [], 0),
+          "the placeholder label applies only when no root already matched")
+
+    od_key = r"HKCU\Software\Microsoft\OneDrive\Accounts"
+    sync_key = r"HKCU\Software\SyncEngines\Providers\OneDrive"
+    shell_key = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
+                 r"\User Shell Folders")
+    library = r"C:\Users\editor\Contoso\GIS Site - Documents"
+    check(onedrive_roots(FakeEnv()) == [],
+          "no OneDrive variable and no registry key gives no roots, without "
+          "an error")
+    check(onedrive_roots(FakeEnv(
+              envvars={"OneDrive": r"C:\Users\editor\OneDrive\\",
+                       "OneDriveCommercial": r"C:\Users\editor\OneDrive",
+                       "OneDriveConsumer": ""}))
+          == [r"C:\Users\editor\OneDrive"],
+          "the variables still give roots, cleaned and without duplicates")
+    mount_env = FakeEnv(
+        subkeys={sync_key: ["abc123"]},
+        reg={sync_key + r"\abc123": {"MountPoint": library}})
+    check(onedrive_roots(mount_env) == [library],
+          "a SyncEngines MountPoint is a root")
+    check(onedrive_roots(FakeEnv(
+              subkeys={od_key: ["Business1", "Personal", "Business2"]},
+              reg={od_key + r"\Business1": {"UserFolder": library},
+                   od_key + r"\Personal": {"UserFolder": r"C:\P"},
+                   od_key + r"\Business2": {"UserFolder": 5}}))
+          == [library],
+          "a Business account UserFolder is a root, a Personal account is "
+          "left to its variable and a non-string value is ignored")
+    scope_env = FakeEnv(
+        envvars={"USERPROFILE": r"C:\Users\editor"},
+        subkeys={od_key: ["Business1"]},
+        reg={od_key + r"\Business1\ScopeIdToMountPointPathCache": {
+                 "a1": r"%USERPROFILE%\Contoso\Team Site - Dokumente",
+                 "a2": "", "a3": b"\x00", "a4": "C:\\", "a5": "   ",
+                 "a6": r"%USERPROFILE%\Contoso\Team Site - Dokumente"}})
+    check(onedrive_roots(scope_env)
+          == [r"C:\Users\editor\Contoso\Team Site - Dokumente"],
+          "scope cache values are expanded, deduplicated, and the empty, "
+          "binary, drive-only and blank ones are ignored")
+    check(onedrive_roots(FakeEnv(
+              subkeys={od_key: ["Business1"]},
+              reg={od_key + r"\Business1": {"UserFolder": library}},
+              envvars={"OneDriveCommercial": library.lower()}))
+          == [library.lower()],
+          "a root already known from a variable is not added twice, whatever "
+          "its case")
+    docs = library + r"\Documents"
+    projects = docs + r"\ArcGIS\Projects"
+
+    def storage_env(extra_reg, attrs=0, subkeys=None):
+        reg = {shell_key: {"Personal": docs}}
+        reg.update(extra_reg)
+        return FakeEnv(
+            reg=reg, subkeys=subkeys,
+            tree={projects: [("Roads", 0, 1, 0, True)],
+                  projects + r"\Roads": [("Roads.aprx", 240000, 1, attrs,
+                                          False)]})
+    synced = probe_storage(
+        storage_env({sync_key + r"\abc123": {"MountPoint": library}},
+                    subkeys={sync_key: ["abc123"]}), {})
+    check(synced["status"] == "Fail"
+          and any(line.startswith("ONEDRIVE") for line in synced["observed"])
+          and not any("placeholder" in line for line in synced["observed"]),
+          "a project under a synced SharePoint library is stored in OneDrive "
+          "by the registry root, so DL-05 fails instead of passing  "
+          "<-- pinned defect")
+    unsynced = probe_storage(storage_env({}), {})
+    check(unsynced["status"] == "Pass",
+          "the same project with no registry root and no placeholder bit "
+          "is LOCAL, so the library is the only reason for the Fail")
+    placeholder = probe_storage(storage_env({}, attrs=0x400000), {})
+    check(placeholder["status"] == "Fail"
+          and any("[cloud-synced (placeholder)]" in line
+                  for line in placeholder["observed"]),
+          "a LOCAL-looking project with a recall bit is ONEDRIVE and the "
+          "line says it is cloud-synced by placeholder, not by OneDrive")
+    pinned_only = probe_storage(storage_env({}, attrs=0x80000), {})
+    check(pinned_only["status"] == "Pass",
+          "a project with only the pinned bit stays LOCAL")
 
     check(format_bytes(0) == "0 B", "zero bytes prints as bytes")
     check(format_bytes(2048) == "2.00 KB", "kilobytes")
