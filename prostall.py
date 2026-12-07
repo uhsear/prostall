@@ -6118,6 +6118,34 @@ def _self_test_body():
           "and the impact line says plainly that this does not protect "
           "the editor's feature edits, which is the whole reason the check is named that way")
 
+    def backup(enabled, minutes, home):
+        return decide_backup("c", {"CreateProjectBackups": enabled,
+                                   "CreateProjectBackupsIntervalMinutes":
+                                   minutes}, home)
+
+    check(backup("True", "5", "ONEDRIVE")["status"] == "Warn"
+          and "every 5 minutes" in backup("True", "5", "ONEDRIVE")["result"],
+          "five minutes is still the stall: the interval is inclusive  "
+          "<-- pinned defect")
+    check(backup("True", "6", "ONEDRIVE")["status"] == "Info"
+          and backup("True", "6", "NETWORK")["status"] == "Info",
+          "and six minutes is a setting, not a finding  <-- pinned defect")
+    check(backup("True", "5", "NETWORK")["status"] == "Warn"
+          and backup("True", "1", "NETWORK")["status"] == "Warn",
+          "a network home folder alone is enough, without OneDrive  "
+          "<-- pinned defect")
+    check(backup("True", "5", "LOCAL")["status"] == "Info",
+          "and a local home folder never is, at the boundary either")
+    check(backup("True", "0", "ONEDRIVE")["status"] == "Info"
+          and backup("True", "-3", "NETWORK")["status"] == "Info",
+          "an interval of zero or less is not read as a short one")
+    off_short = backup("False", "3", "ONEDRIVE")
+    check(off_short["status"] == "Info"
+          and off_short["result"] == "Project backups are off."
+          and backup(None, "3", "NETWORK")["status"] == "Info",
+          "backups turned off, or never set, do not warn however short the "
+          "interval and however remote the folder  <-- pinned defect")
+
     check(decide_storage([])["status"] == "Info",
           "no recent project: where the editor works is undetermined")
     local_only = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")])
