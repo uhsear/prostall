@@ -519,9 +519,10 @@ command that undoes them.
 | AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro. |
 
-Four gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
-`Fail` (an `Info` check is refused as not determined, never called healthy), and a per-user fix is
-refused when the session check failed. AP-01 also needs DL-12 to be a `Pass`: Pro running, or a
+Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
+`Fail` (an `Info` check is refused as not determined, never called healthy), it must carry an
+automatic fix (a `Warn` on a cache on a share or in OneDrive is refused, because prostall has no
+fix for it), and a per-user fix is refused when the session check failed. AP-01 also needs DL-12 to be a `Pass`: Pro running, or a
 process list nobody could read, refuses it. That last one matters on a
 remoted-in support session, where the per-user fix would write into the support account's hive and
 report success while changing nothing for the editor.
