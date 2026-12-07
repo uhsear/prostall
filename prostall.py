@@ -44,6 +44,7 @@ import ntpath
 import os
 import re
 import socket
+import struct
 import sys
 import textwrap
 import time
@@ -3128,6 +3129,7 @@ class Env(object):
         Only .json entries are read, each and all of them bounded.
         """
         import zipfile
+        import zlib
         out = []
         truncated = False
         total = 0
@@ -3146,6 +3148,11 @@ class Env(object):
                 total += info.file_size
                 out.append((info.filename,
                             archive.read(info).decode("utf-8", "replace")))
+        except (zipfile.BadZipfile, zlib.error, EOFError, NotImplementedError,
+                RuntimeError, OSError) as exc:
+            # A damaged member is this project's reason, not the whole
+            # check's: the caller records it and still reads the others.
+            return [], False, "%s: %s" % (type(exc).__name__, exc)
         finally:
             archive.close()
         return out, truncated, None
@@ -5713,6 +5720,14 @@ def self_test():
         else:
             check(False, "%s (no error raised)" % label)
 
+    def attempt(fn, *args):
+        """The result of fn, or the exception it raised, so one defect is a
+        FAIL line and not a traceback that ends the run."""
+        try:
+            return fn(*args)
+        except Exception as exc:
+            return exc
+
     def rejects(argv, label):
         """An argument list argparse must refuse.
 
@@ -7415,6 +7430,88 @@ def self_test():
         gone = live.time_listdir(os.path.join(zroot, "nope"))
         check(gone[0] is None and gone[2],
               "a folder that cannot be listed has no time, only a reason")
+        check(isinstance(attempt(int, "x"), ValueError)
+              and attempt(int, "7") == 7,
+              "the guard around a call returns what it raised")
+        deflated = os.path.join(zroot, "Deflated.aprx")
+        archive = zipfile.ZipFile(deflated, "w", zipfile.ZIP_DEFLATED)
+        try:
+            archive.writestr("GISProject.json", json.dumps(
+                {"type": "CIMGISProject", "layers": list(range(4000))}))
+        finally:
+            archive.close()
+        check(live.read_zip_json(deflated)[2] is None
+              and len(live.read_zip_json(deflated)[0]) == 1,
+              "a deflated project file reads cleanly before it is damaged")
+        pristine = io.open(deflated, "rb").read()
+        central = pristine.index(b"PK\x01\x02")
+
+        def damaged(name, edit):
+            blob = bytearray(pristine)
+            edit(blob)
+            path = os.path.join(zroot, name)
+            handle = io.open(path, "wb")
+            handle.write(bytes(blob))
+            handle.close()
+            return attempt(live.read_zip_json, path)
+
+        def flip(blob):
+            blob[30 + len("GISProject.json") + 8] ^= 0xFF
+
+        def bad_crc(blob):
+            struct.pack_into("<I", blob, central + 16, 1)
+
+        def encrypted(blob):
+            blob[central + 8] |= 1
+
+        def unknown_method(blob):
+            struct.pack_into("<H", blob, central + 10, 99)
+
+        for number, (label, edit) in enumerate((("a flipped byte in the deflate stream", flip),
+                            ("a wrong checksum", bad_crc),
+                            ("an encrypted member", encrypted),
+                            ("a compression method zipfile cannot read",
+                             unknown_method))):
+            outcome = damaged("d%d.aprx" % number, edit)
+            check(isinstance(outcome, tuple) and outcome[0] == []
+                  and outcome[1] is False and bool(outcome[2]),
+                  "%s is a reason for that project, not an exception  "
+                  "<-- pinned defect" % label)
+        def reason_of(outcome):
+            return (outcome[2] if isinstance(outcome, tuple)
+                    else "raised %s" % type(outcome).__name__)
+
+        check(reason_of(damaged("dflip.aprx", flip)).split(":")[0]
+              in ("error", "BadZipFile"),
+              "and a damaged deflate stream names its error class")
+        real_read = zipfile.ZipFile.read
+        for failure in (EOFError("ended before the end-of-stream marker"),
+                        OSError("the cloud file could not be recalled")):
+            def failing_read(self, name, pwd=None, _failure=failure):
+                raise _failure
+            zipfile.ZipFile.read = failing_read
+            try:
+                outcome = attempt(live.read_zip_json, good_zip)
+            finally:
+                zipfile.ZipFile.read = real_read
+            check(reason_of(outcome).startswith(type(failure).__name__),
+                  "a read that dies with %s is a reason, not an exception  "
+                  "<-- pinned defect" % type(failure).__name__)
+        check(reason_of(damaged("dmeth.aprx", unknown_method)).startswith(
+            "NotImplementedError"),
+            "and an unknown method is a NotImplementedError, named as one")
+        check(reason_of(damaged("denc.aprx", encrypted)).startswith(
+            "RuntimeError"),
+              "and an encrypted member is a RuntimeError, named as one")
+        flipped = os.path.join(zroot, "dflip.aprx")
+        mixed = attempt(probe_aprx, live, {"pro_running": False, "recent": [
+            (flipped, "t", "LOCAL"), (good_zip, "t", "LOCAL")]})
+        check(isinstance(mixed, dict) and mixed["status"] == "Warn"
+              and "refresh" in mixed["result"]
+              and flipped in _join(mixed["observed"])
+              and "unreadable" in _join(mixed["observed"]),
+              "one damaged project among two is reported, and the other is "
+              "still read and its refresh timer found  <-- pinned defect")
     finally:
         shutil.rmtree(zroot, ignore_errors=True)
 
