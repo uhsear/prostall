@@ -351,7 +351,7 @@ silent edit loss outranks every performance finding.
 | DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits. A junction or symbolic link is not a placeholder. |
 | DL-08 | The Offline Files cache, read from the policy value and from nowhere else. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. |
-| DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
+| DL-10 | A bounded TCP connect to the geodatabase host, with its latency. Only the connect is graded: the name lookup is reported beside it and judged by PF-32. Each address the name resolves to gets the whole `--timeout`. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. |
@@ -362,7 +362,7 @@ silent edit loss outranks every performance finding.
 | Id | What it measures |
 |---|---|
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
-| PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
+| PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. A share that does not answer within 5 seconds is `Fail` and is not opened again by PF-22 or PF-33. One folder that cannot be listed for another reason makes it `Info`. |
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
@@ -373,13 +373,13 @@ silent edit loss outranks every performance finding.
 | PF-15 | The active power plan. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
-| PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
+| PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. A project on a share that PF-03 found not answering is not opened. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
 | PF-27 | Symbology that does not refresh after a field calculation. |
 | PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a build-up of geoprocessing XML log files. The `g*.cache` files themselves are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
-| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
-| PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. Only with `--sde-server`. |
+| PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. A folder on a share that does not answer within 5 seconds counts as unreachable. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -415,7 +415,9 @@ recovery lead for the lost work into the performance section and out of the act-
   warns only when a recent project is on a share. The listing time is graded at 400 ms (Warn) and
   1500 ms (Fail). Those are this tool's allowances, not a published figure. Only the first two
   share folders are timed, and one folder that cannot be listed turns an otherwise fast reading
-  into `Info`: the folder nobody could list is the likely culprit.
+  into `Info`: the folder nobody could list is the likely culprit. A listing, a project read or an
+  add-in folder check that has not returned after 5 seconds is abandoned, because Windows would
+  wait tens of seconds per call on a dead share. A share that never answers is a `Fail`, not a gap.
 - **PF-17, Defender.** The `N/A: Must be an administrator to view exclusions` line is recognised and
   never compared as a path. Real-time scanning off, or lists hidden by
   `HideExclusionsFromLocalAdmins`, are `Info` too. Defender expands variables as LocalSystem, so an
@@ -700,7 +702,11 @@ or recycles Pro's files checks that Pro is closed first.
 - The name lookup for the two TCP probes is not bounded by `--timeout`, only the connects are.
 - It starts `powershell.exe`, `wevtutil`, `tasklist` and `powercfg` by name, and Windows also
   searches the current directory for a program name, so run it from a folder you control.
-- When PowerShell fails, the reason shown is its first line on stderr, which can be unhelpful.
+- When PowerShell fails, the reason shown is its first line on stderr, which can be unhelpful. Every
+  child process (`powershell.exe`, `wevtutil`, `tasklist`, `powercfg`) is given 30 seconds, and one
+  that is slower is reported as unread. Under Constrained Language Mode the UTF-8 output setting is
+  skipped, so a non-ASCII adapter name can print wrongly. The reads themselves are unchanged. That
+  mode was tested only by switching a normal session to it, not on a machine that enforces it.
   `wevtutil` output is decoded as UTF-8 with replacement characters, so a non-ASCII event field can
   be garbled.
 - A character that the console code page cannot hold prints as a `\uXXXX` escape when output is
