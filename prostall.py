@@ -7138,7 +7138,7 @@ def self_test():
           and not re.search(r"\bmove\b", cache_undo),
           "and the undo is a PowerShell rename, not the cmd move that nested "
           "the old folder inside the rebuilt one  <-- pinned defect")
-    check(cache_undo.index(".rebuilt-") < cache_undo.rindex("-NewName"),
+    check(0 < cache_undo.find(".rebuilt-") < cache_undo.rfind("-NewName"),
           "and it renames the folder Pro rebuilt out of the way before it "
           "puts the old one back  <-- pinned defect")
     applied_text = "\n".join(render(applied_run))
@@ -8412,7 +8412,7 @@ def self_test():
               u"C:\\bob\u2019s", u"C:\\bob\u2019s.prostall-1"),
           "and a curly quote is doubled too")
     check(quote_undo.count("-LiteralPath") == 4
-          and quote_undo.index("Test-Path") < quote_undo.index("Rename-Item"),
+          and 0 <= quote_undo.find("Test-Path") < quote_undo.find("Rename-Item"),
           "every path in it is literal, so [ and ] in a folder name are not "
           "wildcards, and the saved folder is checked for before anything "
           "moves  <-- pinned defect")
@@ -8466,8 +8466,8 @@ def self_test():
     check("(& $q $value)" in py_vars[0][2],
           "the Python-variable undo quotes the old value too, which can hold "
           "an apostrophe  <-- pinned defect")
-    check("$LASTEXITCODE" in [c for t, w, c in py_swap
-                              if t.startswith("Switch Pro")][0],
+    check("if ($LASTEXITCODE -ne 0)" in [c for t, w, c in py_swap
+                                         if t.startswith("Switch Pro")][0],
           "the environment switch checks proswap's exit code before it says "
           "Pro will use the new one")
     gp_script = [code for t, w, code in optional if "geoprocessing cache" in t
@@ -8478,13 +8478,13 @@ def self_test():
           and "Move-Item -Path" not in gp_script,
           "the g*.cache script moves each file on its own and reports how "
           "many actually moved, not how many it meant to  <-- pinned defect")
-    check(everything.index("if ($failed)") < everything.index("Write-Host "
-                                                              "'Done.")
+    check(0 < everything.find("if ($failed)") < everything.find("Write-Host "
+                                                                "'Done.")
           and everything.count("$failed++") == 4,
           "the all-at-once script says Done only when every folder moved")
-    check(reset.index("if ($failed)") < reset.index("reg export")
-          and reset.index("reg export") < reset.index("$LASTEXITCODE")
-          < reset.index("Rename-Item -LiteralPath $key")
+    check(0 < reset.find("if ($failed)") < reset.find("reg export")
+          < reset.find("if ($LASTEXITCODE -ne 0")
+          < reset.find("Rename-Item -LiteralPath $key")
           and "(aside|rebuilt)" in reset,
           "the settings reset stops before the registry when a folder did not "
           "move, and checks reg export worked before it renames the key  "
@@ -8564,6 +8564,40 @@ def self_test():
                       and os.path.isfile(os.path.join(cache, "g0.cache")),
                       "and running the undo a second time stops with a "
                       "message and leaves the restored folder where it is")
+            gp_cache = os.path.join(box, "gp", "Local Caches")
+            gp_aside = gp_cache + ".gp-aside-1"
+            for folder in (gp_cache, gp_aside):
+                os.makedirs(folder)
+            for folder, name, text in ((gp_aside, "g0.cache", u"old0"),
+                                       (gp_aside, "g5.cache", u"old5"),
+                                       (gp_cache, "g0.cache", u"rebuilt0"),
+                                       (gp_cache, "keep.txt", u"keep")):
+                with io.open(os.path.join(folder, name), "w") as handle:
+                    handle.write(text)
+            gp_undo = (_UNDO_GP
+                       .replace("@REBUILT@", _ps_quote(gp_cache + ".gp-rebuilt-"))
+                       .replace("@DEST@", _ps_quote(gp_aside))
+                       .replace("@CACHE@", _ps_quote(gp_cache)))
+            gp_run = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", gp_undo],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=120)
+            gp_kept = [d for d in os.listdir(os.path.join(box, "gp"))
+                       if ".gp-rebuilt-" in d]
+
+            def gp_text(*parts):
+                with io.open(os.path.join(*parts)) as handle:
+                    return handle.read()
+            check(not gp_run.stderr.strip() and len(gp_kept) == 1
+                  and gp_text(gp_cache, "g0.cache") == u"old0"
+                  and gp_text(gp_cache, "g5.cache") == u"old5"
+                  and gp_text(gp_cache, "keep.txt") == u"keep"
+                  and gp_text(box, "gp", gp_kept[0], "g0.cache") == u"rebuilt0"
+                  and not os.listdir(gp_aside),
+                  "run in PowerShell, the g*.cache undo moves a file Pro "
+                  "rebuilt aside before it puts the old one back, so the "
+                  "rebuilt one is kept and nothing is overwritten  "
+                  "<-- pinned defect")
         finally:
             shutil.rmtree(box, ignore_errors=True)
 
