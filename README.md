@@ -258,13 +258,17 @@ Run it in the editor's own session, without elevation, while Pro is closed.
 The simplest way is to double-click **`prostall.bat`**, kept in the same folder as `prostall.py`.
 It:
 
-- finds a Python: ArcGIS Pro's own first, which is on every machine with Pro, then the `py`
-  launcher, then `python`;
-- runs the check with `--report "%LOCALAPPDATA%\prostall\reports"`;
+- finds a Python 3.9 or later: ArcGIS Pro's own first, in the folder the registry names for the
+  install and then in the two usual folders, then the `py` launcher, then `python`. A Python older
+  than 3.9, such as the one ArcMap installs, is passed over;
+- runs the check with `--report "%LOCALAPPDATA%\prostall\reports"`, with Python started isolated
+  (`-I`), so a stray `PYTHONHOME` or `PYTHONPATH` cannot stop it;
 - opens the web page;
-- ends with a one-line result and waits for a key, so the window does not close on you.
+- ends with a one-line result and waits for a key, so the window does not close on you. A code
+  that is not a result, such as 64 or 70, says so and names no report folder.
 
-It never runs `--apply`. To add options to every run, such as `--sde-server`, set
+It only checks. It refuses `--apply` with exit 64 and tells you to run `python prostall.py --apply`
+from a command prompt with Pro closed. To add options to every run, such as `--sde-server`, set
 `PROSTALL_ARGS` at the top of the file; to send the reports elsewhere, change `REPORT_DIR` there.
 Options typed after it on a command line are passed through, for example
 `prostall.bat --no-open`.
@@ -719,6 +723,10 @@ or recycles Pro's files checks that Pro is closed first.
   `prostall.py` directly from a script.
 - `prostall.bat` must keep Windows line endings (`.gitattributes` makes git keep them). Saved with
   Unix line endings, cmd.exe can fail to find its labels.
+- On Windows the self-test also runs a copy of `prostall.bat` in a temporary folder, beside a
+  stand-in `prostall.py` that only prints and exits with a code it is given. That checks every exit
+  branch of the launcher and its refusal of `--apply` without diagnosing anything. The launcher
+  reads the registry key `HKLM\SOFTWARE\ESRI\ArcGISPro` (read only) to find a Python.
 - If `--report` or `--html` cannot be written, the exit code is 64 whatever the findings were.
   Every output that was asked for is still tried, each failure is named with its reason, and the
   files that were written are listed.

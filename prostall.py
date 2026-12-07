@@ -8725,11 +8725,104 @@ def self_test():
         check("\n" not in batch.replace("\r\n", ""),
               "prostall.bat has Windows line endings throughout, which cmd.exe "
               "needs to find its labels  <-- pinned defect")
-        check('"%SCRIPT%" --report' in batch and "--apply" not in batch,
-              "the launcher writes the report and never runs --apply")
+        check('"%PYEXE%" %PYARG% -I "%SCRIPT%" --report' in batch,
+              "the launcher writes the report, and starts Python isolated so "
+              "a stray PYTHONHOME cannot stop it  <-- pinned defect")
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+        check("reg query" in batch and "(3, 9)" in batch,
+              "it finds Pro through the registry, and accepts only a Python "
+              "3.9 or later  <-- pinned defect")
+
+    if os.name == "nt" and os.path.isfile(launcher):
+        # Run a copy of the real launcher beside a stand-in prostall.py that
+        # only prints and exits with the code it is told to. The launcher is
+        # byte for byte the shipped one; nothing is diagnosed or written.
+        bat_dir = tempfile.mkdtemp(prefix="prostall bat ")
+        try:
+            shutil.copy(launcher, os.path.join(bat_dir, "prostall.bat"))
+            handle = io.open(os.path.join(bat_dir, "prostall.py"), "w")
+            handle.write(u"import os, sys\n"
+                         u"print('STUB RAN isolated=%d args=%s' % "
+                         u"(sys.flags.isolated, ' '.join(sys.argv[1:])))\n"
+                         u"sys.exit(int(os.environ['STUB_EXIT']))\n")
+            handle.close()
+
+            def launch(args, code=0):
+                """(exit code, output) of the launcher, with no keyboard."""
+                env = dict(os.environ, STUB_EXIT=str(code))
+                # This interpreter is on the path, so the launcher can always
+                # find one even on a machine with neither Pro nor py.
+                env["PATH"] = (os.path.dirname(sys.executable) + os.pathsep
+                               + env.get("PATH", ""))
+                done = subprocess.run(
+                    ["cmd", "/c", ".\\prostall.bat"] + args, cwd=bat_dir,
+                    env=env, stdin=subprocess.DEVNULL, timeout=120,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    universal_newlines=True)
+                return done.returncode, done.stdout
+
+            code, shown = launch([])
+            check(code == 0 and "STUB RAN" in shown,
+                  "the launcher finds a Python 3.9 or later, this one at the "
+                  "least, and runs the script")
+            check("isolated=1" in shown,
+                  "the launcher ran Python isolated (-I)  <-- pinned "
+                  "defect")
+            for want, text in ((0, "nothing needs fixing"),
+                               (1, "some things are slowing"),
+                               (2, "at least one problem can cause lost"),
+                               (3, "almost nothing could be checked")):
+                code, shown = launch([], want)
+                check(code == want and "Result: " + text in shown
+                      and "Reports are saved in" in shown,
+                      "exit code %d prints its result and the report "
+                      "folder, and passes the code on" % want)
+            for want in (64, 70, 9, 255):
+                code, shown = launch([], want)
+                check(code == want and "Reports are saved" not in shown
+                      and "nothing needs fixing" not in shown
+                      and "slowing ArcGIS Pro" not in shown,
+                      "exit code %d is not read as a diagnostic result, "
+                      "and the launcher names no report folder  <-- "
+                      "pinned defect" % want)
+            code, shown = launch([], 9)
+            check("stopped unexpectedly, with code 9" in shown,
+                  "a code the launcher does not know says the run "
+                  "stopped unexpectedly  <-- pinned defect")
+            code, shown = launch([], 70)
+            check("stopped unexpectedly" in shown,
+                  "and so does 70")
+            code, shown = launch(["--apply"])
+            check(code == 64 and "STUB RAN" not in shown
+                  and "only checks" in shown,
+                  "--apply is refused before Python starts, so the "
+                  "launcher that says it changes nothing never does  "
+                  "<-- pinned defect")
+            code, shown = launch(["--no-open", "--APPLY"])
+            check(code == 64 and "STUB RAN" not in shown,
+                  "in any letter case")
+            code, shown = launch(["--self-test"], 1)
+            check(code == 1 and "Result:" not in shown
+                  and "not a workstation check" in shown
+                  and "slowing ArcGIS Pro" not in shown
+                  and "Checking this workstation" not in shown,
+                  "a self-test through the launcher is not reported as a "
+                  "finding  <-- pinned defect")
+            code, shown = launch(["--help"])
+            check(code == 0 and "nothing needs fixing" not in shown,
+                  "and --help is not reported as a healthy machine  "
+                  "<-- pinned defect")
+            code, shown = launch(["--report", "X", "--no-open"], 1)
+            check("where --report pointed" in shown
+                  and "Reports are saved in" not in shown
+                  and "--report X --no-open" in shown,
+                  "options typed after the launcher are passed on, and "
+                  "when one is --report the launcher does not name its "
+                  "own folder  <-- pinned defect")
+        finally:
+            shutil.rmtree(bat_dir, ignore_errors=True)
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
