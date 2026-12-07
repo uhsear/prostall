@@ -6835,10 +6835,12 @@ def self_test():
           == "Info",
           "the Better Battery power mode is Info, in braces and upper case "
           "too")
+    zero_mode = eff(ac_mode="00000000-0000-0000-0000-000000000000")
     check(eff(ac_mode=None)["status"] == "Pass"
-          and eff(ac_mode="00000000-0000-0000-0000-000000000000")["status"]
-          == "Pass",
-          "a missing or all-zero power mode is the default, not an error")
+          and zero_mode["status"] == "Pass"
+          and "not set, so Better Performance" in zero_mode["observed"],
+          "a missing or all-zero power mode is the default, not an error, "
+          "and is reported as the default")
     battery_only = eff(status=(0, 0), ac_mode=battery_mode, dc_mode=None)
     check(battery_only["status"] == "Info"
           and "Better Battery" not in battery_only["result"],
