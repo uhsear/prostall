@@ -670,7 +670,10 @@ or recycles Pro's files checks that Pro is closed first.
   `Documents\ArcGIS\Projects`. Pro keeps no list in the registry. A project that appears in none
   of them is not seen. When only the folder scan found projects, DL-05 is `Info` and says which
   folder it scanned instead of passing. A project file that OneDrive has not downloaded is listed
-  but never opened, so PF-22 reports it as online-only and unread.
+  but never opened, so PF-22 reports it as online-only and unread. Projects with a shortcut rank
+  first, by the shortcut's time. Projects only in Pro's list follow in Pro's own order, because a
+  share path is never stat-ed and has no time. Projects only the folder scan found rank last, so
+  they never push a listed project past the limit of 12.
 - It does not diagnose a network. `DL-10` says the host answered in so many milliseconds, and PF-03
   says how long a share took to list a folder. Why it was slow is somebody else's tool.
 - Branch coverage of the self-test is 100% on Windows (Python 3.13, `coverage run --branch`). The

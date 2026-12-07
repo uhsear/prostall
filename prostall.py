@@ -3447,9 +3447,11 @@ def recent_projects(env, limit=12):
     info names what was read, how many entries came from a real recent list,
     which folders were scanned and which files are online-only.
 
-    Ranked by when the shortcut was written, else by the file's own time. A
-    listed file that cannot be found has no time and ranks last, so the three
-    projects PF-22 reads are ones that exist.
+    Ranked in three tiers. A project with a shortcut comes first, by the
+    shortcut's time. A project only in Pro's list follows, in Pro's own order,
+    because a share path is never stat-ed and has no time. A project that only
+    the folder scan found comes last, by file time, so scan-only entries never
+    push a listed project past the limit.
 
     Nothing here opens a project. A file is only stat-ed, and a file that
     OneDrive has not downloaded is recorded in info["online_only"] so the
@@ -3471,7 +3473,8 @@ def recent_projects(env, limit=12):
         if source not in item["sources"]:
             item["sources"].append(source)
 
-    for path in pro_recent_list(env):
+    pro_list = pro_recent_list(env)
+    for path in pro_list:
         add(path, None, None, None, SOURCE_PRO)
     for path, opened in shortcut_projects(env):
         add(path, opened, None, None, SOURCE_LINKS)
@@ -3490,9 +3493,18 @@ def recent_projects(env, limit=12):
             seen = env.stat_file(item["path"])
             if seen:
                 item["mtime"], item["attrs"] = seen
-    ranked = sorted(merged.values(),
-                    key=lambda i: i["opened"] or i["mtime"] or 0,
-                    reverse=True)[:limit]
+    position = {}
+    for index, path in enumerate(pro_list):
+        position.setdefault(ntpath.normcase(path), index)
+
+    def rank(item):
+        if item["sources"] == [SOURCE_FOLDER]:
+            return (2, -(item["mtime"] or 0))
+        if item["opened"]:
+            return (0, -item["opened"])
+        return (1, position.get(ntpath.normcase(item["path"]), len(position)))
+
+    ranked = sorted(merged.values(), key=rank)[:limit]
     entries = []
     for item in ranked:
         when = item["opened"] or item["mtime"]
@@ -7272,7 +7284,9 @@ def self_test():
     # PF-22 must not open what OneDrive has not downloaded.
     facts = {"pro_running": False}
     storage = probe_storage(discovery, facts)
-    full_run = probe_aprx(discovery, facts)
+    cloud_first = [e for e in facts["recent"] if e[0] in (
+        projects + r"\Cloud.aprx", r"C:\GIS\Hydr.aprx")]
+    full_run = probe_aprx(discovery, dict(facts, recent=cloud_first))
     check("online-only, not opened" in _join(full_run["observed"])
           and projects + r"\Cloud.aprx" in [p for p, _w, _c in facts["recent"]]
         and projects + r"\Cloud.aprx" not in discovery.zip_reads
@@ -7307,6 +7321,33 @@ def self_test():
           and "every recent project" not in only["result"].lower(),
           "a machine whose only project is in the default folder gets an "
           "Info that names the folder, not a Pass  <-- pinned defect")
+    crowded = FakeEnv(
+        envvars={"APPDATA": home + r"\AppData\Roaming"},
+        reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+             r"Shell Folders": {"Personal": docs},
+             r"HKCU\Software\ESRI\ArcGISPro\Settings":
+                 {"UserConfigLocationRoaming": cfg_path}},
+        netdrives=["Z:"],
+        tree={ntpath.dirname(cfg_path): [("user.config", 900, 1, 0, False)],
+              docs: [("ArcGIS", 0, 0, 0, True)],
+              docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
+              projects: [("P%02d.aprx" % n, 5, n + 1, 0, False)
+                         for n in range(15)]},
+        text={cfg_path: with_recent(
+            USER_CONFIG_XML % ("False", "10", "OFF", "False"),
+            r"Z:\Share\A.aprx", r"\\srv\gis\B.aprx")})
+    crowd, crowd_info = recent_projects(crowded)
+    crowd_paths = [p for p, _w, _c in crowd]
+    check(crowd_paths[:2] == [r"Z:\Share\A.aprx", r"\\srv\gis\B.aprx"]
+          and len(crowd_paths) == 12 and crowd_info["listed"] == 2,
+          "two share projects that only Pro's list names stay ahead of 15 "
+          "scanned local projects and keep Pro's order, so the limit cuts "
+          "the scan and not the list  <-- pinned defect")
+    crowd_storage = probe_storage(crowded, {})
+    check(crowd_storage["status"] == "Fail"
+          and "2 of 12" in crowd_storage["result"],
+          "DL-05 fails those share projects rather than reporting that "
+          "nothing was listed  <-- pinned defect")
     check(probe_storage(FakeEnv(), {})["status"] == "Info",
           "a machine with no list, no shortcuts and no folder has none")
     no_appdata = FakeEnv(
