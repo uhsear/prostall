@@ -365,7 +365,7 @@ silent edit loss outranks every performance finding.
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
-| PF-06 | The local cache: size, and how much of it is orphaned. |
+| PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory. |
@@ -400,6 +400,12 @@ recovery lead for the lost work into the performance section and out of the act-
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
+
+- **PF-06, cache location.** `Cache Path` is expanded, so a path typed with `%LOCALAPPDATA%` is not
+  reported as missing. `LocalCachePath` is never read: no Esri page documents it. A cache on a
+  share or in OneDrive warns and is not renamed by `--apply` or by the offered scripts. Esri allows
+  a share, and the OneDrive reasoning is this tool's own. A configured folder that does not exist
+  is `Info`, because Pro falls back to the default under local app data.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -488,7 +494,7 @@ command that undoes them.
 
 | Id | Acts on | What it does |
 |---|---|---|
-| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running. |
+| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro. |
 
 Four gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
@@ -600,7 +606,7 @@ each card. In "What to do next", each step also has:
 |---|---|---|
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
 | Leftover session folders (PF-07) | Recycle session folders older than 7 days | Previews first; `$Preview = $false` sends them to the Recycle Bin. Keeps any folder with a project file and any the report flagged |
-| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo |
+| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Not offered for a cache on a share or in OneDrive |
 | ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
 | Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop | Only writes the CSV |
 | Online-only OneDrive files (DL-07) | "Always keep on this device" for the project folder | Downloads the files |

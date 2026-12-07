@@ -1287,22 +1287,37 @@ def decide_rendering(config_path, settings):
 
 
 def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
-                  stale_files):
+                  stale_files, location="LOCAL", configured=False):
     """PF-06. The local display and geoprocessing cache.
 
     Not a data-loss cause. It is the one folder that grows unattended and that
     Pro does not reliably purge, so it is the cheapest thing to fix first.
+
+    location is the class of the cache path: LOCAL, NETWORK or ONEDRIVE.
+    configured is True when the path came from Pro's own "Cache Path" setting
+    and False when it is the default. A cache on a share or in OneDrive is a
+    Warn and is never offered for the rename fix, which would move it across
+    the network. Esri allows a share, so that Warn is prostall's reading of
+    what a cache on the network costs. The OneDrive reading is prostall's own
+    too: sync and on-demand placeholders, not an Esri statement.
     """
     title = "Pro local cache"
+    off_machine = location in ("NETWORK", "ONEDRIVE")
     if not exists:
         return dict(
             cid="PF-06", category="Cache", status="Info",
             title=title,
-            result="There is no local cache folder yet.",
-            observed="%s  <absent>" % path,
+            result=("The cache folder set in Pro does not exist, so Pro falls "
+                    "back to the default under local app data."
+                    if configured else
+                    "There is no local cache folder yet."),
+            observed=["%s  <absent>" % path,
+                      "location: %s (%s)" % (location, "set in Pro"
+                                             if configured else "the default")],
             expected="Present, modest and self-clearing.")
     big, stale, ratio = cache_triggers(total_bytes, files, oldest_age_days,
                                        stale_files)
+    parts = []
     if big or stale:
         why = []
         if big:
@@ -1311,30 +1326,50 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
         if stale:
             why.append("is mostly old files Pro no longer uses (%.0f%% older "
                        "than %d days)" % (ratio * 100.0, CACHE_STALE_DAYS))
-        result = "The local cache %s." % " and ".join(why)
-    else:
-        result = ("The local cache is a normal size (%s)."
-                  % format_bytes(total_bytes))
+        parts.append("The local cache %s." % " and ".join(why))
+    if location == "NETWORK":
+        parts.append("The cache folder is on a network location, so every "
+                     "cache read and write crosses the network.")
+    elif location == "ONEDRIVE":
+        parts.append("The cache folder is inside a OneDrive folder, which "
+                     "syncs it and can turn its files into online-only "
+                     "placeholders. This is prostall's own reasoning, not an "
+                     "Esri statement.")
+    if not parts:
+        parts.append("The local cache is a normal size (%s)."
+                     % format_bytes(total_bytes))
     return dict(
-        cid="PF-06", category="Cache", status="Warn" if (big or stale) else "Pass",
-        title=title, result=result,
+        cid="PF-06", category="Cache",
+        status="Warn" if (big or stale or off_machine) else "Pass",
+        title=title, result=" ".join(parts),
         observed=[path,
                   "%s in %d files; oldest %s; %d cache file(s) older than %d days"
                   % (format_bytes(total_bytes), files, oldest, stale_files,
                      CACHE_STALE_DAYS),
                   "stale fraction %.0f%%; size trigger %s; staleness trigger %s"
-                  % (ratio * 100.0, big, stale)],
+                  % (ratio * 100.0, big, stale),
+                  "location: %s (%s)" % (location, "set in Pro"
+                                         if configured else "the default")],
         expected="A display and geoprocessing cache Pro is actually reusing, "
                  "not months of orphaned cache files. Pro does not reliably "
-                 "purge these.",
+                 "purge these. A local folder, ideally on an SSD.",
         impact="A bloated cache slows Pro's start-up and map drawing over "
-               "time. It does not affect saved data.",
-        fix="With Pro closed, run prostall with --apply to move the cache "
-            "folder aside; Pro builds a fresh one on the next start. prostall "
-            "renames the folder and never deletes it, and prints the command "
-            "to undo. To stop it growing, tick \"Clear cache when the "
-            "application closes\" in Project > Options > Display.",
-        autofixable=True)
+               "time. It does not affect saved data."
+               + (" A cache on a network or synced location also pays that "
+                  "location's delay on every read and write."
+                  if off_machine else ""),
+        fix=("In Pro, open Project > Options > Display and set the cache "
+             "location to a folder on a local drive, ideally an SSD, then "
+             "restart Pro. prostall does not rename a cache that sits on the "
+             "network or in OneDrive, because that moves it across the "
+             "network."
+             if off_machine else
+             "With Pro closed, run prostall with --apply to move the cache "
+             "folder aside; Pro builds a fresh one on the next start. prostall "
+             "renames the folder and never deletes it, and prints the command "
+             "to undo. To stop it growing, tick \"Clear cache when the "
+             "application closes\" in Project > Options > Display."),
+        autofixable=not off_machine)
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
@@ -3428,14 +3463,30 @@ def probe_rendering(env, facts):
     return decide_rendering(facts.get("user_config"), facts.get("settings"))
 
 
+def cache_location(env):
+    """(path, configured): where Pro keeps its display cache.
+
+    Reads "Cache Path", the one value Esri documents for it, and expands any
+    %VAR% in it, because Esri says the path may be typed with variables. An
+    unexpanded one reads as a folder that does not exist.
+    LocalCachePath and DisplayCachePath sit beside it in the registry on a
+    current install, but no Esri page documents them, so they are never read.
+    """
+    raw = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
+    if raw:
+        return expand_vars(env, "%s" % raw), True
+    return ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
+                       "Local Caches"), False
+
+
 def probe_caches(env, facts):
-    path = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
-    if not path:
-        path = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
-                           "Local Caches")
+    path, configured = cache_location(env)
     facts["cache_path"] = path
+    location = path_class(path, onedrive_roots(env), env.network_drives())
+    facts["cache_path_class"] = location
     if not env.isdir(path):
-        return decide_caches(path, False, 0, 0, "n/a", None, 0)
+        return decide_caches(path, False, 0, 0, "n/a", None, 0, location,
+                             configured)
     entries, _ = env.scan(path, depth=4, limit=30000)
     files = [e for e in entries if not e.isdir]
     total = sum([e.size for e in files])
@@ -3445,7 +3496,7 @@ def probe_caches(env, facts):
                  if e.name.lower().endswith(".cache")
                  and (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
     return decide_caches(path, True, total, len(files), stamp(oldest),
-                         (now - oldest) / 86400.0, stale)
+                         (now - oldest) / 86400.0, stale, location, configured)
 
 
 def probe_index(env, facts):
@@ -3893,6 +3944,9 @@ def apply_gate(checks, target, per_user):
                        "nothing known to fix" % target)
     if check["status"] not in ("Fail", "Warn"):
         return False, "%s is already healthy (%s)" % (target, check["status"])
+    if not check["autofixable"]:
+        return False, ("%s found something prostall has no automatic fix for"
+                       % target)
     if per_user:
         session = by_id(checks, "DL-00")
         if session is not None and session["status"] == "Fail":
@@ -3906,6 +3960,8 @@ def fix_cache_aside(env, checks, facts):
     path = facts.get("cache_path")
     if not path or not env.isdir(path):
         return None
+    if facts.get("cache_path_class") in ("NETWORK", "ONEDRIVE"):
+        return None   # a rename would move the cache across the network
     moved = "%s.prostall-%s" % (path,
                                 time.strftime("%Y%m%d%H%M%S",
                                               time.gmtime(env.now())))
@@ -4343,7 +4399,18 @@ _CACHE_PATH = (
     "    if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA "
     "'ESRI\\Local Caches' }\n"
     # a trailing backslash would put the dated folder inside the cache
-    "    $cache = $cache.TrimEnd('\\')\n")
+    "    $cache = $cache.TrimEnd('\\')\n"
+    # A rename or move across a share, or out of OneDrive, is not offered:
+    # $cache becomes $null and each script below skips it.
+    "    if ($cache -like '\\\\*' -or $cache -match '\\\\OneDrive( -|\\\\|$)' "
+    "-or\n"
+    "        ($cache -match '^[A-Za-z]:' -and (New-Object IO.DriveInfo "
+    "($cache.Substring(0, 1))).DriveType -eq 'Network')) {\n"
+    "        Write-Warning \"The cache is on the network or in OneDrive "
+    "($cache), so this script leaves it alone. Set a local cache folder in "
+    "Project > Options > Display.\"\n"
+    "        $cache = $null\n"
+    "    }\n")
 
 _GP_FILES = (
     "    $files = @(Get-ChildItem -LiteralPath $cache -File -Filter 'g*.cache' "
@@ -4376,18 +4443,19 @@ def _aside_script(*folders):
 
 
 def _gp_cache_script():
-    return "& {\n" + _PRO_CLOSED + _STAMP + _CACHE_PATH + _GP_FILES + "}"
+    return ("& {\n" + _PRO_CLOSED + _STAMP + _CACHE_PATH
+            + "    if (-not $cache) { return }\n" + _GP_FILES + "}")
 
 
 def _whole_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + "    & $aside $cache\n}")
+            + "    if ($cache) { & $aside $cache }\n}")
 
 
 def _everything_script():
     exprs = dict(_FOLDERS)
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + "    & $aside $cache\n"
+            + "    if ($cache) { & $aside $cache }\n"
             + "".join(["    & $aside (%s)\n" % exprs[f]
                        for f in ("index", "addins", "history")])
             + "    Write-Host 'Done. Pro rebuilds these folders the next time "
@@ -4672,7 +4740,7 @@ def cleanup_scripts(check):
             "            Write-Host \"Recycled: $($_.FullName)\"\n"
             "        }\n"
             "}" % (", ".join([_ps_quote(k) for k in keep]), _PRO_CLOSED)))
-    elif cid == "PF-06" and paths:
+    elif cid == "PF-06" and paths and check["autofixable"]:
         out.append((
             "Move the cache aside",
             "Does what --apply does: renames the cache folder so Pro builds a "
@@ -8399,6 +8467,122 @@ def self_test():
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+
+    # ------------------------------------------------ where Pro's files live
+    print("-" * 70)
+    print("where Pro's files live: disk type, temporary folders, BitLocker, "
+          "cache location")
+    st_home = r"C:\Users\editor"
+    st_cache_key = r"HKCU\Software\ESRI\ArcGISPro\Settings"
+    # PF-06: the class of the cache location
+    def st_cache_env(path, present=True, reg=None, envvars=None, net=()):
+        values = dict(reg or {})
+        if path:
+            values["Cache Path"] = path
+        base = {"LOCALAPPDATA": st_home + r"\AppData\Local"}
+        base.update(envvars or {})
+        return FakeEnv(
+            envvars=base, reg={st_cache_key: values}, netdrives=net,
+            tree={path: [("g1.cache", 2048, 2, 0, False)]}
+            if (path and present) else {})
+
+    def st_cache_rec(env, facts=None):
+        facts = {} if facts is None else facts
+        return make_check(**probe_caches(env, facts)), facts
+
+    st_local, st_local_facts = st_cache_rec(st_cache_env(r"D:\ArcGISProCache"))
+    check(st_local["status"] == "Pass"
+          and st_local_facts["cache_path_class"] == "LOCAL",
+          "a cache on a local drive keeps its verdict and is classed LOCAL")
+    st_share_env = st_cache_env(r"\\fs01\cache")
+    st_share, st_share_facts = st_cache_rec(st_share_env)
+    check(st_share["status"] == "Warn" and st_share["autofixable"] is False
+          and "network" in st_share["result"],
+          "a cache on a share warns and is not offered to the rename fix")
+    check(fix_cache_aside(st_share_env, [], st_share_facts) is None
+          and st_share_env.written == [],
+          "the fix itself refuses it, so nothing is renamed across the "
+          "network  <-- pinned defect")
+    st_cloud_cache, _f = st_cache_rec(st_cache_env(
+        st_home + r"\OneDrive\ESRI\Cache",
+        envvars={"OneDrive": st_home + r"\OneDrive"}))
+    check(st_cloud_cache["status"] == "Warn"
+          and "not an Esri statement" in st_cloud_cache["result"],
+          "a cache inside OneDrive warns, and says that reading is "
+          "prostall's own")
+    check(st_cache_rec(st_cache_env(r"Z:\Cache", net=["Z:"]))[0]["status"]
+          == "Warn", "a cache on a mapped drive warns")
+    st_absent, _f = st_cache_rec(st_cache_env(r"D:\Gone", present=False))
+    check(st_absent["status"] == "Info" and "falls back" in st_absent["result"],
+          "a configured cache folder that is missing is Info, and says Pro "
+          "falls back to the default")
+    check("falls back" not in st_cache_rec(
+        st_cache_env(None, present=False))[0]["result"],
+          "while a default cache that is simply not there yet says no such "
+          "thing")
+    st_expand_env = FakeEnv(
+        envvars={"LOCALAPPDATA": st_home + r"\AppData\Local"},
+        reg={st_cache_key: {"Cache Path": r"%LOCALAPPDATA%\X"}},
+        tree={st_home + r"\AppData\Local\X": [("g1.cache", 2048, 2, 0, False)]})
+    st_expanded, st_expand_facts = st_cache_rec(st_expand_env)
+    check(st_expanded["status"] == "Pass"
+          and st_expand_facts["cache_path"] == st_home + r"\AppData\Local\X",
+          "a cache path typed with %LOCALAPPDATA% is expanded, not reported "
+          "as a folder that is missing  <-- pinned defect")
+    st_other, st_other_facts = st_cache_rec(st_cache_env(
+        None, present=False, reg={"LocalCachePath": r"D:\ArcGISProCache"}))
+    check(st_other_facts["cache_path"].endswith(r"ESRI\Local Caches")
+          and st_other["status"] == "Info",
+          "LocalCachePath on its own is ignored, because no Esri page "
+          "documents it  <-- pinned defect")
+    st_big = make_check(**decide_caches(
+        r"D:\c", True, CACHE_BIG_BYTES + 1, 10, "s", 2.0, 0))
+    check(st_big["status"] == "Warn" and "is large" in st_big["result"]
+          and "mostly old" not in st_big["result"] and st_big["autofixable"],
+          "a large fresh cache on a local drive warns and keeps the rename "
+          "fix")
+    st_stale_net = make_check(**decide_caches(
+        r"\\fs01\cache", True, 4096 * 14, 14, "s", 700.0, 14, "NETWORK", True))
+    check(st_stale_net["status"] == "Warn" and not st_stale_net["autofixable"]
+          and "never deletes" not in st_stale_net["fix"]
+          and "Project > Options > Display" in st_stale_net["fix"],
+          "a stale cache on a share is told to move to a local folder, and "
+          "not to run the rename")
+    check(apply_gate([make_check("PF-06", "c", "t", "Warn", "measured",
+                                 fix="f")], "PF-06", False)[0] is False,
+          "a Warn with no automatic fix is refused by the gate, so the note "
+          "does not claim the target is gone  <-- pinned defect")
+    st_net_run_env = fake_sick()
+    st_net_run_env._procs = []
+    st_net_run_env._reg[_norm(st_cache_key)]["Cache Path"] = r"\\fs01\cache"
+    st_net_run_env._tree[_norm(r"\\fs01\cache")] = (
+        r"\\fs01\cache", [("g%d.cache" % n, 4096, 700, 0, False)
+                          for n in range(14)])
+    st_net_run = run(st_net_run_env, opts_with(apply=True))
+    check(by_id(st_net_run["checks"], "PF-06")["status"] == "Warn"
+          and [n for n in st_net_run["notes"]
+               if n.startswith("skip [AP-01]") and "no automatic fix" in n]
+          and [w for w in st_net_run_env.written if w[0] == "rename"] == [],
+          "a whole --apply run leaves a cache on a share where it is: no "
+          "rename is made")
+    check("PF-06" not in st_net_run["fixable"],
+          "and the summary does not offer the fix")
+    check(not [t for t, w, code in cleanup_scripts(
+        by_id(st_net_run["checks"], "PF-06")) if "cache aside" in t],
+          "the step for a cache on a share offers no move-aside script")
+    st_scripts = dict([(t, code) for t, w, code in optional_scripts()])
+    st_cache_scripts = [code for code in st_scripts.values()
+                        if "Cache Path" in code]
+    check(len(st_cache_scripts) == 3
+          and all(["$cache = $null" in code and "on the network or in OneDrive"
+                   in code for code in st_cache_scripts]),
+          "every optional script that touches the cache refuses one on a "
+          "share or in OneDrive")
+    check("if (-not $cache) { return }" in st_scripts[
+              "Clear the geoprocessing cache files"]
+          and "if ($cache) { & $aside $cache }" in st_scripts[
+              "Move the whole local cache aside"],
+          "and each skips the cache rather than running against nothing")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
