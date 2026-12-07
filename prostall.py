@@ -139,7 +139,7 @@ PROTEMP_MANY = 25
 INDEX_MANY_CONNECTIONS = 10
 
 # The event timeline reads this many days back, and at most this many events
-# per log. A log that hits the cap is reported as capped, not as complete.
+# per query. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
 EVENT_MAX = 200
 
@@ -2035,9 +2035,46 @@ def decide_nic(adapters, error):
         expected="Disabled or unsupported on every adapter that is up.")
 
 
-# The timeline row text that marks an SMB client event. decide_events tells
-# these rows from a Pro hang or a dirty shutdown by this prefix.
+# The timeline row text that marks each kind of event. decide_events tells
+# an SMB event, a GPU reset, a low-memory event and a disk error from a Pro
+# hang or a dirty shutdown by these prefixes, and counts each kind itself.
 SMB_EVENT_PREFIX = "SMB client connectivity event"
+GPU_EVENT_PREFIX = "Display driver stopped responding"
+LOW_VM_EVENT_PREFIX = "Windows ran low on virtual memory"
+DISK_EVENT_PREFIX = "Disk or file system error"
+
+# Providers and ids for the system-level events. Event ids repeat across
+# providers, so every one is matched on both.
+LOW_VM_PROVIDER = "Microsoft-Windows-Resource-Exhaustion-Detector"
+LOW_VM_EVENT_ID = 2004
+DISK_EVENT_IDS = (7, 51, 153)
+# Which provider writes Ntfs 98 is UNCONFIRMED, so both names are accepted.
+NTFS_PROVIDERS = ("Ntfs", "Microsoft-Windows-Ntfs")
+# Event 129 names the storage driver that timed out. The driver list is
+# UNCONFIRMED, and the names are listed in full: wevtutil rejects the XPath
+# function starts-with ("This operator is unsupported by this
+# implementation of the filter"), so a prefix cannot be asked for. Hyper-V
+# also writes a 129, so the provider is always part of the match.
+STORAGE_PROVIDERS = ("storahci", "stornvme", "storport", "iaStorA",
+                     "iaStorAC", "iaStorAVC")
+# Levels 1, 2 and 3 are critical, error and warning. Ntfs 98 is usually
+# level 4, "volume is healthy", and must not count.
+PROBLEM_LEVELS = (1, 2, 3)
+
+# .NET Runtime 1026 holds every field in one unnamed block, whose first line
+# names the program. The label in front of it may be localized, so the match
+# is on the program name alone.
+PRO_EXE_PATTERN = re.compile(r"(?<![\w.-])arcgispro\.exe\b", re.I)
+# Resource-Exhaustion-Detector 2004 lists the biggest memory users as Data
+# fields. The exact casing of the name is UNCONFIRMED.
+PROCESS_NAME_PATTERN = re.compile(r"^Process_\d+_Name$", re.I)
+
+
+def low_vm_processes(event):
+    """The process names an event 2004 lists, as bare file names."""
+    return [ntpath.basename(value or "")
+            for name, value in event.get("named", {}).items()
+            if PROCESS_NAME_PATTERN.match(name)]
 
 
 def classify_event(log, event):
@@ -2050,6 +2087,12 @@ def classify_event(log, event):
     provider = event["provider"]
     eid = event["id"]
     if log == "Application":
+        if provider == ".NET Runtime" and eid == 1026:
+            if [d for d in event["data"]
+                    if PRO_EXE_PATTERN.search((d or "").strip().split("\n")[0])]:
+                return ("ArcGIS Pro crashed on an unhandled .NET exception "
+                        "(.NET Runtime 1026)")
+            return None
         if not [d for d in event["data"]
                 if ntpath.basename(d or "").lower() == "arcgispro.exe"]:
             return None
@@ -2063,6 +2106,23 @@ def classify_event(log, event):
             return "Windows restarted without a clean shutdown (Kernel-Power 41)"
         if provider == "EventLog" and eid == 6008:
             return "the previous shutdown was unexpected (EventLog 6008)"
+        if provider == "Display" and eid == 4101:
+            return "%s and was reset (Display 4101)" % GPU_EVENT_PREFIX
+        if provider == LOW_VM_PROVIDER and eid == LOW_VM_EVENT_ID:
+            named = ""
+            if [n for n in low_vm_processes(event)
+                    if n.lower() == "arcgispro.exe"]:
+                named = "; ArcGISPro.exe was one of the processes it listed"
+            return ("%s (Resource-Exhaustion-Detector 2004)%s"
+                    % (LOW_VM_EVENT_PREFIX, named))
+        if provider == "disk" and eid in DISK_EVENT_IDS:
+            return "%s (disk %d)" % (DISK_EVENT_PREFIX, eid)
+        if provider in NTFS_PROVIDERS and (
+                eid == 55 or (eid == 98 and event["level"] in PROBLEM_LEVELS)):
+            return "%s (Ntfs %d)" % (DISK_EVENT_PREFIX, eid)
+        if eid == 129 and provider in STORAGE_PROVIDERS:
+            return ("%s (%s 129, the storage driver reset the device)"
+                    % (DISK_EVENT_PREFIX, provider))
         return None
     if event["level"] in (1, 2, 3):
         return ("%s %d, level %d, uninterpreted"
@@ -2102,8 +2162,48 @@ def parse_events(text):
             "level": level,
             "when": when[:19].replace("T", " "),
             "data": [d.text or "" for d in node.iter(EVENT_NS + "Data")],
+            "named": dict([(d.get("Name"), d.text or "")
+                           for d in node.iter(EVENT_NS + "Data")
+                           if d.get("Name")]),
         })
     return out
+
+
+def event_kind(what):
+    """Which kind of timeline row this is: smb, gpu, lowvm, disk or pro."""
+    for kind, prefix in (("smb", SMB_EVENT_PREFIX), ("gpu", GPU_EVENT_PREFIX),
+                         ("lowvm", LOW_VM_EVENT_PREFIX),
+                         ("disk", DISK_EVENT_PREFIX)):
+        if what.startswith(prefix):
+            return kind
+    return "pro"
+
+
+# Per kind of serious event: how it is counted in the result, what it means,
+# and what to do. A Pro hang or a dirty shutdown is "pro".
+EVENT_KIND_TEXT = (
+    ("pro", "%d Pro crash, freeze or unexpected shutdown event(s)",
+     "These times show when a Pro session ended without saving. A freeze "
+     "closed from Task Manager leaves no crash file (DL-09), but it does "
+     "leave one of these events.",
+     "Compare the times listed under DL-13 with when the editor lost work, "
+     "and include them in any support case."),
+    ("gpu", "%d display driver reset(s)",
+     "Windows reset the graphics driver after it stopped answering, which "
+     "can blank or close a map in the middle of drawing.",
+     "Install the graphics driver from the card maker's website, not the "
+     "older one Windows Update offers."),
+    ("lowvm", "%d low virtual memory event(s) (past, not current)",
+     "Windows ran out of memory it could promise to programs. Large "
+     "geoprocessing is the first thing to fail then, even with free RAM.",
+     "Close other large programs while a big job runs, and let Windows "
+     "manage the page file (PF-12 shows the commit limit)."),
+    ("disk", "%d disk or file system error event(s)",
+     "Windows could not read or write a disk reliably. Files saved around "
+     "those times can be damaged, and a project on that drive is at risk.",
+     "Back up the project now, then ask IT to check the drive's health. The "
+     "event text in Event Viewer names the drive."),
+)
 
 
 def decide_events(rows, unreadable, queried, capped):
@@ -2121,7 +2221,7 @@ def decide_events(rows, unreadable, queried, capped):
     for log in capped:
         lines.append("%s: capped at %d events, so older ones are not shown"
                      % (log, EVENT_MAX))
-    serious = [r for r in rows if not r[1].startswith(SMB_EVENT_PREFIX)]
+    serious = [r for r in rows if event_kind(r[1]) != "smb"]
     if rows:
         ordered = sorted(rows, reverse=True)
         lines.extend(["%s  %s" % pair for pair in ordered[:40]])
@@ -2133,24 +2233,29 @@ def decide_events(rows, unreadable, queried, capped):
                   "the editor waits out leaves no event, and the incident may "
                   "be older than the window.")
     if serious:
+        kinds = [event_kind(r[1]) for r in serious]
+        found = [entry for entry in EVENT_KIND_TEXT if entry[0] in kinds]
         return dict(
             cid="DL-13", category="System", dataloss=True, status="Warn",
             title=title,
-            result="The event log records %d Pro crash, freeze or unexpected "
-                   "shutdown event(s) in the last %d days."
-                   % (len(serious), EVENT_WINDOW_DAYS),
+            result="The event log records %s in the last %d days."
+                   % (", ".join([entry[1] % kinds.count(entry[0])
+                                 for entry in found]), EVENT_WINDOW_DAYS),
             observed=lines,
-            expected="No ArcGIS Pro crash or hang, and no unexpected shutdown, "
-                     "during editing hours.",
-            impact="These times show when a Pro session ended without "
-                   "saving. A freeze closed from Task Manager leaves no crash "
-                   "file (DL-09), but it does leave one of these events.",
-            fix="Compare the times listed under DL-13 with when the editor "
-                "lost work, and include them in any support case.",
+            expected="No ArcGIS Pro crash or hang, no unexpected shutdown, no "
+                     "display driver reset, no low virtual memory event and "
+                     "no disk error.",
+            impact=" ".join([entry[2] for entry in found]),
+            fix=" ".join([entry[3] for entry in found]),
             detail="Sources: Application (Application Error 1000, Application "
-                   "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
-                   "41, EventLog 6008); SMB client connectivity warnings and "
-                   "errors, ids printed uninterpreted.")
+                   "Hang 1002, .NET Runtime 1026, all naming ArcGISPro.exe); "
+                   "System (Kernel-Power 41, EventLog 6008, Display 4101, "
+                   "Resource-Exhaustion-Detector 2004, disk 7, 51 and 153, "
+                   "Ntfs 55 and 98, storage driver 129); SMB client "
+                   "connectivity warnings and errors, ids printed "
+                   "uninterpreted. Disk events are not tied to a drive here, "
+                   "because the drive is in message text that Windows "
+                   "translates.")
     if rows:
         # SMB events alone say nothing about a Pro hang or a crash. A laptop
         # off the VPN raises them, and a Warn titled "Pro hangs" on that
@@ -3624,12 +3729,35 @@ def event_queries():
     """(log, XPath) for the timeline. Filtered by id here, by provider later."""
     since = ("TimeCreated[timediff(@SystemTime) <= %d]"
              % (EVENT_WINDOW_DAYS * 86400000))
+    # One query per source, so a log that is full of one noisy event (disk 7
+    # can repeat hundreds of times) cannot use up the cap and hide the rest.
+    # Every query names the provider as well as the id.
     return [
         ("Application",
          "*[System[Provider[@Name='Application Error' or "
          "@Name='Application Hang'] and (EventID=1000 or EventID=1002) and "
          "%s]]" % since),
+        ("Application",
+         "*[System[Provider[@Name='.NET Runtime'] and EventID=1026 and "
+         "%s]]" % since),
         ("System", "*[System[(EventID=41 or EventID=6008) and %s]]" % since),
+        ("System",
+         "*[System[Provider[@Name='Display'] and EventID=4101 and %s]]"
+         % since),
+        ("System",
+         "*[System[Provider[@Name='%s'] and EventID=%d and %s]]"
+         % (LOW_VM_PROVIDER, LOW_VM_EVENT_ID, since)),
+        ("System",
+         "*[System[Provider[@Name='disk'] and (%s) and %s]]"
+         % (" or ".join(["EventID=%d" % n for n in DISK_EVENT_IDS]), since)),
+        ("System",
+         "*[System[(%s) and (EventID=55 or (EventID=98 and (%s))) and %s]]"
+         % (" or ".join(["Provider[@Name='%s']" % n for n in NTFS_PROVIDERS]),
+            " or ".join(["Level=%d" % n for n in PROBLEM_LEVELS]), since)),
+        ("System",
+         "*[System[EventID=129 and (%s) and %s]]"
+         % (" or ".join(["Provider[@Name='%s']" % n
+                         for n in STORAGE_PROVIDERS]), since)),
         ("Microsoft-Windows-SMBClient/Connectivity",
          "*[System[(Level=1 or Level=2 or Level=3) and %s]]" % since),
     ]
@@ -3639,20 +3767,33 @@ def probe_events(env, facts):
     rows = []
     unreadable = []
     capped = []
-    queries = event_queries()
-    for log, query in queries:
+    logs = []
+    low_vm_read = False
+    low_vm = 0
+    for log, query in event_queries():
+        if log not in logs:
+            logs.append(log)
+        if log in [name for name, _reason in unreadable]:
+            continue
         text, error = env.events(log, query, EVENT_MAX)
         found = None if error else parse_events(text)
         if found is None:
             unreadable.append((log, error or "the reply was not XML"))
             continue
-        if len(found) >= EVENT_MAX:
+        if len(found) >= EVENT_MAX and log not in capped:
             capped.append(log)
+        if "EventID=%d" % LOW_VM_EVENT_ID in query:
+            low_vm_read = True
         for event in found:
             what = classify_event(log, event)
             if what:
                 rows.append((event["when"], what))
-    return decide_events(rows, unreadable, len(queries), capped)
+                low_vm += event_kind(what) == "lowvm"
+    if low_vm_read:
+        # PF-12 reads this. Left unset when the 2004 query was not read, so
+        # PF-12 says "not read" and never a count of zero.
+        facts["low_vm_events"] = low_vm
+    return decide_events(rows, unreadable, len(logs), capped)
 
 
 def probe_smb(env, facts):
@@ -5403,8 +5544,19 @@ class FakeEnv(Env):
         return self._answer("smb")
 
     def events(self, log, query, count):
-        return self._events.get(log, (None, "no such log on the stand-in "
-                                            "machine"))
+        answer = self._events.get(log, (None, "no such log on the stand-in "
+                                              "machine"))
+        text, error = answer
+        wanted = re.findall(r"EventID=(\d+)", query)
+        chunks = re.findall(r"<Event .*?</Event>", text or "", re.S)
+        if error or not wanted or not chunks:
+            return answer
+        # What wevtutil does with the XPath: each query gets only the events
+        # whose id it names, so several queries on one log do not each
+        # return the whole fixture.
+        kept = [c for c in chunks
+                if re.search(r"<EventID>(\d+)</EventID>", c).group(1) in wanted]
+        return "<Events>\r\n%s</Events>\r\n" % "".join(kept[:count]), None
 
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
         return self._listing.get(_norm(path),
@@ -5439,7 +5591,10 @@ USER_CONFIG_XML = """<?xml version="1.0" encoding="utf-8"?>
 
 
 def event_xml(*events):
-    """A synthetic wevtutil reply. events: (provider, id, when, data, level)."""
+    """A synthetic wevtutil reply. events: (provider, id, when, data, level).
+
+    A data item that is a (name, text) pair is written as a named Data field.
+    """
     body = []
     for provider, eid, when, data, level in events:
         body.append(
@@ -5449,7 +5604,9 @@ def event_xml(*events):
             "<Computer>WS-EXAMPLE</Computer></System><EventData>%s"
             "</EventData></Event>"
             % (provider, eid, level, when,
-               "".join(["<Data>%s</Data>" % d for d in data])))
+               "".join(["<Data Name='%s'>%s</Data>" % d
+                        if isinstance(d, tuple) else "<Data>%s</Data>" % d
+                        for d in data])))
     return "<Events>\r\n%s</Events>\r\n" % "".join(body)
 
 
@@ -6352,8 +6509,16 @@ def self_test():
                                      ["ArcGISPro.exe"], 2)))
     check(parsed == [{"provider": "Application Hang", "id": 1002, "level": 2,
                       "when": "2026-09-02 14:31:07",
-                      "data": ["ArcGISPro.exe"]}],
+                      "data": ["ArcGISPro.exe"], "named": {}}],
           "an event is read for its provider, id, level, UTC time and data")
+    named = parse_events(event_xml(("Microsoft-Windows-Resource-Exhaustion-"
+                                    "Detector", 2004, "2026-09-02T14:31:07",
+                                    [("Process_0_Name", "chrome.exe"),
+                                     "unnamed"], 3)))[0]
+    check(named["named"] == {"Process_0_Name": "chrome.exe"}
+          and named["data"] == ["chrome.exe", "unnamed"],
+          "a Data field with a Name is also kept by name, and the plain "
+          "data list is unchanged")
     odd = ("<Events><Event xmlns='http://schemas.microsoft.com/win/2004/08/"
            "events/event'><EventData/></Event><Event xmlns='http://schemas."
            "microsoft.com/win/2004/08/events/event'><System><EventID>x"
@@ -6437,17 +6602,242 @@ def self_test():
           in _join(garbled_record["observed"]),
           "a reply that does not parse is reported as unreadable by name")
     flood = FakeEnv(events={"System": (event_xml(*[
-        ("EventLog", 6006, "2026-09-01T00:00:00", [], 4)] * EVENT_MAX),
-        None)})
+        ("Microsoft-Windows-Kernel-Power", 41, "2026-09-01T00:00:00", [],
+         1)] * EVENT_MAX), None)})
     check("System: capped" in _join(probe_events(flood, {})["observed"]),
           "two hundred events in one log is the cap, so older ones are said "
           "to be missing rather than absent")
     check(len([q for _log, q in event_queries()
-               if "timediff(@SystemTime) <= 1209600000" in q]) == 3,
+               if "timediff(@SystemTime) <= 1209600000" in q])
+          == len(event_queries()),
           "every query is bounded to fourteen days, in milliseconds")
     check("@Name='Application Hang'" in event_queries()[0][1],
           "and the Application query names the providers, not only the ids")
 
+    # DL-13: GPU resets, low virtual memory, disk errors, .NET crashes.
+    xpaths = " ".join([q for _log, q in event_queries()])
+    check("EventID=4101" in xpaths and "EventID=2004" in xpaths
+          and "EventID=1026" in xpaths and "@Name='Display'" in xpaths
+          and "@Name='.NET Runtime'" in xpaths,
+          "the queries ask for Display 4101, Resource-Exhaustion-Detector "
+          "2004 and .NET Runtime 1026, each with its provider")
+    check("EventID=129 and (Provider[@Name='storahci']" in xpaths
+          and "Provider[@Name='iaStorAVC'])" in xpaths,
+          "event 129 is asked for only with a storage provider name: "
+          "Hyper-V writes a 129 that is not a storage event  "
+          "<-- pinned defect")
+    check("starts-with" not in xpaths,
+          "and no query uses starts-with, which wevtutil rejects with "
+          "'This operator is unsupported' and which made the whole System "
+          "log read as unreadable on a real machine  <-- pinned defect")
+    check("EventID=98 and (Level=1 or Level=2 or Level=3)" in xpaths,
+          "Ntfs 98 is asked for at warning level or worse only")
+    check(len([1 for log, _q in event_queries() if log == "System"]) > 1
+          and len([1 for log, _q in event_queries()
+                   if log == "Application"]) == 2,
+          "each source has its own query, so one noisy provider cannot use "
+          "up the cap of another")
+    pro_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+    dotnet_blob = ("Application: %s\r\nFramework Version: v10.0.0\r\n"
+                   "Description: The process was terminated due to an "
+                   "unhandled exception." % pro_exe)
+    check("crashed" in classify_event("Application", ev(
+        ".NET Runtime", 1026, [dotnet_blob], level=2)) and ".NET" in
+        classify_event("Application", ev(".NET Runtime", 1026, [dotnet_blob])),
+        "a .NET Runtime 1026 whose first line names ArcGISPro.exe is a Pro "
+        "crash")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, [dotnet_blob.replace("Application: ",
+                                                   "Anwendung: ")])) is not
+        None, "and the label in front of the program name may be translated")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, ["Application: RemotePlay.exe\r\nFramework "
+                               "Version: v4.0"])) is None,
+        "a .NET 1026 for another program is not counted")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, ["Application: RemotePlay.exe\r\nStack: "
+                               "ArcGISPro.exe"])) is None,
+        "and only the first line of the block is searched")
+    check(classify_event("Application", ev(
+        "Some-Other-Provider", 1026, [dotnet_blob])) is None
+        and classify_event("Application", ev(
+            ".NET Runtime", 1000, [dotnet_blob])) is None,
+        "a 1026 from another provider, or another .NET event, is not counted")
+    check(classify_event("System", ev("Display", 4101)) is not None
+          and GPU_EVENT_PREFIX in classify_event("System",
+                                                  ev("Display", 4101)),
+          "a display driver reset is read from Display 4101")
+    check(classify_event("System", ev("Foo", 4101)) is None
+          and classify_event("Application", ev("Display", 4101)) is None,
+          "and only from that provider in the System log")
+    low_vm = ev(LOW_VM_PROVIDER, 2004, level=3)
+    low_vm["named"] = {"Process_0_Name": r"C:\Windows\System32\chrome.exe",
+                       "process_1_name": "ArcGISPro.exe", "Other": "x"}
+    low_vm_row = classify_event("System", low_vm)
+    check(LOW_VM_EVENT_PREFIX in low_vm_row
+          and "ArcGISPro.exe was one of the processes" in low_vm_row,
+          "a low virtual memory event names ArcGISPro.exe when it lists it, "
+          "whatever the case of the field name")
+    low_vm["named"] = {"Process_0_Name": r"C:\Windows\System32\chrome.exe"}
+    check(LOW_VM_EVENT_PREFIX in classify_event("System", low_vm)
+          and "ArcGISPro" not in classify_event("System", low_vm),
+          "and still counts when Pro is not among the processes, naming none")
+    check(classify_event("System", ev(LOW_VM_PROVIDER, 2004)) is not None
+          and classify_event("System", ev("Foo", 2004)) is None
+          and classify_event("System", ev(LOW_VM_PROVIDER, 2003)) is None,
+          "event 2004 is matched on its provider and its id")
+    for disk_id in (7, 51, 153):
+        check(DISK_EVENT_PREFIX in (classify_event(
+            "System", ev("disk", disk_id, level=2)) or ""),
+            "disk event %d is a disk error" % disk_id)
+    check(classify_event("System", ev("disk", 11)) is None
+          and classify_event("System", ev("Foo", 51)) is None,
+          "other disk ids, and another provider's 51, are not")
+    check(DISK_EVENT_PREFIX in (classify_event("System", ev(
+        "Ntfs", 55, level=2)) or "")
+        and DISK_EVENT_PREFIX in (classify_event("System", ev(
+            "Microsoft-Windows-Ntfs", 55, level=2)) or ""),
+        "Ntfs 55 is a file system error under either provider name")
+    for level, counted in ((1, True), (2, True), (3, True), (4, False),
+                           (0, False)):
+        check((classify_event("System", ev("Ntfs", 98, level=level))
+               is not None) is counted
+              and (classify_event("System", ev(
+                  "Microsoft-Windows-Ntfs", 98, level=level))
+                   is not None) is counted,
+              "Ntfs 98 at level %d is %s: the usual one is level 4, which "
+              "says the volume is healthy  <-- pinned defect"
+              % (level, "counted" if counted else "left out"))
+    check(classify_event("System", ev("Foo", 98, level=2)) is None
+          and classify_event("System", ev("Foo", 55, level=2)) is None,
+          "Ntfs ids from another provider are left out")
+    for provider, counted in (("storahci", True), ("stornvme", True),
+                              ("storport", True), ("iaStorAVC", True),
+                              ("iaStorA", True),
+                              ("Microsoft-Windows-Hyper-V-Hypervisor", False),
+                              ("Foo", False), ("Storage", False)):
+        check((classify_event("System", ev(provider, 129, level=3))
+               is not None) is counted,
+              "event 129 from %s is %s  <-- pinned defect"
+              % (provider, "a storage timeout" if counted else "ignored"))
+    check(classify_event("System", ev("stornvme", 130, level=3)) is None,
+          "a different id from a storage provider is ignored")
+
+    # The verdicts: one case per new row type.
+    def only(what):
+        return decide_events([("2026-09-02 10:00:00", what)], [], 3, [])
+
+    gpu_record = only(classify_event("System", ev("Display", 4101)))
+    check(gpu_record["status"] == "Warn" and gpu_record["dataloss"] is True
+          and "1 display driver reset(s)" in gpu_record["result"]
+          and "graphics driver" in gpu_record["fix"],
+          "a GPU reset warns, with its count and its own advice")
+    check("Pro crash" not in gpu_record["result"]
+          and "ended without saving" not in gpu_record["impact"],
+          "and does not claim a Pro crash it did not see  <-- pinned defect")
+    vm_record = only(low_vm_row)
+    check(vm_record["status"] == "Warn"
+          and "1 low virtual memory event(s) (past, not current)"
+          in vm_record["result"] and "page file" in vm_record["fix"],
+          "a low virtual memory event warns, as a past event")
+    disk_record = only(classify_event("System", ev("disk", 51, level=2)))
+    check(disk_record["status"] == "Warn" and disk_record["dataloss"] is True
+          and "1 disk or file system error event(s)" in disk_record["result"]
+          and "Back up" in disk_record["fix"]
+          and "disk 51" in _join(disk_record["observed"]),
+          "a disk error warns in the data-loss block, naming the event but "
+          "no device, because the device is in text Windows translates")
+    for what in (classify_event("System", ev("Ntfs", 55, level=2)),
+                 classify_event("System", ev("storport", 129, level=3))):
+        check(only(what)["status"] == "Warn",
+              "%s warns" % what.split("(")[1].rstrip(")"))
+    dotnet_record = only(classify_event(
+        "Application", ev(".NET Runtime", 1026, [dotnet_blob])))
+    check(dotnet_record["status"] == "Warn"
+          and "1 Pro crash, freeze or unexpected shutdown event(s)"
+          in dotnet_record["result"],
+          "a .NET crash of Pro counts on the Pro crash row")
+    mixed = decide_events(
+        [("2026-09-02 10:00:00", classify_event("System", ev("Display", 4101))),
+         ("2026-09-02 11:00:00", low_vm_row),
+         ("2026-09-02 12:00:00", low_vm_row),
+         ("2026-09-02 13:00:00",
+          "ArcGIS Pro hung and was ended (Application Hang 1002)"),
+         ("2026-09-02 14:00:00",
+          "SMB client connectivity event 30999, level 3, uninterpreted")],
+        [], 3, [])
+    check("2 low virtual memory event(s)" in mixed["result"]
+          and "1 Pro crash" in mixed["result"]
+          and "1 display driver reset(s)" in mixed["result"]
+          and "SMB" not in mixed["result"]
+          and "page file" in mixed["fix"] and "Compare the times"
+          in mixed["fix"] and "graphics driver" in mixed["fix"],
+          "mixed kinds are each counted, SMB rows are not, and each kind "
+          "brings its own advice")
+    check(decide_events([], [("System", "Access is denied.")], 3,
+                        [])["status"] == "Info",
+          "an unreadable System log still leaves DL-13 Info")
+
+    # probe_events: separate queries, and the count PF-12 reads.
+    def log_env(system=(), application=(), smb=()):
+        return FakeEnv(events={
+            "Application": (event_xml(*application), None),
+            "System": (event_xml(*system), None),
+            "Microsoft-Windows-SMBClient/Connectivity":
+                (event_xml(*smb), None)})
+
+    two = (LOW_VM_PROVIDER, 2004, "2026-09-02T10:00:00", [], 3)
+    facts = {}
+    probe_events(log_env(system=[two, two]), facts)
+    check(facts.get("low_vm_events") == 2,
+          "the count of event 2004 is stored for PF-12")
+    facts = {}
+    probe_events(log_env(), facts)
+    check(facts.get("low_vm_events") == 0,
+          "and it is zero when the log was read and holds none")
+    facts = {}
+    probe_events(FakeEnv(events={
+        "Application": (event_xml(), None),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}),
+        facts)
+    check("low_vm_events" not in facts,
+          "but absent when the System log was not read, so PF-12 says not "
+          "read and never zero  <-- pinned defect")
+    noisy = log_env(system=[("disk", 7, "2026-09-02T10:00:00", [], 3)]
+                    * EVENT_MAX
+                    + [("Microsoft-Windows-Kernel-Power", 41,
+                        "2026-08-30T10:00:00", ["0"], 1)])
+    noisy_record = probe_events(noisy, {})
+    check("1 Pro crash, freeze or unexpected shutdown event(s)"
+          in noisy_record["result"]
+          and "200 disk or file system error event(s)"
+          in noisy_record["result"]
+          and "System: capped" in _join(noisy_record["observed"]),
+          "two hundred disk 7 events do not hide an older Kernel-Power 41, "
+          "because each source has its own cap  <-- pinned defect")
+    hyperv = log_env(system=[
+        ("Microsoft-Windows-Hyper-V-Hypervisor", 129, "2026-09-02T10:00:00",
+         [], 4),
+        ("Foo", 129, "2026-09-02T10:01:00", [], 3),
+        ("Ntfs", 98, "2026-09-02T10:02:00", [], 4)],
+        application=[(".NET Runtime", 1026, "2026-09-02T10:03:00",
+                      ["Application: RemotePlay.exe\r\nFramework Version: "
+                       "v4.0"], 2)])
+    hyperv_record = probe_events(hyperv, {})
+    check(hyperv_record["status"] == "Info"
+          and "Nothing recorded" in hyperv_record["result"],
+          "a Hyper-V 129, a 129 from Foo, a level 4 Ntfs 98 and a .NET 1026 "
+          "for RemotePlay.exe leave the timeline empty")
+    garbled_system = probe_events(FakeEnv(events={
+        "Application": (event_xml(), None),
+        "System": (None, "Access is denied."),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}), {})
+    check("System: unreadable (Access is denied.)"
+          in _join(garbled_system["observed"])
+          and _join(garbled_system["observed"]).count("System: unreadable")
+          == 1,
+          "a System log that cannot be read is named once, not once per "
+          "query")
     check(decide_smb(None, "denied", 1)["status"] == "Info",
           "unreadable SMB settings are Info")
     off = {"EnableMultiChannel": False}
