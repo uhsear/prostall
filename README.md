@@ -345,7 +345,7 @@ silent edit loss outranks every performance finding.
 |---|---|
 | DL-00 | Whether the tool is running as the account that actually edits. If another profile carries the Pro data, every per-user result below is invalid. |
 | DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's own list of recent projects and the Documents project folder. A listed project that is not on disk is shown as such and left out of the counts. |
-| DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
+| DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
 | DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits. A junction or symbolic link is not a placeholder. |

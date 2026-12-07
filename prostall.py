@@ -687,14 +687,21 @@ def decide_session(me, other_profiles, elevated):
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
 
-def decide_backup(config_path, settings, home_class):
+def decide_backup(config_path, settings, home_class, pro_version=None):
     """DL-03. The project backup interval, and what it does not protect.
 
     Editors read "Create backups of project" as an autosave for their edits; it
     backs up the project file and nothing else, so a stranded version state is
-    stranded regardless of this setting. On a network or synced home folder a
-    short interval is also a recurring multi-second stall, which is the pause
-    the editor calls "the refresh".
+    stranded regardless of this setting. On a network home folder a short
+    interval is also a recurring multi-second stall, which is the pause the
+    editor calls "the refresh". That is inferred, not stated by Esri: the
+    .backups folder sits in the project's home folder, so it lands on the
+    share (UNCONFIRMED).
+
+    A OneDrive home folder does not warn. Esri's save-a-project page says the
+    backup of a OneDrive project stays on this computer and is not synced. The
+    page is stamped "latest", which is 3.8, so that is assumed from Pro 3.8 and
+    reported as unconfirmed for an older or unreadable version.
     """
     title = "Project backup setting"
     if not config_path:
@@ -716,22 +723,30 @@ def decide_backup(config_path, settings, home_class):
     except (TypeError, ValueError):
         minutes = 0
     status = "Info"
-    # A short interval plus a remote home folder is the combination that
+    # A short interval plus a network home folder is the combination that
     # stalls. Either one alone is a setting, not a finding.
-    if (str(enabled) == "True" and 0 < minutes <= 5
-            and home_class in ("NETWORK", "ONEDRIVE")):
+    if str(enabled) == "True" and 0 < minutes <= 5 and home_class == "NETWORK":
         status = "Warn"
+    mm = major_minor(pro_version)
+    from_3_8 = bool(mm) and tuple(int(n) for n in mm.split(".")) >= (3, 8)
     if status == "Warn":
         result = ("Pro backs up the project every %d minutes to a folder "
-                  "that is not on this computer, which causes a short "
-                  "freeze each time." % minutes)
+                  "on the network share that holds the project, which causes "
+                  "a short freeze each time." % minutes)
         fix = ("In Pro, open Project > Options > General > \"Create "
                "backups of project\". Set the interval to 15 minutes or "
                "more, or turn backups off while the project is on a network "
-               "or OneDrive folder. Tell the editor this setting does not "
+               "folder. Tell the editor this setting does not "
                "save their edits.")
     elif str(enabled) == "True":
         result = "Project backups are on, every %s minutes." % interval
+        if home_class == "ONEDRIVE":
+            result += (" The project is in OneDrive, and on Pro 3.8 or "
+                       "later the backups stay on this computer and are "
+                       "not synced." if from_3_8 else
+                       " The project is in OneDrive. Whether the backups "
+                       "stay on this computer is unconfirmed for this "
+                       "version of Pro.")
         fix = ""
     else:
         result = "Project backups are off."
@@ -744,11 +759,14 @@ def decide_backup(config_path, settings, home_class):
                   "SaveProProjectLimit = %s" % limit,
                   "recent project storage: %s" % home_class,
                   "user.config: %s" % config_path],
-        expected="Understood as a project-file backup only. On a network or "
-                 "synced home folder an interval of five minutes or less is a "
-                 "recurring multi-second stall.",
-        impact="This backup copies the project file only. It does not protect "
-               "the edits themselves, so it will not bring back lost edits.",
+        expected="Understood as a project-file backup only. When the home "
+                 "folder is on a network share, the backup folder is on the "
+                 "share too (inferred, UNCONFIRMED by Esri), so an interval "
+                 "of five minutes or less is a recurring multi-second stall.",
+        impact="This backup copies the project file only, with no spatial "
+               "data edits, and none is made for a read-only project. It "
+               "does not protect the edits themselves, so it will not bring "
+               "back lost edits.",
         fix=fix,
         detail="Read-only parse. Hand-editing user.config is unsupported and "
                "is overwritten the next time Pro saves settings.")
@@ -3349,7 +3367,8 @@ def probe_backup(env, facts):
     facts["settings"] = settings
     recent = facts.get("recent") or []
     home = recent[0][2] if recent else "unknown"
-    return decide_backup(path, settings, home)
+    return decide_backup(path, settings, home,
+                         env.reg(PRO_REG_KEY, "Version"))
 
 
 def probe_storage(env, facts):
@@ -6159,9 +6178,58 @@ def self_test():
           "no settings file: the backup interval is undetermined, not healthy")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
-                        "ONEDRIVE")["status"] == "Warn",
-          "a three-minute backup onto synced storage is the stall the editor "
+                        "NETWORK")["status"] == "Warn",
+          "a three-minute backup onto a share is the stall the editor "
           "calls a refresh")
+    five_minutes = {"CreateProjectBackups": "True",
+                    "CreateProjectBackupsIntervalMinutes": "5"}
+    onedrive_38 = decide_backup("c", five_minutes, "ONEDRIVE", "3.8")
+    check(onedrive_38["status"] == "Info"
+          and "stay on this computer and are not synced"
+          in onedrive_38["result"],
+          "a five-minute backup of a OneDrive project on Pro 3.8 does not "
+          "warn, because Esri says that backup stays local  "
+          "<-- pinned defect")
+    check(all(decide_backup("c", five_minutes, "ONEDRIVE", v)["status"]
+              == "Info" and "stay on this computer and are not synced"
+              in decide_backup("c", five_minutes, "ONEDRIVE", v)["result"]
+              for v in ("3.8.0.4371", "3.10", "4.0")),
+          "and a later release, and a full version string, count as 3.8")
+    for version in ("3.6", None, "not a version"):
+        onedrive_old = decide_backup("c", five_minutes, "ONEDRIVE", version)
+        check(onedrive_old["status"] == "Info"
+              and "unconfirmed for this version" in onedrive_old["result"]
+              and "not synced" not in onedrive_old["result"],
+              "OneDrive with Pro %r is Info and says the location is "
+              "unconfirmed for this version, not a claim either way"
+              % (version,))
+    check(decide_backup("c", five_minutes, "NETWORK", "3.8")["status"]
+          == "Warn"
+          and decide_backup("c", five_minutes, "NETWORK", "3.6")["status"]
+          == "Warn"
+          and decide_backup("c", five_minutes, "NETWORK")["status"] == "Warn",
+          "a share home folder still warns on every version, including an "
+          "unknown one")
+    check(decide_backup("c", five_minutes, "LOCAL", "3.8")["status"] == "Info"
+          and decide_backup("c", five_minutes, "LOCAL")["status"] == "Info"
+          and "unconfirmed" not in decide_backup("c", five_minutes, "LOCAL",
+                                                 "3.8")["result"],
+          "a local home folder is Info, as before, and carries no OneDrive "
+          "note")
+    off_in_onedrive = decide_backup("c", {"CreateProjectBackups": "False"},
+                                    "ONEDRIVE", "3.8")
+    check(off_in_onedrive["result"] == "Project backups are off.",
+          "backups off in a OneDrive project say only that they are off")
+    check("read-only" in onedrive_38["impact"]
+          and "spatial data edits" in onedrive_38["impact"],
+          "the impact line carries Esri's two limits: no spatial data edits, "
+          "and none for a read-only project")
+    check("network or" not in decide_backup("c", five_minutes,
+                                            "NETWORK")["fix"]
+          and "OneDrive" not in decide_backup("c", five_minutes,
+                                              "NETWORK")["fix"],
+          "and the fix no longer tells the editor to leave OneDrive for a "
+          "backup that stays local")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
                         "LOCAL")["status"] == "Info",
@@ -6343,6 +6411,27 @@ def self_test():
           and real.file_mtime("bad\0name") is None,
           "the real stat answers a time for a file, and None for a folder, "
           "a missing path and a path the OS refuses")
+
+    # DL-03 reads the Pro version for itself, from the registry.
+    backup_env = fake_sick()
+    backup_facts = {"recent": [(b_path, "2026-01-01 00:00", "ONEDRIVE")]}
+    backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.8"
+    in_38 = probe_backup(backup_env, backup_facts)
+    check(in_38["status"] == "Info"
+          and "stay on this computer and are not synced" in in_38["result"],
+          "probe_backup hands the registry's Pro version to the decision: "
+          "3.8 and OneDrive is no warning  <-- pinned defect")
+    backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.4"
+    check("unconfirmed for this version"
+          in probe_backup(backup_env, backup_facts)["result"],
+          "and 3.4 is unconfirmed")
+    backup_env._reg[_norm(PRO_REG_KEY)].pop("Version")
+    check("unconfirmed for this version"
+          in probe_backup(backup_env, backup_facts)["result"],
+          "and an unreadable version is unconfirmed, not a claim")
+    check(probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
+          ["status"] == "Warn",
+          "while a share home folder still warns")
 
     check(decide_kfm(None, None, [])["status"] == "Info",
           "an unreadable Documents path leaves redirection undetermined")
@@ -6942,7 +7031,7 @@ def self_test():
     document = run(env, opts)
     got = dict([(c["id"], c["status"]) for c in document["checks"]])
     expected_run = {
-        "DL-00": "Pass", "DL-03": "Warn", "DL-05": "Fail", "DL-06": "Fail",
+        "DL-00": "Pass", "DL-03": "Info", "DL-05": "Fail", "DL-06": "Fail",
         "DL-07": "Warn", "DL-08": "Warn", "DL-09": "Warn", "DL-10": "Fail",
         "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Warn",
         "PF-06": "Warn", "PF-07": "Warn", "PF-08": "Warn", "PF-11": "Warn",
