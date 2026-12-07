@@ -5315,6 +5315,8 @@ class FakeEnv(Env):
         return _norm(path) in self._tree
 
     def isfile(self, path):
+        if not path:
+            return False
         parent = _norm(ntpath.dirname(path.replace("/", "\\")))
         leaf = ntpath.basename(path.replace("/", "\\")).lower()
         for name, _size, _age, _attrs, is_dir in self._tree.get(
@@ -5336,10 +5338,13 @@ class FakeEnv(Env):
         queue = [(key, 0)]
         while queue:
             current, level = queue.pop(0)
-            if current in self._unreadable:
-                unreadable.append("%s: Access is denied" % current)
-                continue
             shown, children = self._tree.get(current, (current, []))
+            if current in self._unreadable:
+                # The shape Env.scan records for a folder os.walk could not
+                # open: the path as given, then the OSError text.
+                unreadable.append("%s: [WinError 5] Access is denied: %r"
+                                  % (shown, shown))
+                continue
             for name, size, age_days, attrs, is_dir in children:
                 path = ntpath.join(shown, name)
                 entries.append(Entry(path, name, size,
@@ -5356,6 +5361,14 @@ class FakeEnv(Env):
 
     def rename(self, src, dst):
         key = _norm(src)
+        # os.rename refuses a missing source and an existing destination, and
+        # fix_cache_aside has to cope with both.
+        if key not in self._tree:
+            raise OSError("[WinError 2] The system cannot find the file "
+                          "specified: %r -> %r" % (src, dst))
+        if _norm(dst) in self._tree:
+            raise OSError("[WinError 183] Cannot create a file when that "
+                          "file already exists: %r -> %r" % (src, dst))
         self._tree[_norm(dst)] = (dst, self._tree.pop(key)[1])
         self.written.append(("rename", src, dst))
 
@@ -5385,8 +5398,14 @@ class FakeEnv(Env):
         return self._power
 
     def tcp(self, host, port, timeout_ms):
-        return self._tcp.get(host, (False, timeout_ms,
-                                    "no answer within %d ms" % timeout_ms))
+        if host in self._tcp:
+            return self._tcp[host]
+        if (self._dns.get(host) or (None,))[0] is None:
+            # Env.tcp answers open=None for a name that does not resolve, and
+            # resolve() says the same of it, so the two agree about one host.
+            return (None, 5, "the name did not resolve: no such host on the "
+                             "stand-in machine")
+        return (False, timeout_ms, "no answer within %d ms" % timeout_ms)
 
     def resolve(self, host):
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
@@ -7064,6 +7083,24 @@ def _self_test_body():
     check([r["id"] for r in failing_run["applied"]] == ["AP-01"],
           "and the fix beside it still applied")
 
+    cache_from, cache_to = cache_record["result"].split(" -> ")
+    clash = fake_sick()
+    clash._procs = []
+    clash._tree[_norm(cache_to)] = (cache_to, [])
+    clash_run = run(clash, opts_with(apply=True))
+    check([n for n in clash_run["notes"] if n.startswith("failed [AP-01]")
+           and "already exists" in n]
+          and clash.isdir(cache_from)
+          and [r["id"] for r in clash_run["applied"]] == ["AP-02"],
+          "a rename onto a name that exists is refused the way os.rename "
+          "refuses it, so the cache folder stays where it was and the fix "
+          "beside it still applies: the stand-in used to overwrite it  "
+          "<-- pinned defect")
+    raises(lambda: fake_healthy().rename(r"C:\nowhere", r"C:\elsewhere"),
+           "and renaming a folder that is not there raises too, rather than "
+           "a KeyError from the stand-in's own table  <-- pinned defect",
+           kind=OSError)
+
     # ------------------------------------------------------------- reporting
     print("-" * 70)
     print("the report says what the run found, and nothing else")
@@ -7524,6 +7561,33 @@ def _self_test_body():
     finally:
         shutil.rmtree(zroot, ignore_errors=True)
 
+    # The stand-in must record an unreadable folder the way Env.scan does.
+    scan_root = tempfile.mkdtemp(prefix="prostall-scan-")
+    real_walk = os.walk
+
+    def denied_walk(top, onerror=None, **kwargs):
+        onerror(OSError(5, "Access is denied", top))
+        return iter(())
+
+    os.walk = denied_walk
+    try:
+        real_lines = live.scan(scan_root)[1]
+    finally:
+        os.walk = real_walk
+        shutil.rmtree(scan_root, ignore_errors=True)
+    fake_lines = FakeEnv(tree={scan_root: []},
+                         unreadable=[scan_root]).scan(scan_root)[1]
+
+    def error_shape(lines):
+        return [re.sub(r"\[(?:Errno|WinError) \d+\]", "[E]", l) for l in lines]
+
+    check(len(real_lines) == 1 and error_shape(real_lines)
+          == error_shape(fake_lines),
+          "an unreadable folder is recorded as the path, then the OSError "
+          "text, by both the real scan and the stand-in's  <-- pinned defect")
+    check(scan_root in fake_lines[0],
+          "and the stand-in keeps the path as it was given, not lower-cased")
+
     # --------------------------------------------- the whole tool, on this box
     print("-" * 70)
     print("the tool end to end on the machine running this, read-only")
@@ -7655,6 +7719,24 @@ def _self_test_body():
           and "DL-10" not in typo_run["act_first"]
           and exit_code(typo_run["checks"]) == 0,
           "in a whole run the unresolved name leaves the exit code alone")
+
+    ghost = fake_healthy()
+    check(ghost.tcp("nowhere", 1433, 250)[0] is None
+          and ghost.resolve("nowhere")[0] is None
+          and "did not resolve" in ghost.tcp("nowhere", 1433, 250)[2],
+          "the stand-in answers one unknown name the way Env does: tcp says "
+          "open=None, never a closed port, and resolve agrees  "
+          "<-- pinned defect")
+    ghost_run = run(ghost, opts_with(sde_server="nowhere"))
+    check(by_id(ghost_run["checks"], "DL-10")["status"] == "Info"
+          and "DL-10" not in ghost_run["act_first"],
+          "so a test that names a server it never configured gets Info "
+          "and not a data-loss Fail  <-- pinned defect")
+    ghost._dns["gisdb2"] = (["10.0.0.5"], 3, None)
+    check(ghost.tcp("gisdb2", 1433, 250)[0] is False
+          and ghost.tcp("gisdb2", 1433, 250)[1] == 250,
+          "a name that does resolve, with nothing listening, is a closed "
+          "port with the whole timeout spent")
     refused = decide_tcp("DL-10", "Network", "t", "h", 1433,
                          (False, 5, "refused"), 250, "i", "f")
     check(refused["status"] == "Fail",
