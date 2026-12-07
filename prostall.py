@@ -2233,6 +2233,30 @@ def decide_events(rows, unreadable, queried, capped):
                    "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
                    "41, EventLog 6008); SMB client connectivity warnings and "
                    "errors, ids printed uninterpreted.")
+    if len(unreadable) == queried:
+        return dict(
+            cid="DL-13", category="System", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the Windows event logs could not be read.",
+            observed=lines + ["No log could be read, so the timeline was not "
+                              "measured this run."],
+            expected="Readable Application and System logs.",
+            fix="Open Event Viewer and look in the Application and System "
+                "logs for ArcGIS Pro errors and unexpected shutdowns.")
+    if any(log == "Application" for log, _reason in unreadable):
+        # The Application log holds the Pro crash and hang events. Without it
+        # an empty or SMB-only timeline says nothing about Pro.
+        return dict(
+            cid="DL-13", category="System", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the Application event log, which records "
+                   "Pro crashes and hangs, could not be read.",
+            observed=lines + ["Pro crashes and hangs were not measured this "
+                              "run."],
+            expected="A readable Application log.",
+            fix="Open Event Viewer and look in the Application log for "
+                "Application Error and Application Hang events naming "
+                "ArcGISPro.exe.")
     if rows:
         # SMB events alone say nothing about a Pro hang or a crash. A laptop
         # off the VPN raises them, and a Warn titled "Pro hangs" on that
@@ -2249,16 +2273,6 @@ def decide_events(rows, unreadable, queried, capped):
                    "freeze on a project stored on a share.",
             fix="Compare these times with when the editor lost work. If a "
                 "project is on a network share, see PF-02 and PF-03 too.")
-    if len(unreadable) == queried:
-        return dict(
-            cid="DL-13", category="System", dataloss=True, status="Info",
-            measured=False, title=title,
-            result="Could not check: the Windows event logs could not be read.",
-            observed=lines + ["No log could be read, so the timeline was not "
-                              "measured this run."],
-            expected="Readable Application and System logs.",
-            fix="Open Event Viewer and look in the Application and System "
-                "logs for ArcGIS Pro errors and unexpected shutdowns.")
     lines.append(quiet_note)
     return dict(
         cid="DL-13", category="System", dataloss=True, status="Info",
@@ -8062,6 +8076,39 @@ def self_test():
     check(decide_index(0, 0, 12, "s", None)["status"] == "Warn",
           "but a dozen cached connections warn whether or not the settings "
           "were read")
+
+    # DL-13: an unreadable Application log hides the Pro events.
+    app_blind = decide_events([], [("Application", "Access is denied.")],
+                              3, [])
+    check(app_blind["status"] == "Info"
+          and app_blind.get("measured", True) is False
+          and "nothing recorded" not in app_blind["result"].lower()
+          and "Application" in app_blind["result"],
+          "an unreadable Application log is Info, unmeasured, and says which "
+          "log, instead of 'nothing recorded'  <-- pinned defect")
+    check(decide_events([("2026-09-02 14:29:55", "SMB client connectivity "
+                          "event 30999, level 3, uninterpreted")],
+                        [("Application", "x")], 3, [])
+          .get("measured", True) is False,
+          "SMB events with the Application log unread say nothing about "
+          "Pro, so that is unmeasured too  <-- pinned defect")
+    check(decide_events([("2026-09-02 14:31:07", "ArcGIS Pro hung and was "
+                          "ended (Application Hang 1002)")],
+                        [("Application", "x")], 3, [])["status"] == "Warn",
+          "a Pro hang found in the logs that were read still warns")
+    sys_blind = decide_events([], [("System", "Access is denied.")], 3, [])
+    check(sys_blind.get("measured", True) and "nothing recorded"
+          in sys_blind["result"].lower(),
+          "an unreadable System log alone does not hide the Pro events")
+    app_env = fake_healthy()
+    app_env._events = {"Application": (None, "Access is denied."),
+                       "System": (event_xml(), None),
+                       "Microsoft-Windows-SMBClient/Connectivity":
+                           (event_xml(), None)}
+    check(by_id(run(app_env, opts_with())["checks"], "DL-13")["measured"]
+          is False,
+          "in a whole run the Application log failing leaves DL-13 "
+          "undetermined")
 
     # Defender: the controls the mutation sweep found unpinned.
     no_hide = decide_defender({"HideExclusionsFromLocalAdmins": False,
