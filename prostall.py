@@ -32,7 +32,8 @@ opens the project, and PF-03 times one listing of it.
 
 Exit codes: 0 nothing to act on, 1 performance findings only, 2 at least one
 finding bearing on lost edits, 3 no finding but nothing was determined either,
-64 usage error or a report that could not be written.
+64 usage error, an unsupported Python, or a report that could not be written,
+70 prostall itself stopped on an unexpected error and produced no result.
 """
 
 from __future__ import print_function
@@ -4205,29 +4206,67 @@ def render_check(check, verbose=False, step=None):
     return lines
 
 
+def reason_of(exc):
+    """The operating system's own words for a failed write, without the path
+    that the caller prints beside it."""
+    return getattr(exc, "strerror", None) or str(exc)
+
+
+def report_base(directory):
+    """A file name stem no earlier report in this folder uses.
+
+    The host and the process id keep two workstations writing to one share, or
+    two runs in the same second, from overwriting each other.
+    """
+    host = re.sub(r"[^A-Za-z0-9._-]", "_", socket.gethostname())[:30] or "host"
+    base = "prostall_%s_%s_%d" % (
+        host, time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time())),
+        os.getpid())
+    stem, number = base, 1
+    while [e for e in (".txt", ".json", ".html")
+           if os.path.exists(os.path.join(directory, stem + e))]:
+        number += 1
+        stem = "%s_%d" % (base, number)
+    return stem
+
+
+def _write_new(path, data):
+    """Write bytes to a file that must not exist yet."""
+    handle = open(path, "xb")
+    try:
+        handle.write(data)
+    finally:
+        handle.close()
+
+
 def write_report(document, directory, verbose=False):
-    """Write the text, JSON and HTML reports. Returns the three paths."""
-    if not os.path.isdir(directory):
-        os.makedirs(directory)
-    base = "prostall_%s" % time.strftime("%Y%m%d_%H%M%S",
-                                         time.gmtime(time.time()))
-    text_path = os.path.join(directory, base + ".txt")
-    json_path = os.path.join(directory, base + ".json")
-    html_path = os.path.join(directory, base + ".html")
-    handle = open(text_path, "wb")
+    """Write the text, JSON and HTML reports, trying every one.
+
+    Returns (written, failed): the paths that were written, and a (path,
+    reason) pair for each that was not. A folder or a file that cannot be
+    written costs only itself, so the caller can still name what is on disk.
+    """
     try:
-        handle.write(("\n".join(render(document, verbose)) + "\n")
-                     .encode("utf-8"))
-    finally:
-        handle.close()
-    handle = open(json_path, "wb")
-    try:
-        handle.write(json.dumps(document, indent=1, sort_keys=True)
-                     .encode("utf-8"))
-    finally:
-        handle.close()
-    write_html(document, html_path)
-    return text_path, json_path, html_path
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+    except (OSError, IOError) as exc:
+        return [], [(directory, reason_of(exc))]
+    stem = report_base(directory)
+    text = ("\n".join(render(document, verbose)) + "\n").encode(
+        "utf-8", "backslashreplace")
+    data = json.dumps(document, indent=1, sort_keys=True).encode("utf-8")
+    written, failed = [], []
+    for ext, write in ((".txt", lambda path: _write_new(path, text)),
+                       (".json", lambda path: _write_new(path, data)),
+                       (".html", lambda path: write_html(document, path))):
+        path = os.path.join(directory, stem + ext)
+        try:
+            write(path)
+        except (OSError, IOError) as exc:
+            failed.append((path, reason_of(exc)))
+        else:
+            written.append(path)
+    return written, failed
 
 
 # -- The HTML report ----------------------------------------------------------
@@ -4936,14 +4975,24 @@ footer { padding: 18px 16px 32px; color: var(--muted); font-size: 13px;
 """
 
 _HTML_JS = """
-function copyText(text, button) {
-  function done() {
-    button.textContent = "Copied";
-    button.classList.add("done");
+function copyText(source, button) {
+  var text = source.textContent;
+  function show(label, ok, ms) {
+    button.textContent = label;
+    if (ok) { button.classList.add("done"); }
     setTimeout(function () {
       button.textContent = button.getAttribute("data-label");
       button.classList.remove("done");
-    }, 1600);
+    }, ms);
+  }
+  function done() { show("Copied", true, 1600); }
+  function manual() {
+    var range = document.createRange();
+    range.selectNodeContents(source);
+    var selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    show("Select and copy manually", false, 5000);
   }
   function fallback() {
     var area = document.createElement("textarea");
@@ -4952,11 +5001,17 @@ function copyText(text, button) {
     area.style.opacity = "0";
     document.body.appendChild(area);
     area.select();
-    try { document.execCommand("copy"); done(); } catch (e) {}
+    var copied = false;
+    try { copied = document.execCommand("copy"); } catch (e) {}
     document.body.removeChild(area);
+    if (copied) { done(); } else { manual(); }
   }
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(text).then(done, fallback);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } catch (e) {
+      fallback();
+    }
   } else {
     fallback();
   }
@@ -4965,7 +5020,7 @@ document.addEventListener("click", function (event) {
   var button = event.target.closest("button.copy");
   if (!button) { return; }
   var source = document.getElementById(button.getAttribute("data-for"));
-  if (source) { copyText(source.textContent, button); }
+  if (source) { copyText(source, button); }
 });
 """
 
@@ -5231,7 +5286,9 @@ def write_html(document, path):
         os.makedirs(folder)
     handle = open(path, "wb")
     try:
-        handle.write(render_html(document).encode("utf-8"))
+        # A name with an unpaired surrogate, which Windows can hand back from
+        # a folder listing, cannot be encoded strictly. Escape it instead.
+        handle.write(render_html(document).encode("utf-8", "backslashreplace"))
     finally:
         handle.close()
     return path
@@ -7084,9 +7141,10 @@ def self_test():
 
     temp_dir = tempfile.mkdtemp(prefix="prostall-selftest-")
     try:
-        text_path, json_path, html_path = write_report(document, temp_dir)
-        check(os.path.isfile(text_path) and os.path.isfile(json_path)
-              and os.path.isfile(html_path),
+        written, lost = write_report(document, temp_dir)
+        text_path, json_path, html_path = written
+        check(lost == [] and os.path.isfile(text_path)
+              and os.path.isfile(json_path) and os.path.isfile(html_path),
               "--report writes a text, a JSON and an HTML report")
         handle = io.open(json_path, encoding="utf-8")
         try:
@@ -7102,6 +7160,58 @@ def self_test():
               "with every check in it")
         check(reloaded["applied"] == [],
               "and no applied record, because nothing was applied")
+
+        again, _lost = write_report(document, temp_dir)
+        check(len(set(written + again)) == 6 and len(os.listdir(temp_dir)) == 6,
+              "a second report in the same folder in the same second is a new "
+              "set of files, not an overwrite of the first  <-- pinned defect")
+        check("_%d." % os.getpid() in os.path.basename(text_path)
+              and socket.gethostname().split(".")[0][:5]
+              in os.path.basename(text_path),
+              "and the file names carry the host and the process id, so two "
+              "workstations writing to one share cannot collide")
+
+        real_write_html = write_html
+
+        def refuse(doc, path):
+            raise IOError(13, "Access is denied")
+
+        globals()["write_html"] = refuse
+        try:
+            written, lost = write_report(document, temp_dir)
+        finally:
+            globals()["write_html"] = real_write_html
+        check(len(written) == 2 and [p for p, _w in lost]
+              == [os.path.join(temp_dir, os.path.basename(written[0])[:-4]
+                               + ".html")]
+              and lost[0][1] == "Access is denied",
+              "a page that cannot be written leaves the text and JSON reports "
+              "written, and the failure names its path and the reason  "
+              "<-- pinned defect")
+
+        odd = dict(document, user="ed\udc80itor")
+        written, lost = write_report(odd, temp_dir)
+        check(len(written) == 3 and lost == [],
+              "a name that holds an unpaired surrogate is written, not a "
+              "UnicodeEncodeError that no one catches  <-- pinned defect")
+        handle = open(written[0], "rb")
+        try:
+            check(b"ed\\udc80itor" in handle.read(),
+                  "and it reads as an escape in the file")
+        finally:
+            handle.close()
+        page = os.path.join(temp_dir, "odd.html")
+        write_html(odd, page)
+        handle = open(page, "rb")
+        try:
+            check(b"ed\\udc80itor" in handle.read(),
+                  "in the web page too")
+        finally:
+            handle.close()
+        walled = os.path.join(temp_dir, os.path.basename(text_path))
+        written, lost = write_report(document, walled)
+        check(written == [] and len(lost) == 1 and lost[0][0] == walled,
+              "a folder that cannot be created is one failure, naming it")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -7203,6 +7313,114 @@ def self_test():
               "naming the reason, not a traceback over a finished diagnostic")
     finally:
         shutil.rmtree(blocked, ignore_errors=True)
+
+    # A report that cannot be written must not cost the others.
+    partial = tempfile.mkdtemp(prefix="prostall-partial-")
+    try:
+        wall = os.path.join(partial, "wall")
+        handle = io.open(wall, "w", encoding="utf-8")
+        handle.write("not a directory")
+        handle.close()
+        both = os.path.join(partial, "both")
+        code, out, err = with_env(fake_healthy, [
+            "--html", os.path.join(wall, "page.html"), "--report", both,
+            "--no-open"])
+        check(code == 64 and len(os.listdir(both)) == 3
+              and out.count("report : ") == 3
+              and "could not write the HTML report" in err,
+              "an --html that cannot be written no longer stops --report: all "
+              "three reports are written and named, the failure is named, "
+              "and the exit code is 64  <-- pinned defect")
+        page = os.path.join(partial, "page.html")
+        code, out, err = with_env(fake_healthy, [
+            "--html", page, "--report", os.path.join(wall, "out"),
+            "--no-open"])
+        check(code == 64 and os.path.isfile(page) and "web page : " in out
+              and "could not write the report" in err,
+              "and a --report that cannot be written no longer hides the "
+              "page that was written  <-- pinned defect")
+        FakeEnv.opened[:] = []
+        code, out, err = with_env(fake_healthy, [
+            "--html", os.path.join(wall, "page.html"),
+            "--report", os.path.join(wall, "out")])
+        check(code == 64 and FakeEnv.opened == [] and "report : " not in out
+              and "Opened the web page" not in out,
+              "when nothing could be written there is no page to open, and "
+              "none is opened  <-- pinned defect")
+        real_write_html = write_html
+
+        def refuse(doc, path):
+            raise IOError(28, "No space left on device")
+
+        globals()["write_html"] = refuse
+        try:
+            code, out, err = with_env(fake_healthy, [
+                "--report", os.path.join(partial, "full"), "--no-open"])
+        finally:
+            globals()["write_html"] = real_write_html
+        check(code == 64 and out.count("report : ") == 2
+              and ".html: No space left" in err,
+              "when one of the three files fails, the two that were written "
+              "are named on the console and the failed one with its reason  "
+              "<-- pinned defect")
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+
+    # An error nobody foresaw is exit 70, never the performance-findings 1.
+    real_run = run
+
+    def explode(env, opts):
+        raise RuntimeError("boom")
+
+    globals()["run"] = explode
+    try:
+        code, out, err = run_main([])
+        check(code == 70 and "stopped unexpectedly" in err and "boom" in err
+              and ISSUES_URL in err and "Traceback" not in err,
+              "a run that raises exits 70 with one line saying so and where "
+              "to report it, not a traceback and exit 1  <-- pinned defect")
+        check("--verbose" in err and out == "",
+              "the line says how to get the trace, and prints nothing as a "
+              "result")
+        code, out, err = run_main(["--verbose"])
+        check(code == 70 and "Traceback" in err and "RuntimeError" in err,
+              "--verbose adds the traceback")
+        code, out, err = run_main(["--apply"])
+        check(code == 70 and "a fix may already have been made" in err,
+              "with --apply the message warns that a change may have been "
+              "made before the stop")
+        check(run_main(["--bogus"])[0] == 64,
+              "a usage error is still 64: only an Exception becomes 70")
+    finally:
+        globals()["run"] = real_run
+    kept_self_test = globals()["self_test"]
+    globals()["self_test"] = explode
+    try:
+        check(run_main(["--self-test"])[0] == 70,
+              "a self-test that dies midway is 70 as well, not exit 1, "
+              "which says some assertions failed")
+    finally:
+        globals()["self_test"] = kept_self_test
+
+    # The Python floor.
+    check(python_problem((3, 9, 0)) is None and python_problem() is None
+          and python_problem((3, 13, 1)) is None,
+          "Python 3.9 and later is accepted")
+    for old in ((3, 8, 18), (3, 6), (2, 7, 18)):
+        check("3.9 or later" in python_problem(old)
+              and "%d.%d" % old[:2] in python_problem(old),
+              "Python %d.%d is refused with the floor and the version named  "
+              "<-- pinned defect" % old[:2])
+    real_version = sys.version_info
+    sys.version_info = (3, 8, 18, "final", 0)
+    try:
+        code, out, err = run_main([])
+    finally:
+        sys.version_info = real_version
+    check(code == 64 and "needs Python 3.9 or later" in err
+          and "ArcGIS Pro's own Python" in err,
+          "main refuses an old Python with exit 64 and a pointer to Pro's "
+          "own, before it parses anything  <-- pinned defect")
 
     # ------------------------------------------------- the real reads, for real
     print("-" * 70)
@@ -8343,6 +8561,20 @@ def self_test():
           in render_html(dict(document, checks=always, fixable=[], notes=[],
                               applied=[])),
           "and a run that measured nothing does not claim to be healthy")
+    page_script = render_html(document).split("<script>")[1]
+    check('copied = document.execCommand("copy")' in page_script
+          and "if (copied) { done(); } else { manual(); }" in page_script,
+          "the Copy button says Copied only when the browser reports that it "
+          "copied, because execCommand returns false rather than throwing "
+          "when a copy is blocked  <-- pinned defect")
+    check("navigator.clipboard.writeText" in page_script
+          and "isSecureContext" not in page_script,
+          "and it tries the clipboard API first, on a page opened from disk "
+          "too")
+    check("Select and copy manually" in page_script
+          and "selectNodeContents(source)" in page_script,
+          "when the copy is blocked it selects the text and says to copy it "
+          "by hand  <-- pinned defect")
     html_dir = tempfile.mkdtemp(prefix="prostall-html-")
     try:
         target = os.path.join(html_dir, "sub", "report.html")
@@ -8484,6 +8716,12 @@ def self_test():
 # =============================================================================
 
 USAGE_ERROR = 64
+# prostall stopped on a bug of its own. Not 1: 1 means performance findings,
+# and a wrapper that reads it must not take a crash for a diagnosis.
+UNEXPECTED_ERROR = 70
+ISSUES_URL = "https://github.com/uhsear/prostall/issues"
+# The oldest Python prostall runs on. prostall.bat applies the same floor.
+MIN_PYTHON = (3, 9)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -8571,8 +8809,48 @@ def _parse(argv):
     return ap.parse_args(argv)
 
 
+def python_problem(version=None):
+    """Why this Python cannot run prostall, or None."""
+    version = tuple((sys.version_info if version is None else version)[:2])
+    if version >= MIN_PYTHON:
+        return None
+    return ("prostall needs Python %d.%d or later and this is Python %d.%d. "
+            "Run it with ArcGIS Pro's own Python, or use prostall.bat, which "
+            "finds one." % (MIN_PYTHON + version))
+
+
 def main(argv=None):
-    args = _parse(sys.argv[1:] if argv is None else argv)
+    """Run prostall. Returns the exit code.
+
+    Anything this tool did not foresee ends as UNEXPECTED_ERROR with one line
+    saying so and where to report it. An uncaught traceback would exit 1, the
+    code for performance findings, and a wrapper would read a crash as a result.
+    """
+    problem = python_problem()
+    if problem:
+        print("error: %s" % problem, file=sys.stderr)
+        return USAGE_ERROR
+    argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return _main(argv)
+    except Exception as exc:
+        if "--verbose" in argv:
+            import traceback
+            traceback.print_exc()
+        print("error: prostall stopped unexpectedly (%s: %s), so this run has "
+              "no result. Report it at %s%s."
+              % (type(exc).__name__, exc, ISSUES_URL,
+                 "" if "--verbose" in argv else ", and add --verbose to get "
+                 "the trace"), file=sys.stderr)
+        if "--apply" in argv:
+            print("error: --apply was given, so a fix may already have been "
+                  "made. Run prostall again without it to see the current "
+                  "state.", file=sys.stderr)
+        return UNEXPECTED_ERROR
+
+
+def _main(argv):
+    args = _parse(argv)
 
     # The self-test wins over everything. A test run must never be able to
     # reach a real machine, whatever else is on the command line.
@@ -8629,33 +8907,40 @@ def main(argv=None):
 
     # With --json, stdout is one document and nothing else.
     out = sys.stderr if args.json else sys.stdout
+    # Every output that was asked for is tried, and each failure is named, so
+    # one bad path does not cost the others or hide what was written.
+    html_path = None
+    failures = 0
     if args.html:
         try:
             html_path = write_html(document, args.html)
         except (OSError, IOError) as exc:
-            print("error: could not write the HTML report: %s" % exc,
-                  file=sys.stderr)
-            return USAGE_ERROR
-        print("", file=out)
-        print("  web page : %s" % html_path, file=out)
+            print("error: could not write the HTML report at %s: %s"
+                  % (args.html, reason_of(exc)), file=sys.stderr)
+            failures += 1
+        else:
+            print("", file=out)
+            print("  web page : %s" % html_path, file=out)
 
     if args.report:
-        try:
-            paths = write_report(document, args.report, args.verbose)
-        except (OSError, IOError) as exc:
-            print("error: could not write the report: %s" % exc,
+        written, failed = write_report(document, args.report, args.verbose)
+        if written:
+            print("", file=out)
+            for path in written:
+                print("  report : %s" % path, file=out)
+            print("  Diff the JSON against a known-good workstation to "
+                  "isolate what is different about this one.", file=out)
+        for path, why in failed:
+            print("error: could not write the report at %s: %s" % (path, why),
                   file=sys.stderr)
-            return USAGE_ERROR
-        print("", file=out)
-        for path in paths:
-            print("  report : %s" % path, file=out)
-        print("  Diff the JSON against a known-good workstation to isolate "
-              "what is different about this one.", file=out)
-        if not args.html:
-            html_path = paths[2]
+        failures += len(failed)
+        if html_path is None:
+            html_path = ([p for p in written if p.endswith(".html")]
+                         or [None])[0]
 
     # One page opens, even when both --html and --report wrote one.
-    if (args.html or args.report) and OPEN_HTML and not args.no_open:
+    if (html_path and (args.html or args.report) and OPEN_HTML
+            and not args.no_open):
         why = env.open_file(html_path)
         if why:
             print("  Could not open the web page automatically (%s). Open "
@@ -8663,7 +8948,7 @@ def main(argv=None):
         else:
             print("  Opened the web page in your browser.", file=out)
 
-    return exit_code(document["checks"])
+    return USAGE_ERROR if failures else exit_code(document["checks"])
 
 
 if __name__ == "__main__":

@@ -473,13 +473,20 @@ enforced rather than documented:
 | 1 | Performance findings, none of them bearing on lost edits. |
 | 2 | At least one finding bearing on lost edits. |
 | 3 | No finding, and nothing was determined either. |
-| 64 | A usage error, or `--report` or `--html` could not write its files. |
+| 64 | A usage error, a Python older than 3.9, or `--report` or `--html` could not write all its files. |
+| 70 | prostall stopped on an unexpected error of its own and produced no result. |
 
 Code 3 exists because a wrapper reads the exit code and never sees the note on stderr. A run that
 could read nothing, such as PowerShell blocked or a host that is not Windows, has no finding, and
 0 would tell the wrapper the machine is fine. DL-00 (who runs the tool) and DL-12 (whether Pro
 runs) can answer on a machine that read nothing else, so a `Pass` from either does not make a run
 determined. A finding outranks code 3.
+
+Code 70 is a bug in prostall, not a finding about the workstation. It prints one line with the
+error and where to report it, <https://github.com/uhsear/prostall/issues>, and `--verbose` adds the
+trace. If `--apply` was given, a fix may already have been made before the stop, so run prostall
+again without it to see the current state. An uncaught Python error would exit 1, the code for
+performance findings, which is why it is caught.
 
 ## The fixes
 
@@ -712,6 +719,10 @@ or recycles Pro's files checks that Pro is closed first.
 - `prostall.bat` must keep Windows line endings (`.gitattributes` makes git keep them). Saved with
   Unix line endings, cmd.exe can fail to find its labels.
 - If `--report` or `--html` cannot be written, the exit code is 64 whatever the findings were.
+  Every output that was asked for is still tried, each failure is named with its reason, and the
+  files that were written are listed.
+- Report files are named `prostall_<host>_<date>_<time>_<process id>`, with a number added if that
+  name is taken, so two runs, or two workstations writing to one share, never overwrite each other.
 - The HTML report finds paths in the evidence text by pattern. A path in an unusual sentence can
   be cut short or missed; the full evidence is always under the card.
 - The **Open folder** link uses `file:///`. Some browsers and policies block those links from a
