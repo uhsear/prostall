@@ -138,6 +138,11 @@ CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
 INDEX_MANY_CONNECTIONS = 10
 
+# DL-07 stats this many entries under the project folders, geodatabase
+# component files included. One file geodatabase holds hundreds, so the cap is
+# well above the project count. Past it the check reports Info, not Pass.
+PLACEHOLDER_SCAN_LIMIT = 3000
+
 # The event timeline reads this many days back, and at most this many events
 # per log. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
@@ -836,12 +841,16 @@ def decide_kfm(documents, onedrive_root, account_lines):
             "change this setting.")
 
 
-def decide_placeholders(roots, inspected, placeholders):
+def decide_placeholders(roots, inspected, placeholders, truncated=False):
     """DL-07. Dehydrated Files-On-Demand items under the project tree.
 
     A geodatabase whose component files are split between cloud-only
     placeholders and local copies stalls on every recall, and OneDrive can hold
     a lock on one of them while Pro writes another.
+
+    truncated: the scan hit its entry cap, so entries were left unchecked. A
+    clean result on a partial scan is not a Pass; a placeholder that was
+    found still warns, because it is real.
     """
     title = "Online-only OneDrive files in project folders"
     if not roots:
@@ -864,7 +873,9 @@ def decide_placeholders(roots, inspected, placeholders):
                    % len(placeholders),
             observed=(["%d placeholder item(s) in %d inspected "
                        "entries:" % (len(placeholders), inspected)]
-                      + list(placeholders[:15])),
+                      + list(placeholders[:15])
+                      + (["The scan stopped at its %d-entry limit, so more "
+                          "may exist." % inspected] if truncated else [])),
             expected="No dehydrated item anywhere Pro reads a project or a "
                      "geodatabase.",
             impact="Pro freezes while each file downloads, and OneDrive can "
@@ -872,6 +883,20 @@ def decide_placeholders(roots, inspected, placeholders):
             fix="Move the projects out of OneDrive (see DL-05 and DL-06). "
                 "Until then, right-click the project folder and choose "
                 "\"Always keep on this device\".")
+    if truncated:
+        return dict(
+            cid="DL-07", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not finish checking: the project folders hold more "
+                   "files than this scan covers, and none of the %d it "
+                   "inspected was online-only." % inspected,
+            observed="The scan stopped at its %d-entry limit under %s, so the "
+                     "remaining files were not measured this run."
+                     % (inspected, "; ".join(roots)),
+            expected="Any project folder fully local, with no Files-On-Demand "
+                     "placeholders.",
+            fix="In File Explorer, look in the project folders for files with "
+                "a cloud icon (\"available when online\").")
     return dict(
         cid="DL-07", category="Storage", dataloss=True, status="Pass",
         title=title,
@@ -2789,7 +2814,7 @@ class Env(object):
             return []
 
     def scan(self, root, depth=3, limit=5000):
-        """Depth-bounded walk. Returns (entries, unreadable).
+        """Depth-bounded walk. Returns (entries, unreadable, truncated).
 
         Bounded on purpose: a full recursive walk of a synced profile is
         minutes slow and can itself trigger the hydration of every file it
@@ -2798,11 +2823,15 @@ class Env(object):
         The walk reports the folders it could not open. A scanner that returns
         nothing for a folder it could not read tells you the tree is clean when
         it has no idea, which is the same lie as a verdict with no measurement.
+
+        truncated is True when the limit stopped the walk with an entry still
+        waiting. A caller that reports "nothing found" must check it, or the
+        cap becomes a silent clean bill of health.
         """
         entries = []
         unreadable = []
         if not self.isdir(root):
-            return entries, unreadable
+            return entries, unreadable, False
         base = root.rstrip("\\/").count(os.sep)
         for folder, dirs, names in os.walk(root,
                                            onerror=lambda e: unreadable.append(
@@ -2816,6 +2845,8 @@ class Env(object):
             if folder.rstrip("\\/").count(os.sep) - base + 1 >= depth:
                 dirs[:] = []
             for name in children + list(names):
+                if len(entries) >= limit:
+                    return entries, unreadable, True
                 path = os.path.join(folder, name)
                 try:
                     st = os.stat(path)
@@ -2825,9 +2856,7 @@ class Env(object):
                 entries.append(Entry(path, name, st.st_size, st.st_mtime,
                                      getattr(st, "st_file_attributes", 0),
                                      os.path.isdir(path)))
-                if len(entries) >= limit:
-                    return entries, unreadable
-        return entries, unreadable
+        return entries, unreadable, False
 
     def read_text(self, path):
         """File contents, or None. Never called on a connection file."""
@@ -3176,7 +3205,7 @@ def user_config_path(env):
     appdata = env.getenv("APPDATA")
     if not appdata:
         return None
-    entries, _ = env.scan(ntpath.join(appdata, "Esri"), depth=4, limit=4000)
+    entries, _, _ = env.scan(ntpath.join(appdata, "Esri"), depth=4, limit=4000)
     candidates = [e for e in entries
                   if not e.isdir and e.name.lower() == "user.config"]
     if not candidates:
@@ -3221,7 +3250,7 @@ def recent_projects(env, limit=12):
     docs = documents_path(env)
     roots = [ntpath.join(docs, "ArcGIS", "Projects")] if docs else []
     for root in roots:
-        entries, _ = env.scan(root, depth=2, limit=2000)
+        entries, _, _ = env.scan(root, depth=2, limit=2000)
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
                 out.append((e.path, e.mtime))
@@ -3283,8 +3312,24 @@ def probe_placeholders(env, facts):
             roots.append(candidate)
     inspected = 0
     found = []
+    truncated = False
     for root in roots:
-        entries, unreadable = env.scan(root, depth=2, limit=800)
+        entries, unreadable, cut = env.scan(root, depth=2,
+                                            limit=PLACEHOLDER_SCAN_LIMIT)
+        truncated = truncated or cut
+        # The project scan stops at the project folder, so a geodatabase's
+        # component files sit one level below it. Each .gdb is listed on its
+        # own, within the same entry budget.
+        for gdb in [e.path for e in entries
+                    if e.isdir and e.name.lower().endswith(".gdb")]:
+            room = PLACEHOLDER_SCAN_LIMIT - len(entries)
+            if room <= 0:
+                truncated = True
+                break
+            inner, inner_bad, cut = env.scan(gdb, depth=1, limit=room)
+            entries = entries + inner
+            unreadable = unreadable + inner_bad
+            truncated = truncated or cut
         inspected += len(entries)
         for e in entries:
             if e.attrs & PLACEHOLDER_ATTRS:
@@ -3292,7 +3337,7 @@ def probe_placeholders(env, facts):
         for line in unreadable:
             found.append("%s  [unreadable, so its contents were not measured]"
                          % line)
-    return decide_placeholders(roots, inspected, found)
+    return decide_placeholders(roots, inspected, found, truncated)
 
 
 def probe_offline_files(env, facts):
@@ -3308,7 +3353,7 @@ def probe_crash(env, facts):
     recent = 0
     for root in (ntpath.join(local, "ESRI", "ErrorReports"),
                  ntpath.join(local, "CrashDumps")):
-        entries, _ = env.scan(root, depth=2, limit=500)
+        entries, _, _ = env.scan(root, depth=2, limit=500)
         for e in entries:
             # The extension is re-checked rather than trusted to a filter: a
             # Windows name filter matches the short alias too, so .dmpold and
@@ -3362,7 +3407,7 @@ def probe_sde_files(env, facts):
     index_copies = 0
     seen = set()
     for root in roots:
-        entries, _ = env.scan(root, depth=3, limit=2000)
+        entries, _, _ = env.scan(root, depth=3, limit=2000)
         for e in entries:
             if e.isdir or not e.name.lower().endswith(".sde"):
                 continue
@@ -3389,7 +3434,7 @@ def probe_protemp(env, facts):
         if not name.lower().startswith("arcgisprotemp"):
             continue
         root = ntpath.join(temp, name)
-        entries, _ = env.scan(root, depth=4, limit=4000)
+        entries, _, _ = env.scan(root, depth=4, limit=4000)
         size = 0
         newest = 0.0
         projects = 0
@@ -3436,7 +3481,7 @@ def probe_caches(env, facts):
     facts["cache_path"] = path
     if not env.isdir(path):
         return decide_caches(path, False, 0, 0, "n/a", None, 0)
-    entries, _ = env.scan(path, depth=4, limit=30000)
+    entries, _, _ = env.scan(path, depth=4, limit=30000)
     files = [e for e in entries if not e.isdir]
     total = sum([e.size for e in files])
     now = env.now()
@@ -3450,17 +3495,17 @@ def probe_caches(env, facts):
 
 def probe_index(env, facts):
     root = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI", "Index")
-    entries, _ = env.scan(ntpath.join(root, "ResourceIndex"), depth=4,
+    entries, _, _ = env.scan(ntpath.join(root, "ResourceIndex"), depth=4,
                           limit=30000)
     files = [e for e in entries if not e.isdir]
-    conn_entries, _ = env.scan(ntpath.join(root, "Connections"), depth=2,
+    conn_entries, _, _ = env.scan(ntpath.join(root, "Connections"), depth=2,
                                limit=2000)
     connections = len([e for e in conn_entries
                        if not e.isdir and e.name.lower().endswith(".sde")])
     status_file = ntpath.join(root, "Config", "Status.cfg")
     status_stamp = "<absent>"
     if env.isfile(status_file):
-        found, _ = env.scan(ntpath.join(root, "Config"), depth=1, limit=200)
+        found, _, _ = env.scan(ntpath.join(root, "Config"), depth=1, limit=200)
         for e in found:
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
@@ -3520,7 +3565,7 @@ def probe_portal(env, facts, opts):
 
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
-    entries, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
+    entries, _, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
     files = [e for e in entries if not e.isdir]
     roaming = None
     profile = (env.getenv("USERPROFILE") or "").rstrip("\\/").lower()
@@ -3543,7 +3588,7 @@ def probe_geoprocessing(env, facts):
     cache = facts.get("cache_path")
     gp_files = None
     if cache and env.isdir(cache):
-        entries, unreadable = env.scan(cache, depth=1, limit=30000)
+        entries, unreadable, _ = env.scan(cache, depth=1, limit=30000)
         if not unreadable:
             now = env.now()
             gp_files = [(e.name, e.size, (now - e.mtime) / 86400.0)
@@ -3561,12 +3606,12 @@ def probe_geoprocessing(env, facts):
     envs_root = ntpath.join(local, "ESRI", "conda", "envs") if local else ""
     for name in env.subdirs(envs_root):
         meta = ntpath.join(envs_root, name, "conda-meta")
-        entries, _ = env.scan(meta, depth=1, limit=5000)
+        entries, _, _ = env.scan(meta, depth=1, limit=5000)
         clones.append((name, arcpy_version([e.name for e in entries])))
     history = None
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
     if appdata and env.isdir(folder):
-        entries, _ = env.scan(folder, depth=1, limit=100000)
+        entries, _, _ = env.scan(folder, depth=1, limit=100000)
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
@@ -5330,7 +5375,7 @@ class FakeEnv(Env):
         unreadable = []
         key = _norm(root)
         if key not in self._tree:
-            return entries, unreadable
+            return entries, unreadable, False
         queue = [(key, 0)]
         while queue:
             current, level = queue.pop(0)
@@ -5339,15 +5384,15 @@ class FakeEnv(Env):
                 continue
             shown, children = self._tree.get(current, (current, []))
             for name, size, age_days, attrs, is_dir in children:
+                if len(entries) >= limit:
+                    return entries, unreadable, True
                 path = ntpath.join(shown, name)
                 entries.append(Entry(path, name, size,
                                      self._clock - age_days * 86400.0, attrs,
                                      is_dir))
-                if len(entries) >= limit:
-                    return entries, unreadable
                 if is_dir and level + 1 < depth:
                     queue.append((_norm(path), level + 1))
-        return entries, unreadable
+        return entries, unreadable, False
 
     def read_text(self, path):
         return self._text.get(_norm(path))
@@ -6811,7 +6856,7 @@ def self_test():
           "rather than as clean: a scan that returns nothing for a folder it "
           "could not read says the tree is fine when it has no idea  "
           "<-- pinned defect")
-    limited, _ = blind.scan(r"C:\Users\editor\OneDrive - Example\Documents",
+    limited, _, _ = blind.scan(r"C:\Users\editor\OneDrive - Example\Documents",
                             depth=4, limit=1)
     check(len(limited) == 1, "and the stand-in walk honours a limit too")
 
@@ -7252,21 +7297,25 @@ def self_test():
         check(live.subdirs(os.path.join(root, "nope")) == [],
               "and a missing directory lists nothing rather than raising")
 
-        shallow, bad = live.scan(root, depth=1)
+        shallow, bad, _ = live.scan(root, depth=1)
         check(sorted([e.name for e in shallow]) == ["a.txt", "sub"],
               "a depth of one stops at the first level, because a full walk of "
               "a synced profile can itself hydrate every file it touches")
         check(bad == [], "and nothing was unreadable")
-        full, _ = live.scan(root, depth=3)
+        full, _, full_cut = live.scan(root, depth=3)
         check("c.txt" in [e.name for e in full],
               "a depth of three reaches the third level")
         check([e.size for e in full if e.name == "a.txt"] == [5],
               "and the sizes are the real ones")
         check([e.isdir for e in full if e.name == "sub"] == [True],
               "a directory is reported as one")
-        bounded, _ = live.scan(root, depth=3, limit=2)
+        bounded, _, bounded_cut = live.scan(root, depth=3, limit=2)
         check(len(bounded) == 2, "the limit stops the walk where it says it will")
-        missing, missing_bad = live.scan(os.path.join(root, "nope"))
+        _, _, edge_cut = live.scan(root, depth=3, limit=len(full))
+        check(bounded_cut is True and full_cut is False and edge_cut is False,
+              "a walk the limit cut short says so, and one that ended exactly "
+              "on its limit does not  <-- pinned defect")
+        missing, missing_bad, _ = live.scan(os.path.join(root, "nope"))
         check(missing == [] and missing_bad == [],
               "scanning a directory that is not there is empty, not an error")
 
@@ -7827,6 +7876,73 @@ def self_test():
     check(probe_placeholders(linked, {})["status"] == "Pass",
           "a junction under the project tree is not counted as a placeholder")
 
+    # DL-07: geodatabase component files, and the entry cap. The layout is
+    # the one Pro makes: Projects\<Name>\<Name>.gdb\<component files>.
+    projects_dir = r"C:\Users\editor\Documents\ArcGIS\Projects"
+
+    def with_project(env, name, files):
+        folder = projects_dir + "\\" + name
+        gdb = folder + "\\" + name + ".gdb"
+        env._tree[_norm(projects_dir)][1].append((name, 0, 1, 0, True))
+        env._tree[_norm(folder)] = (folder, [(name + ".gdb", 0, 1, 0, True)])
+        env._tree[_norm(gdb)] = (gdb, files)
+        return env
+
+    split = with_project(fake_healthy(), "Roads", [
+        ("a00000001.gdbtable", 4096, 1, 0, False),
+        ("a00000002.gdbtable", 4096, 1, FILE_ATTRIBUTE_RECALL_ON_OPEN, False)])
+    split_record = probe_placeholders(split, {})
+    check(split_record["status"] == "Warn"
+          and "a00000002.gdbtable" in _join(split_record["observed"]),
+          "an online-only component file inside a .gdb warns, though the "
+          "project scan stops at the .gdb folder itself  <-- pinned defect")
+    local_record = probe_placeholders(with_project(
+        fake_healthy(), "Roads", [("a00000001.gdbtable", 4096, 1, 0, False)]),
+        {})
+    check(local_record["status"] == "Pass"
+          and "4 entries" in local_record["observed"],
+          "a .gdb whose files are all local passes, and its files count as "
+          "inspected")
+    big_record = probe_placeholders(with_project(
+        fake_healthy(), "Big", [("a%08d.gdbtable" % n, 10, 1, 0, False)
+                                for n in range(PLACEHOLDER_SCAN_LIMIT + 5)]),
+        {})
+    check(big_record["status"] == "Info" and big_record["measured"] is False
+          and "limit" in _join(big_record["observed"]),
+          "a project tree larger than the scan cap is Info and says it "
+          "stopped, not Pass  <-- pinned defect")
+    check(probe_placeholders(with_project(
+        fake_healthy(), "Exact", [("a%08d.gdbtable" % n, 10, 1, 0, False)
+                                  for n in range(PLACEHOLDER_SCAN_LIMIT - 3)]),
+        {})["status"] == "Pass",
+        "a tree that fills the cap exactly, with nothing left over, is "
+        "complete and passes")
+    check(decide_placeholders(["r"], 40, [], True)["status"] == "Info"
+          and decide_placeholders(["r"], 40, [], True)["measured"] is False
+          and decide_placeholders(["r"], 40, [], False)["status"] == "Pass",
+          "the pure decision turns a truncated clean scan into Info")
+    check(decide_placeholders(["r"], 40, ["x"], True)["status"] == "Warn"
+          and "may exist" in _join(decide_placeholders(
+              ["r"], 40, ["x"], True)["observed"]),
+          "a placeholder found before the cap still warns, and the result "
+          "admits the scan was cut short")
+    capped = fake_healthy()
+    for name in ("A", "B", "C"):
+        with_project(capped, name, [("t%d" % k, 1, 1, 0, False)
+                                    for k in range(PLACEHOLDER_SCAN_LIMIT)])
+    check(probe_placeholders(capped, {})["status"] == "Info",
+          "several geodatabases that together overflow the shared budget "
+          "are Info, with the later ones left unlisted  <-- pinned defect")
+    walk = with_project(fake_healthy(), "Roads", [("t", 1, 1, 0, False)])
+    all_entries, _, whole = walk.scan(projects_dir, depth=2, limit=500)
+    cut_entries, _, cut = walk.scan(projects_dir, depth=2,
+                                    limit=len(all_entries) - 1)
+    _, _, exact_cut = walk.scan(projects_dir, depth=2, limit=len(all_entries))
+    check(len(cut_entries) == len(all_entries) - 1 and cut is True
+          and whole is False and exact_cut is False,
+          "the stand-in scan flags a cut walk, and not one that ended on its "
+          "limit with nothing left")
+
     # Defender: the controls the mutation sweep found unpinned.
     no_hide = decide_defender({"HideExclusionsFromLocalAdmins": False,
                                "ExclusionPath": [], "ExclusionProcess": []},
@@ -8001,7 +8117,7 @@ def self_test():
 
         os.stat = stat_denies
         try:
-            walked, walked_bad = live.scan(scan_root)
+            walked, walked_bad, _ = live.scan(scan_root)
         finally:
             os.stat = real_stat
         check([e.name for e in walked] == ["b.txt"] and len(walked_bad) == 1

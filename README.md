@@ -348,7 +348,7 @@ silent edit loss outranks every performance finding.
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
-| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits. A junction or symbolic link is not a placeholder. |
+| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits, including the component files inside each `.gdb`. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit is `Info`, never `Pass`. |
 | DL-08 | The Offline Files cache, read from the policy value and from nowhere else. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. |
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
