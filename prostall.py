@@ -126,6 +126,7 @@ DEFAULT_PRO_EXE = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
 SDE_LATENCY_WARN_MS = 250       # a LAN SQL host answers far inside this
 PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
+MEMORY_RESERVED_GB = 1.0        # usable memory reads this far under installed
 LOW_FREE_MEMORY_GB = 2.0
 MIN_FREE_DISK_GB = 20.0
 MIN_FREE_DISK_PCT = 10.0
@@ -1439,6 +1440,11 @@ def decide_memory(total_gb, free_gb):
     Without the unread guard a failed read computed zero and rendered as
     "Fail, total 0 GB" - a hardware verdict off a value nobody read, telling
     the operator to replace memory that is probably fine.
+
+    The total is the installed memory when Windows reports it, else the usable
+    memory, which firmware and an integrated GPU keep a gigabyte or so below
+    it. A 16 GB machine read 15.7 and failed a 16 GB floor, so the floor
+    allows MEMORY_RESERVED_GB for that reservation.
     """
     title = "Memory (RAM)"
     if total_gb is None:
@@ -1452,22 +1458,22 @@ def decide_memory(total_gb, free_gb):
             expected="At least %.0f GB for enterprise editing." % MIN_MEMORY_GB,
             fix="Check the installed memory in Task Manager > Performance > "
                 "Memory.")
-    if total_gb < MIN_MEMORY_GB:
+    if total_gb < MIN_MEMORY_GB - MEMORY_RESERVED_GB:
         status = "Fail"
-        result = ("This computer has %.0f GB of memory; at least %.0f GB is "
+        result = ("This computer has %.1f GB of memory; at least %.0f GB is "
                   "recommended for editing." % (total_gb, MIN_MEMORY_GB))
         fix = ("Ask IT to upgrade the memory to at least %.0f GB (%.0f GB is "
                "comfortable)." % (MIN_MEMORY_GB, MIN_MEMORY_GB * 2))
     elif free_gb < LOW_FREE_MEMORY_GB:
         status = "Warn"
-        result = ("Only %.1f GB of %.0f GB memory was free during the check."
+        result = ("Only %.1f GB of %.1f GB memory was free during the check."
                   % (free_gb, total_gb))
         fix = ("Close other large programs (browsers, other GIS sessions) "
                "while editing, and check Task Manager for what is using the "
                "memory.")
     else:
         status = "Pass"
-        result = ("%.0f GB of memory, %.1f GB free." % (total_gb, free_gb))
+        result = ("%.1f GB of memory, %.1f GB free." % (total_gb, free_gb))
         fix = ""
     return dict(
         cid="PF-12", category="Hardware", status=status,
@@ -2891,7 +2897,14 @@ class Env(object):
         return lines
 
     def memory(self):
-        """(total_gb, free_gb), or (None, None) when it cannot be read."""
+        """(total_gb, free_gb), or (None, None) when it cannot be read.
+
+        total_gb is the installed memory when Windows reports it. The usable
+        figure that GlobalMemoryStatusEx gives excludes what firmware and an
+        integrated GPU reserve, so 16 GB installed reads about 15.7. Some
+        virtual machines report no installed figure, and then the usable one
+        stands in.
+        """
         if not self.windows:
             return None, None
         try:
@@ -2914,7 +2927,15 @@ class Env(object):
                     ctypes.byref(status)):
                 return None, None
             gb = float(1024 ** 3)
-            return status.ullTotalPhys / gb, status.ullAvailPhys / gb
+            total = status.ullTotalPhys / gb
+            try:
+                installed_kb = ctypes.c_ulonglong(0)
+                if (ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(
+                        ctypes.byref(installed_kb)) and installed_kb.value):
+                    total = installed_kb.value / 1024.0 ** 2
+            except Exception:
+                pass
+            return total, status.ullAvailPhys / gb
         except Exception:
             return None, None
 
@@ -6256,6 +6277,22 @@ def self_test():
     check(decide_memory(32.0, 1.0)["status"] == "Warn",
           "plenty installed but nearly none free warns")
     check(decide_memory(32.0, 12.0)["status"] == "Pass", "and a healthy box passes")
+    check(decide_memory(15.8, 8.0)["status"] == "Pass",
+          "a 16 GB machine that reads 15.8 usable passes: the check failed it "
+          "with 'this computer has 16 GB; at least 16 GB'  <-- pinned defect")
+    check(decide_memory(15.0, 8.0)["status"] == "Pass"
+          and decide_memory(14.9, 8.0)["status"] == "Fail",
+          "the floor is fifteen gigabytes reported: 15.0 passes, 14.9 fails")
+    low_ram = decide_memory(14.9, 8.0)
+    check("14.9 GB" in low_ram["result"] and "at least 16 GB" in low_ram["result"],
+          "and the failure prints one decimal, so the number and the floor "
+          "cannot both read as 16  <-- pinned defect")
+    check(decide_memory(32.0, 2.0)["status"] == "Pass"
+          and decide_memory(32.0, 1.99)["status"] == "Warn",
+          "free memory exactly at the two gigabyte floor passes, and just "
+          "under it warns")
+    check("1.9 GB of 32.0 GB" in decide_memory(32.0, 1.9)["result"],
+          "the free-memory warning prints the total with one decimal too")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
     check(decide_disk([("C:\\", 500 * 1024 ** 3,
@@ -7926,6 +7963,33 @@ def self_test():
     check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
         GlobalMemoryStatusEx=fill_memory)), winenv.memory) == (8.0, 2.0),
         "memory is read in gigabytes from the two physical-memory fields")
+    def fill_installed(kilobytes):
+        def call(ref):
+            ref._obj.value = kilobytes
+            return 1 if kilobytes else 0
+        return call
+
+    def memory_dll(installed):
+        return types.SimpleNamespace(kernel32=types.SimpleNamespace(
+            GlobalMemoryStatusEx=fill_memory,
+            GetPhysicallyInstalledSystemMemory=installed))
+
+    check(with_windll(memory_dll(fill_installed(16 * 1024 ** 2)),
+                      winenv.memory) == (16.0, 2.0),
+          "memory is the installed figure when Windows reports one: sixteen "
+          "gigabytes installed read as eight usable here, and the installed "
+          "number wins  <-- pinned defect")
+    check(with_windll(memory_dll(fill_installed(0)), winenv.memory)
+          == (8.0, 2.0),
+          "an installed figure of zero, which a virtual machine can report, "
+          "falls back to the usable memory")
+
+    def broken_installed(ref):
+        raise OSError("no such export")
+
+    check(with_windll(memory_dll(broken_installed), winenv.memory)
+          == (8.0, 2.0),
+          "and an installed-memory call that raises falls back the same way")
     check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
         GlobalMemoryStatusEx=lambda ref: 0)), winenv.memory) == (None, None)
         and with_windll(_BrokenWindll(), winenv.memory) == (None, None),
