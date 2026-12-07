@@ -92,6 +92,9 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-38": True,   # Compatibility settings on ArcGISPro.exe
+    "PF-39": True,   # .NET Desktop Runtime and WebView2
+    "PF-47": True,   # GIS and certificate environment variables
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -279,6 +282,57 @@ ADDIN_FOLDER_KEYS = (
     ("user", PRO_USER_KEY + r"\Settings\Add-In Folders"),
     ("machine", PRO_REG_KEY + r"\Settings\Add-In Folders"),
 )
+
+# Where Windows stores a compatibility setting for one program: the value name
+# is the program's path and the data is its settings. HKLM has a second copy
+# for 32-bit programs, which the 64-bit registry view does not fold in.
+APPCOMPAT_LAYERS = (
+    ("user", r"HKCU\Software\Microsoft\Windows NT\CurrentVersion"
+             r"\AppCompatFlags\Layers"),
+    ("machine", r"HKLM\Software\Microsoft\Windows NT\CurrentVersion"
+                r"\AppCompatFlags\Layers"),
+    ("machine, 32-bit view",
+     r"HKLM\Software\WOW6432Node\Microsoft\Windows NT\CurrentVersion"
+     r"\AppCompatFlags\Layers"),
+)
+# Settings that change how Pro starts or draws. Verboon's list confirms the
+# OS modes except WIN95, WIN98 and WINSRV08SP1, and 16BITCOLOR and
+# DISABLEDXMAXIMIZEDWINDOWEDMODE, which are UNCONFIRMED by it.
+SHIM_WARN = frozenset((
+    "RUNASADMIN", "WIN95", "WIN98", "WINXPSP2", "WINXPSP3", "VISTARTM",
+    "VISTASP1", "VISTASP2", "WIN7RTM", "WIN8RTM", "WINSRV03SP1",
+    "WINSRV08SP1", "16BITCOLOR", "256COLOR", "640X480",
+    "DISABLEDXMAXIMIZEDWINDOWEDMODE"))
+# Esri's high-DPI workaround writes one of these, and which one is UNCONFIRMED.
+SHIM_DPI = frozenset(("HIGHDPIAWARE", "DPIUNAWARE", "GDIDPISCALING"))
+SHIM_IGNORED = frozenset(("RUNASINVOKER",))
+SHIM_LIMITS = ("This cannot see a shortcut's Run as administrator box, a Group "
+               "Policy setting, or Pro started from another folder.")
+
+# The .NET runtimes Pro names in its runtimeconfig, and the WebView2 runtime
+# its panes draw with. WebView2 registers its version, "pv", under this client
+# id in three places; a Fixed Version runtime registers nowhere.
+RUNTIMECONFIG_MAX_BYTES = 64 * 1024
+DOTNET_INSTALLED_KEY = r"HKLM\SOFTWARE\dotnet\Setup\InstalledVersions\x64"
+DOTNET_ROLL_FORWARD = frozenset(("disable", "patch", "latestpatch", "minor",
+                                 "latestminor", "major", "latestmajor"))
+WEBVIEW2_KEYS = (
+    ("machine, 32-bit key",
+     r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"
+     r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+    ("machine", r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients"
+                r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+    ("user", r"HKCU\Software\Microsoft\EdgeUpdate\Clients"
+             r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+)
+WEBVIEW2_MIN_MAJOR = 132
+WEBVIEW2_MIN_PRO = (3, 8)
+
+# Variables that point PROJ, GDAL, a CA bundle or conda at another install.
+GIS_ENV_VARIABLES = ("PROJ_LIB", "PROJ_DATA", "GDAL_DATA", "GDAL_DRIVER_PATH")
+CA_ENV_VARIABLES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+CONDA_ENV_VARIABLES = ("CONDA_PREFIX", "CONDA_DEFAULT_ENV")
+CONDA_ENVS_DIRS_MAX = 20
 
 
 class UnmeasuredFinding(ValueError):
@@ -1663,7 +1717,8 @@ def arcpy_version(meta_names):
 
 
 def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
-                         active_env, clones, history):
+                         active_env, clones, history, active_missing=None,
+                         archives=(), extra_roots=(), condarc_notes=()):
     """PF-30. Why Pro sits at "Creating geoprocessing cache".
 
     Esri builds that cache once per release, and a first build takes seconds
@@ -1679,6 +1734,13 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     value)]. active_env: the environment Pro is set to use, or None when that
     could not be read. clones: [(name, arcpy release or None)]. history:
     (path, files, bytes) or None when the folder is absent.
+
+    active_missing: True when the environment Pro is set to use is nowhere on
+    this computer, None when that could not be told. archives: [(path, size)]
+    of the .tar.bz2 files Pro leaves when it upgrades an environment.
+    extra_roots: [(folder, [environment names] or None)] for each folder a
+    .condarc names in envs_dirs; None means it could not be listed.
+    condarc_notes: sentences about a .condarc that gave no folder.
     """
     title = "Geoprocessing cache and Python setup"
     if not pro_version and gp_files is None:
@@ -1704,6 +1766,9 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                         "another installation's packages"
                         % " and ".join(sorted(set([n for _s, n, _v
                                                    in python_vars]))))
+    if active_missing:
+        problems.append("Pro is set to use the Python environment %s, which "
+                        "is not on this computer" % active_env)
     if active_stale:
         problems.append("Pro is set to use %s, an environment cloned from an "
                         "older release" % active_stale[0])
@@ -1729,8 +1794,22 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         observed.append("%s = %s  (%s variable)" % (name, value, scope))
     if not python_vars:
         observed.append("PYTHONPATH, PYTHONHOME, PYTHONSTARTUP: not set")
-    observed.append("active environment = %s"
-                    % (active_env or "<not recorded in the registry>"))
+    mark = ""
+    if active_missing:
+        mark = "  <not found>"
+    elif active_env and active_missing is None:
+        mark = "  <folder not verified>"
+    observed.append("active environment = %s%s"
+                    % (active_env or "<not recorded in the registry>", mark))
+    for root, names in extra_roots:
+        shown = ", ".join(names or []) or "<no environments>"
+        observed.append("conda environment folder %s (envs_dirs in .condarc): "
+                        "%s" % (root, "<not found or unreadable>"
+                                if names is None else shown))
+    observed.extend(condarc_notes)
+    for path, size in archives:
+        observed.append("%s  upgrade backup archive, %s"
+                        % (path, format_bytes(size)))
     for name, ver in clones:
         observed.append("cloned environment %s: arcpy %s%s"
                         % (name, ver or "<unknown>",
@@ -1739,17 +1818,40 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         observed.append("%s  %d log file(s), %s"
                         % (history[0], history[1], format_bytes(history[2])))
 
+    infos = []
+    if stale and not active_name:
+        infos.append("An environment cloned from an older release is on this "
+                     "machine, and which environment Pro uses could not be "
+                     "read.")
+    if archives:
+        infos.append("%d upgrade backup archive(s) (%s) sit beside the "
+                     "Python environments. Pro leaves one when it upgrades an "
+                     "environment, and it is safe to delete once the upgraded "
+                     "environment works."
+                     % (len(archives),
+                        format_bytes(sum([s for _p, s in archives]))))
     if problems:
         status = "Warn"
         result = "Geoprocessing start-up is slowed: %s." % "; ".join(problems)
-    elif stale and not active_name:
+    elif infos:
         status = "Info"
-        result = ("An environment cloned from an older release is on this "
-                  "machine, and which environment Pro uses could not be read.")
+        result = " ".join(infos)
     else:
         status = "Pass"
         result = ("Nothing found that makes Pro rebuild its geoprocessing "
                   "cache.")
+    if status == "Info" and not (stale and not active_name):
+        return dict(
+            cid="PF-30", category="ArcGISPro", status=status, title=title,
+            result=result, observed=observed,
+            expected="Disk space not held by backups that are no longer "
+                     "needed.",
+            impact="An upgrade backup is not a fault. It only takes disk "
+                   "space, and the one on this computer is listed above.",
+            fix="Once the upgraded environment works in Pro, delete the "
+                ".tar.bz2 archive to free the space. Keep it until then: it "
+                "is the way back.",
+            autofixable=False)
     return dict(
         cid="PF-30", category="ArcGISPro", status=status, title=title,
         result=result, observed=observed,
@@ -1942,7 +2044,405 @@ def decide_addins(folders, cache_path, cached):
                "an add-in is the usual cause even when its folder is local.")
 
 
-# ------------------------------------------------ the causes added in 1.6
+# ---------------------------------------- Pro's own runtime and environment
+
+def shim_tokens(data):
+    """The settings in one AppCompatFlags value, without its marker.
+
+    A value reads "~ RUNASADMIN" or "$ IgnoreFreeLibrary<x.dll>". The lone
+    "~", "$" or "#" in front is a marker whose meaning is UNCONFIRMED, so it is
+    dropped, and every longer token stays whole.
+    """
+    return [token for token in ("%s" % (data or "")).split()
+            if len(token) > 1]
+
+
+def decide_shims(exe, readable, found):
+    """PF-38. Does Windows run ArcGISPro.exe with compatibility settings?
+
+    Run as administrator, an older-Windows mode or a reduced colour mode
+    changes how Pro starts and draws, and nobody remembers ticking the box.
+    A setting is stored per program path under three registry keys.
+
+    exe: Pro's exe path, or None when Pro's folder is not known. found:
+    [(scope, tokens)] for each key that holds a value for that exe.
+    """
+    title = "Compatibility settings on ArcGISPro.exe"
+    if not readable or not exe:
+        why = ("the registry cannot be read on this computer" if not readable
+               else "ArcGIS Pro's install folder was not found, so there is "
+                    "no program path to look up")
+        return dict(
+            cid="PF-38", category="ArcGISPro", status="Info", measured=False,
+            title=title, result="Could not check: %s." % why,
+            observed="Compatibility settings were not looked up: %s." % why,
+            expected="A readable registry and an installed Pro.",
+            fix="Run prostall as the editor, on a machine with ArcGIS Pro "
+                "installed.")
+    warn, soft, unknown = [], [], []
+    for scope, tokens in found:
+        for token in tokens:
+            up = token.upper()
+            if up in SHIM_WARN:
+                warn.append((token, scope))
+            elif up in SHIM_DPI:
+                soft.append((token, scope))
+            elif up not in SHIM_IGNORED:
+                unknown.append((token, scope))
+    observed = ["program = %s" % exe]
+    for scope, tokens in found:
+        observed.append("compatibility settings (%s): %s"
+                        % (scope, " ".join(tokens) or "<a marker only>"))
+    if not found:
+        observed.append("no compatibility setting is stored for this program "
+                        "(user, machine, 32-bit view)")
+
+    def named(pairs):
+        return ", ".join(["%s (%s)" % pair for pair in pairs])
+
+    if warn:
+        return dict(
+            cid="PF-38", category="ArcGISPro", status="Warn", title=title,
+            result="Windows starts ArcGISPro.exe with compatibility settings: "
+                   "%s. %s" % (named(warn), SHIM_LIMITS),
+            observed=observed,
+            expected="No compatibility setting on ArcGISPro.exe.",
+            impact="An older-Windows or colour mode changes how Pro draws and "
+                   "starts. Run as administrator starts Pro elevated, and an "
+                   "elevated Pro can lose the drive letters mapped in the "
+                   "normal session (UNCONFIRMED), so project paths on them "
+                   "stop working.",
+            fix="Right-click ArcGISPro.exe, choose Properties, then "
+                "Compatibility, and untick the settings (also under Change "
+                "settings for all users). A setting stored for the whole "
+                "computer needs IT.",
+            autofixable=False)
+    if soft or unknown:
+        listed = named(soft + unknown)
+        return dict(
+            cid="PF-38", category="ArcGISPro", status="Info", title=title,
+            result="ArcGISPro.exe has compatibility settings that are not "
+                   "known to slow Pro: %s. %s" % (listed, SHIM_LIMITS),
+            observed=observed,
+            expected="No compatibility setting on ArcGISPro.exe.",
+            impact="A high-DPI setting is Esri's workaround for small pop-up "
+                   "text. Other settings were not graded because their effect "
+                   "on Pro is UNCONFIRMED.",
+            fix="Leave a high-DPI setting alone if the text size is right. "
+                "Otherwise clear the setting under the Compatibility tab of "
+                "ArcGISPro.exe's Properties.")
+    return dict(
+        cid="PF-38", category="ArcGISPro", status="Pass", title=title,
+        result="No compatibility setting is stored for ArcGISPro.exe. %s"
+               % SHIM_LIMITS,
+        observed=observed,
+        expected="No compatibility setting on ArcGISPro.exe.",
+        impact="A forced compatibility mode would show up here.")
+
+
+def dotnet_version(text):
+    """"10.0.11" -> ((10, 0, 11), False), or None when there are no digits.
+
+    The second item is True for a prerelease such as "10.0.0-rc.2.25502.107".
+    Parts compare as integers, so 10.0.9 is below 10.0.11. Only ASCII digits
+    count, and the result has at least three parts.
+    """
+    match = re.match(r"\s*([0-9]+(?:\.[0-9]+)*)(.*)$", "%s" % (text or ""))
+    if not match:
+        return None
+    parts = tuple([int(n) for n in match.group(1).split(".")])
+    return parts + (0,) * (3 - len(parts)), match.group(2).startswith("-")
+
+
+def runtime_qualifies(have, need, roll_forward):
+    """Whether an installed runtime satisfies a requirement.
+
+    have and need come from dotnet_version. Without a rollForward value the
+    rule is Minor: the same major version, at or above the requested one. A
+    prerelease never satisfies a release.
+    """
+    if have[1]:
+        return False
+    mode = (roll_forward or "minor").lower()
+    if mode == "disable":
+        return have[0] == need[0]
+    if mode in ("patch", "latestpatch"):
+        return have[0][:2] == need[0][:2] and have[0] >= need[0]
+    if mode in ("major", "latestmajor"):
+        return have[0] >= need[0]
+    return have[0][0] == need[0][0] and have[0] >= need[0]
+
+
+def parse_runtimeconfig(text):
+    """(frameworks, rollForward, problem) from ArcGISPro.runtimeconfig.json.
+
+    frameworks is [(name, version)]. problem is a sentence, or None.
+    """
+    lead = "ArcGISPro.runtimeconfig.json"
+    try:
+        data = json.loads((text or "").lstrip("\ufeff"))
+    except ValueError:
+        return [], None, lead + " is not valid JSON"
+    options = data.get("runtimeOptions") if isinstance(data, dict) else None
+    listed = options.get("frameworks") if isinstance(options, dict) else None
+    frameworks = []
+    for item in listed if isinstance(listed, list) else []:
+        name = item.get("name") if isinstance(item, dict) else None
+        version = item.get("version") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not dotnet_version(version):
+            return [], None, (lead + " has a framework entry with no name "
+                                     "or version")
+        frameworks.append((name, version))
+    if not frameworks:
+        return [], None, lead + " lists no frameworks"
+    roll = options.get("rollForward")
+    return frameworks, roll if isinstance(roll, str) else None, None
+
+
+def webview_version(pv):
+    """The WebView2 version as a tuple, or None for empty or 0.0.0.0."""
+    found = dotnet_version(pv)
+    if not found or not any(found[0]):
+        return None
+    return found[0]
+
+
+def _runtime_failure(name, need, versions, roll_forward):
+    """Why no installed version of one framework satisfies Pro, or None."""
+    parsed = [(v, dotnet_version(v)) for v in versions]
+    parsed = [(v, p) for v, p in parsed if p]
+    if any(runtime_qualifies(p, need, roll_forward) for _v, p in parsed):
+        return None
+    required = ".".join([str(n) for n in need[0]])
+    prerelease = [v for v, p in parsed if p[1] and p[0] >= need[0]
+                  and p[0][0] == need[0][0]]
+    higher = [v for v, p in parsed if not p[1] and p[0][0] > need[0][0]]
+    if prerelease:
+        why = ("only a prerelease is installed (%s)"
+               % ", ".join(prerelease))
+    elif higher:
+        why = ("only a newer major version is installed (%s), and %d.x does "
+               "not satisfy %d.x"
+               % (", ".join(higher), dotnet_version(higher[0])[0][0],
+                  need[0][0]))
+    elif versions:
+        why = "only older versions are installed (%s)" % ", ".join(versions)
+    else:
+        why = "no version is installed"
+    return "%s %s or later: %s" % (name, required, why)
+
+
+def decide_runtimes(problem, frameworks, roll_forward, installed, roots,
+                    webview, pro_release, per_machine):
+    """PF-39. The .NET Desktop Runtime and WebView2 this Pro release needs.
+
+    Pro names the runtimes it was built for in its runtimeconfig, and a newer
+    major version never stands in for them: Esri says .NET 11 does not satisfy
+    10. Pro 3.8 and later also needs WebView2 132 or later, and a per-machine
+    Pro needs a per-machine WebView2.
+
+    problem: a sentence saying why the runtimeconfig gave no frameworks, or
+    None. frameworks:
+    [(name, version)]. installed: {name: [version folder names]}. roots: the
+    .NET folders searched. webview: [(scope, pv)] for each key that holds one.
+    pro_release: (3, 8) or None. per_machine: True when Pro's InstallDir is in
+    HKLM, else None.
+    """
+    title = ".NET Desktop Runtime and WebView2"
+    if not problem and not roots:
+        problem = "no .NET install folder could be located"
+    valid = [(scope, webview_version(pv)) for scope, pv in webview]
+    valid = [(scope, version) for scope, version in valid if version]
+    shown = ["WebView2 %s = %s" % (scope, pv) for scope, pv in webview]
+    wv_warn, wv_info = [], []
+    if pro_release and pro_release >= WEBVIEW2_MIN_PRO:
+        if not valid:
+            wv_warn.append("WebView2 is not registered. A Fixed Version "
+                           "runtime has no registry key and would not show "
+                           "here")
+        elif max([v for _s, v in valid])[0] < WEBVIEW2_MIN_MAJOR:
+            wv_warn.append("WebView2 %s is older than %d"
+                           % (".".join([str(n) for n in max(
+                               [v for _s, v in valid])]), WEBVIEW2_MIN_MAJOR))
+    elif not valid:
+        wv_info.append("no WebView2 runtime is registered. Pro 3.8 and later "
+                       "needs %d or later, and a Fixed Version runtime has no "
+                       "registry key" % WEBVIEW2_MIN_MAJOR)
+    if per_machine and valid and not [s for s, _v in valid
+                                      if s.startswith("machine")]:
+        wv_warn.append("Pro is installed for all users, but WebView2 is "
+                       "installed for this user only. A per-machine Pro needs "
+                       "a per-machine WebView2")
+    if not shown:
+        shown = ["WebView2: no runtime registered"]
+
+    fails, observed = [], []
+    if problem:
+        observed.append(problem)
+    else:
+        mode = roll_forward or "Minor (the default)"
+        if roll_forward and roll_forward.lower() not in DOTNET_ROLL_FORWARD:
+            mode = ("%s, which is not a known value, so Minor was used"
+                    % roll_forward)
+        observed.append("roll-forward rule = %s" % mode)
+        observed.append(".NET folders searched: %s" % ", ".join(roots))
+        for name, version in frameworks:
+            have = sorted(installed.get(name, []))
+            observed.append("%s needs %s  installed: %s"
+                            % (name, version, ", ".join(have) or "<none>"))
+            fail = _runtime_failure(name, dotnet_version(version), have,
+                                    roll_forward)
+            if fail:
+                fails.append(fail)
+    observed.extend(shown)
+
+    expected = ("Every runtime named in Pro's runtimeconfig installed at the "
+                "same major version, and WebView2 %d or later." %
+                WEBVIEW2_MIN_MAJOR)
+    if fails:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Fail", title=title,
+            result="Pro needs a .NET runtime this computer does not have: "
+                   "%s. Searched: %s." % ("; ".join(fails), ", ".join(roots)),
+            observed=observed, expected=expected,
+            impact="Pro will not start without the runtime it was built for.",
+            fix="Install the .NET Desktop Runtime (x64) at the version named "
+                "above from Microsoft, or ask IT to deploy it. If Pro starts "
+                "anyway, its runtime is in a folder this check did not "
+                "search.")
+    if wv_warn:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Warn", title=title,
+            result="WebView2 does not meet what Pro needs: %s."
+                   % "; ".join(wv_warn),
+            observed=observed, expected=expected,
+            impact="Pro draws its panes and help with WebView2, so a missing "
+                   "or old runtime shows as blank or broken panes.",
+            fix="Install the WebView2 Evergreen runtime for all users. The "
+                "Evergreen standalone installer works on Server Core, where "
+                "the bootstrapper may not.")
+    if problem:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check the .NET runtimes: %s." % problem,
+            observed=observed, expected=expected,
+            fix="Run prostall as the editor, on a machine with ArcGIS Pro "
+                "installed.")
+    if wv_info:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Info", title=title,
+            result="The .NET runtimes are installed, but %s." % wv_info[0],
+            observed=observed, expected=expected,
+            impact="Without WebView2 Pro's panes would not draw.",
+            fix="If Pro's panes draw, a Fixed Version runtime is in use and "
+                "nothing needs doing. Otherwise install the WebView2 "
+                "Evergreen runtime for all users.")
+    return dict(
+        cid="PF-39", category="ArcGISPro", status="Pass", title=title,
+        result="Every .NET runtime Pro names is installed (%s)."
+               % "; ".join(["%s %s" % (n, ", ".join(sorted(installed.get(n, []))))
+                            for n, _v in frameworks]),
+        observed=observed, expected=expected,
+        impact="A missing runtime would stop Pro from starting.")
+
+
+def path_key(path):
+    """A Windows path in the one spelling used to compare two of them."""
+    return ntpath.normcase(ntpath.normpath(path)).rstrip("\\")
+
+
+def inside_any(path, roots):
+    key = path_key(path)
+    return any(key == root or key.startswith(root + "\\") for root in roots)
+
+
+def decide_envvars(readable, found, roots, missing):
+    """PF-47. GIS and certificate variables that reach every process Pro runs.
+
+    A machine-wide PROJ_LIB left by a database installer makes pyproj, rasterio
+    and GDAL tools run with Pro's or a cloned Python read another install's
+    data. Its effect on Pro's own GDAL is UNCONFIRMED.
+
+    found: [(scope, name, value)] with the value expanded. roots: the folders
+    a GIS variable may point into. missing: path_key of each entry that is
+    not a folder on this computer.
+    """
+    title = "GIS and certificate environment variables"
+    if not readable:
+        return dict(
+            cid="PF-47", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: the registry holds no environment "
+                   "variables to look at.",
+            observed="Neither environment key answered, so no variable was "
+                     "looked up.",
+            expected="A readable registry.",
+            fix="Run prostall as the editor, on Windows.")
+    key_roots = [path_key(r) for r in roots]
+    bad, ca, conda = [], [], []
+    observed = []
+    for scope, name, value in found:
+        observed.append("%s = %s  (%s variable)" % (name, value, scope))
+        if name in GIS_ENV_VARIABLES:
+            entries = [e.strip() for e in value.split(";") if e.strip()]
+            outside = [e for e in entries if not inside_any(e, key_roots)]
+            gone = [e for e in entries if path_key(e) in missing]
+            if outside or gone:
+                bad.append("%s (%s) = %s%s%s" % (
+                    name, scope, value,
+                    "  outside Pro's folders" if outside else "",
+                    "  folder missing" if gone else ""))
+        elif name in CA_ENV_VARIABLES:
+            ca.append("%s (%s)" % (name, scope))
+        else:
+            conda.append("%s (%s)" % (name, scope))
+    if not found:
+        observed.append("none of %s is set"
+                        % ", ".join(GIS_ENV_VARIABLES + CA_ENV_VARIABLES
+                                    + CONDA_ENV_VARIABLES))
+    observed.append("allowed folders: %s" % "; ".join(roots))
+    expected = ("No PROJ or GDAL variable pointing outside Pro, and no "
+                "certificate or conda variable set for every program.")
+    if bad:
+        return dict(
+            cid="PF-47", category="ArcGISPro", status="Warn", title=title,
+            result="A variable points GIS libraries away from Pro: %s. This "
+                   "can break pyproj, rasterio and GDAL tools run with Pro's "
+                   "or a cloned Python." % "; ".join(bad),
+            observed=observed, expected=expected,
+            impact="Tools that read projection or GDAL data can fail with "
+                   "errors such as \"proj.db ... comes from another PROJ "
+                   "installation\", or draw in the wrong place.",
+            fix="Remove the variable under Settings > System > About > "
+                "Advanced system settings > Environment Variables, or set it "
+                "to a folder under Pro. A machine-wide one needs IT. Sign out "
+                "and back in afterwards.")
+    if ca or conda:
+        said = []
+        if ca:
+            said.append("%s can change which certificates Python and curl "
+                        "trust" % ", ".join(ca))
+        if conda:
+            said.append("%s is set for every program, and what it does to "
+                        "Pro's Python is UNCONFIRMED" % ", ".join(conda))
+        return dict(
+            cid="PF-47", category="ArcGISPro", status="Info", title=title,
+            result="No GIS variable points away from Pro. %s."
+                   % "; ".join(said),
+            observed=observed, expected=expected,
+            impact="A certificate bundle that lacks your organisation's root "
+                   "makes Python tools fail TLS checks against the portal.",
+            fix="Leave them if they were set on purpose. If Python tools "
+                "fail certificate checks, remove the variable and sign out "
+                "and back in.")
+    return dict(
+        cid="PF-47", category="ArcGISPro", status="Pass", title=title,
+        result="No PROJ, GDAL, certificate or conda variable is set for "
+               "every program, or each points into Pro's own folders.",
+        observed=observed, expected=expected,
+        impact="A foreign PROJ_LIB or GDAL_DATA breaks GIS libraries that "
+               "Pro's Python loads.")
 
 def as_list(value):
     """A PowerShell JSON answer as a list. One object arrives bare, not listed."""
@@ -2840,6 +3340,22 @@ class Env(object):
         finally:
             handle.close()
 
+    def read_text_capped(self, path, max_bytes):
+        """(text, too_big) for a file, or None when it cannot be opened.
+
+        At most max_bytes are read, so a file far larger than the caller
+        expects is refused without being loaded.
+        """
+        try:
+            handle = open(path, "rb")
+        except (OSError, IOError):
+            return None
+        try:
+            data = handle.read(max_bytes + 1)
+        finally:
+            handle.close()
+        return data[:max_bytes].decode("utf-8", "replace"), len(data) > max_bytes
+
     def rename(self, src, dst):
         os.rename(src, dst)
 
@@ -3537,6 +4053,110 @@ def probe_symbology(env, facts):
     return decide_symbology(cfg(facts.get("settings"), "ManageFeatureCaching"))
 
 
+def parse_envs_dirs(text):
+    """The envs_dirs entries of a .condarc, read without a YAML parser.
+
+    Takes the block form ("- path" lines, indented or not) and the one-line
+    form "envs_dirs: [a, b]". A "#" starts a comment only at the start of a
+    line or after a space, so a path may hold one. shortcut: a list written
+    over several lines inside brackets is not followed. Upgrade to a real
+    parser if conda configs of that shape turn up.
+    """
+    lines = [re.sub(r"(^|\s)#.*$", "", line).rstrip()
+             for line in (text or "").lstrip(u"\ufeff").splitlines()]
+    out = []
+    reading = False
+    for line in lines:
+        if not line.strip():
+            continue
+        if line[0] not in " \t-":
+            match = re.match(r"envs_dirs\s*:\s*(.*)$", line)
+            reading = match is not None
+            if match and match.group(1).startswith("["):
+                out.extend(match.group(1).strip("[] ").split(","))
+        elif reading:
+            item = re.match(r"\s*-\s*(.+)$", line)
+            if item:
+                out.append(item.group(1))
+    return [e.strip().strip("'\"").strip() for e in out if e.strip()]
+
+
+def conda_envs_dirs(env):
+    """(folders, notes) from the envs_dirs of this user's .condarc files.
+
+    Reads the .condarc in the profile folder and a file %CONDARC% names.
+    Other .condarc locations and CONDA_ENVS_PATH are not read. Only absolute
+    folders are kept, once each, up to CONDA_ENVS_DIRS_MAX.
+    """
+    home = env.getenv("USERPROFILE") or ""
+    sources = [ntpath.join(home, ".condarc")] if home else []
+    rc = env.getenv("CONDARC")
+    if rc and env.isfile(rc):
+        sources.append(rc)
+    folders, seen, notes = [], set(), []
+    for path in sources:
+        text = env.read_text(path)
+        if text is None:
+            continue
+        found = parse_envs_dirs(text)
+        if not found:
+            notes.append("%s  holds no envs_dirs folder" % path)
+        for raw in found:
+            folder = expand_vars(env, raw)
+            if folder == "~" or folder[:2] in ("~\\", "~/"):
+                folder = home + folder[1:]
+            if (ntpath.isabs(folder) and path_key(folder) not in seen
+                    and len(folders) < CONDA_ENVS_DIRS_MAX):
+                seen.add(path_key(folder))
+                folders.append(folder)
+    return folders, notes
+
+
+def conda_environments(env, roots):
+    """(clones, archives, listed) over every conda environment folder.
+
+    clones is [(name, arcpy release or None)]. archives is [(path, size)] of
+    the .tar.bz2 files Pro leaves beside an environment it upgraded. listed
+    maps each root to its environment names, or None when it is not a folder.
+    """
+    clones, archives, listed = [], [], {}
+    for root in roots:
+        names = env.subdirs(root)
+        listed[root] = names if env.isdir(root) else None
+        for name in names:
+            meta = ntpath.join(root, name, "conda-meta")
+            entries, _ = env.scan(meta, depth=1, limit=5000)
+            clones.append((name, arcpy_version([e.name for e in entries])))
+        entries, _ = env.scan(root, depth=1, limit=5000)
+        archives += [(e.path, e.size) for e in entries
+                     if not e.isdir and e.name.lower().endswith(".tar.bz2")]
+    return clones, archives, listed
+
+
+def active_env_missing(env, active, roots):
+    """True when the environment Pro is set to use is nowhere, else None/False.
+
+    A path is tested as it is. A name is looked for under every conda
+    environment folder and in the envs folder of PythonCondaRoot. None means
+    it could not be told: Pro's own arcgispro-py3 lives under PythonCondaRoot,
+    so unless that envs folder can be listed, its absence from some other
+    folder proves nothing.
+    """
+    if not active:
+        return None
+    if ntpath.isabs(active):
+        return not env.isdir(active)
+    root = (env.reg(PRO_REG_KEY, "PythonCondaRoot")
+            or env.reg(PRO_USER_KEY, "PythonCondaRoot"))
+    pro_envs = ntpath.join(root, "envs") if root else None
+    homes = list(roots) + ([pro_envs] if pro_envs else [])
+    if any([env.isdir(ntpath.join(home, active)) for home in homes]):
+        return False
+    if active.lower() == "arcgispro-py3" and not env.isdir(pro_envs):
+        return None
+    return True
+
+
 def probe_geoprocessing(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     appdata = env.getenv("APPDATA") or ""
@@ -3557,12 +4177,11 @@ def probe_geoprocessing(env, facts):
                 python_vars.append((scope, name, values[name]))
     active = (env.reg(PRO_USER_KEY, "PythonCondaEnv")
               or env.reg(PRO_REG_KEY, "PythonCondaEnv"))
-    clones = []
     envs_root = ntpath.join(local, "ESRI", "conda", "envs") if local else ""
-    for name in env.subdirs(envs_root):
-        meta = ntpath.join(envs_root, name, "conda-meta")
-        entries, _ = env.scan(meta, depth=1, limit=5000)
-        clones.append((name, arcpy_version([e.name for e in entries])))
+    extra, notes = conda_envs_dirs(env)
+    roots = [envs_root] + extra if envs_root else extra
+    clones, archives, listed = conda_environments(env, roots)
+    extra_rows = [(root, listed[root]) for root in extra]
     history = None
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
     if appdata and env.isdir(folder):
@@ -3570,8 +4189,10 @@ def probe_geoprocessing(env, facts):
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
-    return decide_geoprocessing(env.reg(PRO_REG_KEY, "Version"), cache,
-                                gp_files, python_vars, active, clones, history)
+    return decide_geoprocessing(
+        env.reg(PRO_REG_KEY, "Version"), cache, gp_files, python_vars, active,
+        clones, history, active_env_missing(env, active, roots), archives,
+        extra_rows, notes)
 
 
 def probe_odbc(env, facts, opts):
@@ -3609,6 +4230,99 @@ def probe_addins(env, facts):
                                     path_class(path, onedrive, network),
                                     env.isdir(path)))
     return decide_addins(folders, cache, len(env.subdirs(cache)))
+
+
+def probe_shims(env, facts):
+    install = env.reg(PRO_REG_KEY, "InstallDir")
+    exe = pro_exe_path(env)
+    if not install and not env.isfile(exe):
+        exe = None
+    found = []
+    for scope, key in APPCOMPAT_LAYERS:
+        for name, data in sorted(env.reg_values(key).items()):
+            if exe and ntpath.normcase(name) == ntpath.normcase(exe):
+                found.append((scope, shim_tokens(data)))
+    return decide_shims(exe, env.registry_readable(), found)
+
+
+def dotnet_roots(env):
+    """The folders .NET may be installed under, in the order the host looks.
+
+    The 64-bit Program Files comes from ProgramW6432: ProgramFiles names the
+    x86 folder when a 32-bit Python runs.
+    """
+    program_files = env.getenv("ProgramW6432") or env.getenv("ProgramFiles")
+    roots, seen = [], set()
+    for root in (env.getenv("DOTNET_ROOT"),
+                 env.reg(DOTNET_INSTALLED_KEY, "InstallLocation"),
+                 program_files and ntpath.join(program_files, "dotnet")):
+        root = ("%s" % (root or "")).strip()
+        if root and path_key(root) not in seen:
+            seen.add(path_key(root))
+            roots.append(root)
+    return roots
+
+
+def probe_runtimes(env, facts):
+    folder = ntpath.dirname(pro_exe_path(env))
+    path = ntpath.join(folder, "ArcGISPro.runtimeconfig.json")
+    got = env.read_text_capped(path, RUNTIMECONFIG_MAX_BYTES)
+    frameworks, roll_forward, problem = [], None, None
+    if got is None:
+        problem = ("ArcGISPro.runtimeconfig.json %s"
+                   % ("cannot be opened" if env.isfile(path)
+                      else "was not found in %s" % folder))
+    elif got[1]:
+        problem = ("ArcGISPro.runtimeconfig.json is larger than %d KB, so it "
+                   "was left alone" % (RUNTIMECONFIG_MAX_BYTES // 1024))
+    else:
+        frameworks, roll_forward, problem = parse_runtimeconfig(got[0])
+    roots = dotnet_roots(env)
+    installed = {}
+    for name, _version in frameworks:
+        found = set()
+        for root in roots:
+            found.update(env.subdirs(ntpath.join(root, "shared", name)))
+        installed[name] = sorted(found)
+    webview = []
+    for scope, key in WEBVIEW2_KEYS:
+        pv = env.reg(key, "pv")
+        if pv:
+            webview.append((scope, "%s" % pv))
+    release = major_minor(env.reg(PRO_REG_KEY, "RealVersion")
+                          or env.reg(PRO_REG_KEY, "Version"))
+    return decide_runtimes(
+        problem, frameworks, roll_forward, installed, roots, webview,
+        tuple([int(n) for n in release.split(".")]) if release else None,
+        True if env.reg(PRO_REG_KEY, "InstallDir") else None)
+
+
+def probe_envvars(env, facts):
+    found, missing = [], set()
+    anchored = False
+    for scope, key in ENVIRONMENT_KEYS:
+        values = dict([(k.upper(), v) for k, v in env.reg_values(key).items()])
+        # A machine's own environment key always holds Path. An empty one
+        # means the registry did not answer, not that nothing is set.
+        anchored = anchored or (scope == "machine" and bool(values))
+        for name in GIS_ENV_VARIABLES + CA_ENV_VARIABLES + CONDA_ENV_VARIABLES:
+            if values.get(name):
+                value = expand_vars(env, "%s" % values[name]).strip()
+                found.append((scope, name, value))
+                if name in GIS_ENV_VARIABLES:
+                    missing.update([path_key(e.strip())
+                                    for e in value.split(";")
+                                    if e.strip() and not env.isdir(e.strip())])
+    roots = [ntpath.dirname(ntpath.dirname(pro_exe_path(env)))]
+    conda_root = (env.reg(PRO_REG_KEY, "PythonCondaRoot")
+                  or env.reg(PRO_USER_KEY, "PythonCondaRoot"))
+    if conda_root:
+        roots.append(conda_root.rstrip("\\/"))
+    local = env.getenv("LOCALAPPDATA")
+    if local:
+        roots.append(ntpath.join(local, "ESRI", "conda", "envs"))
+    return decide_envvars(env.registry_readable() and anchored, found, roots,
+                          missing)
 
 
 def probe_nic(env, facts):
@@ -3808,6 +4522,12 @@ def registrations(env, facts, opts):
          lambda: probe_dns(env, facts, opts)),
         ("PF-33", "ArcGISPro", "Add-ins loaded at start-up", False,
          lambda: probe_addins(env, facts)),
+        ("PF-38", "ArcGISPro", "Compatibility settings on ArcGISPro.exe", False,
+         lambda: probe_shims(env, facts)),
+        ("PF-39", "ArcGISPro", ".NET Desktop Runtime and WebView2", False,
+         lambda: probe_runtimes(env, facts)),
+        ("PF-47", "ArcGISPro", "GIS and certificate environment variables",
+         False, lambda: probe_envvars(env, facts)),
     ]
 
 
@@ -5352,6 +6072,13 @@ class FakeEnv(Env):
     def read_text(self, path):
         return self._text.get(_norm(path))
 
+    def read_text_capped(self, path, max_bytes):
+        text = self._text.get(_norm(path))
+        if text is None:
+            return None
+        data = text.encode("utf-8")
+        return data[:max_bytes].decode("utf-8", "replace"), len(data) > max_bytes
+
     def rename(self, src, dst):
         key = _norm(src)
         self._tree[_norm(dst)] = (dst, self._tree.pop(key)[1])
@@ -5474,6 +6201,13 @@ def aprx_texts(home, gdb, rate):
             ("Index/thumbnail.json", "not json at all")]
 
 
+def runtimeconfig_json(*frameworks, **options):
+    """A synthetic ArcGISPro.runtimeconfig.json naming these frameworks."""
+    body = dict(options, frameworks=[{"name": n, "version": v}
+                                     for n, v in frameworks])
+    return json.dumps({"runtimeOptions": dict(tfm="net10.0", **body)})
+
+
 def fake_healthy():
     """A workstation with nothing wrong with it."""
     home = r"C:\Users\editor"
@@ -5499,6 +6233,8 @@ def fake_healthy():
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
+             ENVIRONMENT_KEYS[1][1]: {"Path": r"C:\Windows\system32"},
+             WEBVIEW2_KEYS[0][1]: {"pv": "158.0.4370.61"},
              GPU_PREFERENCE_KEY:
                  {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "GpuPreference=2;"},
@@ -5514,7 +6250,13 @@ def fake_healthy():
               docs: [("ArcGIS", 0, 0, 0, True)],
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
               projects: [("Roads.aprx", 240000, 2, 0, False)],
-              r"C:\Program Files\ArcGIS\Pro\bin": [("ArcGISPro.exe", 900000, 30, 0, False)],
+              r"C:\Program Files\ArcGIS\Pro\bin":
+                  [("ArcGISPro.exe", 900000, 30, 0, False),
+                   ("ArcGISPro.runtimeconfig.json", 400, 30, 0, False)],
+              r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App":
+                  [("10.0.15", 0, 30, 0, True)],
+              r"C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App":
+                  [("10.0.15", 0, 30, 0, True)],
               cache: [("g1.cache", 1024, 2, 0, False),
                       ("g2.cache", 2048, 3, 0, False)],
               index: [("ResourceIndex", 0, 0, 0, True)],
@@ -5522,7 +6264,11 @@ def fake_healthy():
               home + r"\AppData\Local\Temp": [],
               home + r"\AppData\Roaming\ESRI": [("settings.xml", 4096, 3, 0, False)]},
         text={home + r"\user.config": USER_CONFIG_XML % ("False", "10", "OFF",
-                                                         "False")},
+                                                         "False"),
+              r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.runtimeconfig.json":
+                  runtimeconfig_json(("Microsoft.NETCore.App", "10.0.0"),
+                                     ("Microsoft.WindowsDesktop.App",
+                                      "10.0.0"))},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
         power=(HIGH_PERFORMANCE_PLAN, "High performance"),
@@ -5571,6 +6317,15 @@ def fake_sick():
              # 3.2: the two named causes of a cache rebuilt at every start
              r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27\ArcGIS10.8\Lib"},
              PRO_USER_KEY: {"PythonCondaEnv": conda + r"\arcgispro-py3-clone"},
+             # a compatibility setting nobody remembers, and a database
+             # installer's PROJ_LIB left set for the whole computer
+             APPCOMPAT_LAYERS[0][1]:
+                 {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
+                      "~ RUNASADMIN"},
+             ENVIRONMENT_KEYS[1][1]:
+                 {"Path": r"C:\Windows\system32",
+                  "PROJ_LIB": r"C:\Program Files\PostgreSQL\15\share"
+                              r"\contrib\postgis-3.6\proj"},
              r"HKCU\Software\ODBC\ODBC.INI\ODBC": {"Trace": "1"},
              PRO_REG_KEY + r"\Settings\Add-In Folders":
                  {r"\\files\gis\addins": ""},
@@ -5691,6 +6446,7 @@ def self_test():
     import io
     import shutil
     import tempfile
+    from unittest import mock
 
     passed = [0]
     failed = []
@@ -6686,6 +7442,7 @@ def self_test():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
+        "PF-38": "Warn", "PF-39": "Info", "PF-47": "Warn",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -8399,6 +9156,591 @@ def self_test():
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+
+    # ------------------------------------------ Pro's runtime and environment
+    print("-" * 70)
+    print("Pro's runtime: compatibility settings, .NET, WebView2, variables")
+    pro_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+
+    def shims(user=None, machine=None, wow=None, env=None):
+        env = env or fake_healthy()
+        for (_scope, key), values in zip(APPCOMPAT_LAYERS,
+                                         (user, machine, wow)):
+            if values is not None:
+                env._reg[_norm(key)] = values
+        return by_id(run(env, opts_with())["checks"], "PF-38")
+
+    check(shims()["status"] == "Pass"
+          and "Group Policy" in shims()["result"],
+          "no compatibility setting on Pro is a pass, and says what the check "
+          "cannot see")
+    check(shims(user={pro_exe: "~ RUNASADMIN"})["status"] == "Warn"
+          and shims(user={pro_exe: "~ WIN7RTM"})["status"] == "Warn",
+          "run as administrator, and an older-Windows mode, warn")
+    check(all([shims(user={pro_exe: "~ " + token})["status"] == "Warn"
+               for token in sorted(SHIM_WARN)]),
+          "every setting in the warn list warns, including the colour and "
+          "window modes")
+    check(shims(user={pro_exe: "~ HIGHDPIAWARE"})["status"] == "Info"
+          and shims(user={pro_exe: "~ DPIUNAWARE"})["status"] == "Info"
+          and shims(user={pro_exe: "~ GDIDPISCALING"})["status"] == "Info",
+          "a high-DPI setting alone is Info, as it is Esri's own workaround")
+    check(shims(wow={pro_exe: "$ DISABLEDXMAXIMIZEDWINDOWEDMODE"})["status"]
+          == "Warn"
+          and "32-bit view" in shims(wow={pro_exe: "$ WIN7RTM"})["observed"],
+          "the 32-bit machine key is read, and named in the evidence")
+    check(shims(machine={pro_exe: "~ RUNASADMIN"})["status"] == "Warn"
+          and "(machine)" in shims(machine={pro_exe: "~ RUNASADMIN"})["result"],
+          "a setting stored for the whole computer warns, and says so")
+    check(shims(user={pro_exe.lower(): "~ RUNASADMIN"})["status"] == "Warn"
+          and shims(user={pro_exe.replace(chr(92), "/"): "~ RUNASADMIN"})
+          ["status"] == "Warn",
+          "the program path matches whatever its case or slash direction "
+          "<-- pinned defect")
+    check(shims(user={r"C:\Games\Other.exe": "$ IgnoreFreeLibrary<x.dll>",
+                      r"C:\Tools\Pro\ArcGISPro.exe": "~ RUNASADMIN"})
+          ["status"] == "Pass",
+          "settings stored for another program, or another copy of "
+          "ArcGISPro.exe, are not Pro's")
+    check(shims(user={pro_exe: "~ HIGHDPIAWARE RUNASADMIN"})["status"]
+          == "Warn",
+          "a high-DPI setting beside run as administrator still warns")
+    check(shims(user={pro_exe: "~"})["status"] == "Pass"
+          and shims(user={pro_exe: "~ RUNASINVOKER"})["status"] == "Pass",
+          "a lone marker, and run as invoker, change nothing")
+    unknown_shim = shims(user={pro_exe: "~ HIGHESTAVAILABLE"})
+    check(unknown_shim["status"] == "Info"
+          and "HIGHESTAVAILABLE" in unknown_shim["result"],
+          "a setting this check does not know is listed as Info, not graded")
+    check("IgnoreFreeLibrary<x.dll>" in shims(
+              user={pro_exe: "$ IgnoreFreeLibrary<x.dll>"})["result"],
+          "a token with a bracketed argument stays whole")
+    warned_shim = shims(user={pro_exe: "~ RUNASADMIN"})
+    check("can lose" in warned_shim["impact"]
+          and "UNCONFIRMED" in warned_shim["impact"]
+          and "Group Policy" in warned_shim["result"],
+          "the mapped-drive effect is worded as a possibility, and the limits "
+          "are stated")
+    off_windows = fake_healthy()
+    off_windows.windows = False
+    check(shims(env=off_windows)["status"] == "Info"
+          and shims(env=off_windows)["measured"] is False,
+          "an unreadable registry is unmeasured, not a pass")
+    check(make_check(**decide_shims(None, True, []))["measured"] is False,
+          "with Pro's folder unknown there is no program path to look up")
+
+    config_path = pro_exe.replace("ArcGISPro.exe", "ArcGISPro.runtimeconfig.json")
+    desktop = r"C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App"
+    netcore = r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App"
+
+    def dotnet(shared=None, webview=None, release="3.8.0", text=None,
+               envvars=None, mutate=None):
+        """PF-39 on the healthy machine, with the runtimes and WebView2 set."""
+        env = fake_healthy()
+        env._reg[_norm(PRO_REG_KEY)]["RealVersion"] = release
+        for key in [k for k in env._tree if "dotnet" in k]:
+            del env._tree[key]
+        for path, names in (shared if shared is not None else {
+                netcore: ["10.0.15"], desktop: ["10.0.15"]}).items():
+            env._tree[_norm(path)] = (path, [(n, 0, 30, 0, True)
+                                             for n in names])
+        for index, pv in (webview or {}).items():
+            if pv is None:
+                env._reg.pop(_norm(WEBVIEW2_KEYS[index][1]), None)
+            else:
+                env._reg[_norm(WEBVIEW2_KEYS[index][1])] = {"pv": pv}
+        for name, value in (envvars or {}).items():
+            if value is None:
+                env._env.pop(name, None)
+            else:
+                env._env[name] = value
+        if text is not None:
+            env._text[_norm(config_path)] = text
+        if mutate:
+            mutate(env)
+        return by_id(run(env, opts_with())["checks"], "PF-39")
+
+    passing = dotnet(shared={netcore: ["10.0.15"],
+                             desktop: ["6.0.36", "10.0.15", "10.0.11"]})
+    check(passing["status"] == "Pass" and "10.0.11, 10.0.15" in passing["result"]
+          and dotnet()["status"] == "Pass",
+          "a 10.x runtime beside older ones, and a current WebView2, pass, "
+          "and every version found is listed")
+    only_eleven = dotnet(shared={netcore: ["8.0.34", "11.0.1"],
+                                 desktop: ["8.0.34", "11.0.1"]})
+    check(only_eleven["status"] == "Fail"
+          and "11.x does not satisfy 10.x" in only_eleven["result"],
+          "a newer major version never stands in for the one Pro needs: only "
+          "8 and 11 installed is a Fail  <-- pinned defect")
+    rc_only = dotnet(shared={netcore: ["10.0.15"],
+                             desktop: ["10.0.0-rc.2.25502.107"]})
+    check(rc_only["status"] == "Fail" and "prerelease" in rc_only["result"],
+          "a prerelease alone does not satisfy a release")
+    missing_desktop = dotnet(shared={netcore: ["10.0.15"]})
+    check(missing_desktop["status"] == "Fail"
+          and "Microsoft.WindowsDesktop.App" in missing_desktop["result"]
+          and "no version is installed" in missing_desktop["result"],
+          "a framework with no folder at all is named")
+    check("only older versions" in dotnet(
+              shared={netcore: ["10.0.15"], desktop: ["8.0.34"]})["result"],
+          "and so is a framework with only older versions")
+    ten = runtimeconfig_json(("Microsoft.NETCore.App", "10.0.0"),
+                             ("Microsoft.WindowsDesktop.App", "10.0.10"))
+    check(dotnet(shared={netcore: ["10.0.15"], desktop: ["10.0.9"]},
+                 text=ten)["status"] == "Fail"
+          and dotnet(shared={netcore: ["10.0.15"], desktop: ["10.0.11"]},
+                     text=ten)["status"] == "Pass",
+          "versions compare as numbers: 10.0.9 is below 10.0.10, and 10.0.11 "
+          "is above it  <-- pinned defect")
+    check(dotnet(webview={0: "131.0.2903.9"})["status"] == "Warn"
+          and dotnet(webview={0: "132.0.1.0"})["status"] == "Pass"
+          and dotnet(webview={0: "0.0.0.0"})["status"] == "Warn",
+          "WebView2 131 and 0.0.0.0 warn on Pro 3.8, and exactly 132 passes")
+    check(dotnet(webview={0: "131.0.2903.9"}, release="3.6.0")["status"]
+          == "Pass",
+          "an old WebView2 does not warn for a Pro release below 3.8")
+    check(dotnet(webview={0: None})["status"] == "Warn"
+          and "Fixed Version" in dotnet(webview={0: None})["result"]
+          and dotnet(webview={0: None}, release="3.6.0")["status"] == "Info",
+          "no registered WebView2 warns on 3.8 and says a Fixed Version "
+          "runtime would not show; below 3.8 it is Info")
+    def drop_release(env):
+        env._reg[_norm(PRO_REG_KEY)].pop("RealVersion")
+        env._reg[_norm(PRO_REG_KEY)].pop("Version")
+
+    check(dotnet(webview={0: None}, mutate=drop_release)["status"] == "Info",
+          "with Pro's release unknown the WebView2 floor is not applied")
+    user_only = dotnet(webview={0: None, 2: "158.0.4370.61"})
+    check(user_only["status"] == "Warn"
+          and "this user only" in user_only["result"],
+          "a per-machine Pro with a WebView2 installed for one user warns")
+    check(dotnet(webview={0: None, 2: "158.0.4370.61"},
+                 mutate=lambda e: e._reg[_norm(PRO_REG_KEY)].pop(
+                     "InstallDir"))["status"] == "Pass",
+          "and with the install type unknown that warning is skipped")
+    check(dotnet(webview={0: None, 1: "158.0.4370.61"})["status"] == "Pass",
+          "WebView2 under the plain machine key counts as per-machine")
+    def remove_config(env):
+        env._text.pop(_norm(config_path))
+        env._tree[_norm(ntpath.dirname(config_path))] = (
+            ntpath.dirname(config_path), [("ArcGISPro.exe", 9, 30, 0, False)])
+
+    nothing = dotnet(mutate=remove_config)
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "was not found" in nothing["result"],
+          "no runtimeconfig is Info, unmeasured")
+    locked = dotnet(mutate=lambda e: e._text.pop(_norm(config_path)))
+    check(locked["status"] == "Info" and locked["measured"] is False
+          and "cannot be opened" in locked["result"],
+          "and one that is there but cannot be opened is told apart from one "
+          "that is missing")
+    oversized = " " * (RUNTIMECONFIG_MAX_BYTES + 1)
+    for label, bad in (("invalid JSON", "{ not json"),
+                       ("an oversized file", oversized),
+                       ("no frameworks", runtimeconfig_json()),
+                       ("a framework with no version",
+                        json.dumps({"runtimeOptions": {"frameworks": [
+                            {"name": "Microsoft.NETCore.App"}]}})),
+                       ("a list instead of an object", "[1, 2]")):
+        got = dotnet(text=bad)
+        check(got["status"] == "Info" and got["measured"] is False,
+              "%s in the runtimeconfig is Info, unmeasured" % label)
+    check("larger than 64 KB" in dotnet(text=oversized)["result"],
+          "and an oversized one is refused by name")
+    check(dotnet(text=u"\ufeff" + runtimeconfig_json(
+              ("Microsoft.NETCore.App", "10.0.0")))["status"] == "Pass",
+          "a runtimeconfig that starts with a byte order mark still parses")
+    check(dotnet(webview={0: "131.0.1"}, text="{ not json")["status"]
+          == "Warn",
+          "a WebView2 that is too old is not hidden by an unusable "
+          "runtimeconfig")
+    other_arch = dotnet(envvars={"ProgramFiles": r"C:\Program Files (x86)",
+                                 "ProgramW6432": r"C:\Program Files"})
+    check(other_arch["status"] == "Pass"
+          and r"C:\Program Files\dotnet" in other_arch["observed"]
+          and r"(x86)\dotnet" not in other_arch["observed"],
+          "a 32-bit Python's ProgramFiles is ignored for ProgramW6432  "
+          "<-- pinned defect")
+    check(dotnet(envvars={"ProgramFiles": r"C:\Program Files (x86)",
+                          "ProgramW6432": None})["status"] == "Fail",
+          "with only the x86 folder named, the x64 runtimes are not found")
+    custom = dotnet(shared={r"D:\dotnet\shared\Microsoft.NETCore.App":
+                                ["10.0.2"],
+                            r"D:\dotnet\shared\Microsoft.WindowsDesktop.App":
+                                ["10.0.2"]},
+                    envvars={"DOTNET_ROOT": r"D:\dotnet"})
+    check(custom["status"] == "Pass" and r"D:\dotnet" in custom["observed"],
+          "a DOTNET_ROOT folder is searched, and listed as searched")
+    registered = dotnet(
+        shared={r"E:\rt\shared\Microsoft.NETCore.App": ["10.0.2"],
+                r"E:\rt\shared\Microsoft.WindowsDesktop.App": ["10.0.2"]},
+        mutate=lambda e: e._reg.__setitem__(
+            _norm(DOTNET_INSTALLED_KEY), {"InstallLocation": r"E:\rt" + chr(92)}))
+    check(registered["status"] == "Pass" and r"E:\rt" in registered["observed"],
+          "the registered install location is searched, trailing slash and "
+          "all")
+    twice = fake_healthy()
+    twice._env["DOTNET_ROOT"] = "c:/program files/DOTNET/"
+    check(len(dotnet_roots(twice)) == 1,
+          "one root named twice, in another case, is searched once")
+    no_root = dotnet(envvars={"ProgramFiles": None})
+    check(no_root["status"] == "Info" and no_root["measured"] is False
+          and "no .NET install folder" in no_root["result"],
+          "with no .NET folder to look in the result is unmeasured, not a "
+          "Fail")
+    for roll, shared_versions, want in (
+            ("Major", ["11.0.1"], "Pass"), ("Disable", ["10.0.15"], "Fail"),
+            ("Disable", ["10.0.0"], "Pass"), ("LatestPatch", ["10.1.0"], "Fail"),
+            ("LatestPatch", ["10.0.5"], "Pass"), ("Minor", ["11.0.1"], "Fail")):
+        got = dotnet(shared={netcore: shared_versions,
+                             desktop: shared_versions},
+                     text=runtimeconfig_json(
+                         ("Microsoft.NETCore.App", "10.0.0"),
+                         ("Microsoft.WindowsDesktop.App", "10.0.0"),
+                         rollForward=roll))
+        check(got["status"] == want and "roll-forward rule = %s" % roll
+              in got["observed"],
+              "rollForward %s with %s installed gives %s"
+              % (roll, shared_versions[0], want))
+    check("not a known value" in dotnet(text=runtimeconfig_json(
+              ("Microsoft.NETCore.App", "10.0.0"), rollForward="Sideways"))
+          ["observed"],
+          "a rollForward value this check does not know is said to be "
+          "treated as Minor")
+    aspnet = dotnet(text=runtimeconfig_json(
+        ("Microsoft.NETCore.App", "10.0.0"),
+        ("Microsoft.AspNetCore.App", "10.0.0")))
+    check(aspnet["status"] == "Fail"
+          and "Microsoft.AspNetCore.App" in aspnet["result"],
+          "any framework in the runtimeconfig is checked the same way")
+    check(dotnet_version("10.0.9") < dotnet_version("10.0.11")
+          and dotnet_version("10.0.0-rc.2")[1] is True
+          and dotnet_version("10.0.0+abc")[1] is False
+          and dotnet_version("10")[0] == (10, 0, 0)
+          and dotnet_version("rc") is None
+          and webview_version("0.0.0.0") is None
+          and webview_version("") is None,
+          "versions parse as integers, flag a prerelease, and treat empty "
+          "and 0.0.0.0 WebView2 versions as absent")
+
+    class FakeWinreg(object):
+        """Just enough winreg to see which registry view a read asks for."""
+        HKEY_LOCAL_MACHINE = "HKLM"
+        HKEY_CURRENT_USER = "HKCU"
+        HKEY_CLASSES_ROOT = "HKCR"
+        HKEY_USERS = "HKU"
+        KEY_READ = 0x20019
+        KEY_WOW64_64KEY = 0x100
+        opened = []
+
+        @classmethod
+        def OpenKey(cls, hive, sub, reserved, access):
+            cls.opened.append((hive, sub, access))
+            return cls()
+
+        def Close(self):
+            return None
+
+        @staticmethod
+        def QueryValueEx(key, name):
+            return ("158.0.4370.61", 1)
+
+    reader = Env()
+    reader.windows = True
+    with mock.patch.dict(sys.modules, {"winreg": FakeWinreg}):
+        value = reader.reg(WEBVIEW2_KEYS[0][1], "pv")
+    check(value == "158.0.4370.61" and len(FakeWinreg.opened) == 1
+          and FakeWinreg.opened[0][2] & FakeWinreg.KEY_WOW64_64KEY
+          and "WOW6432Node" in FakeWinreg.opened[0][1],
+          "a registry read always asks for the 64-bit view, so a 32-bit "
+          "Python still reads the WOW6432Node key as written and not a "
+          "redirected copy of it")
+    cap_dir = tempfile.mkdtemp(prefix="prostall-cap-")
+    try:
+        big = os.path.join(cap_dir, "big.json")
+        handle = open(big, "wb")
+        try:
+            handle.write(b"x" * 100)
+        finally:
+            handle.close()
+        real = Env()
+        check(real.read_text_capped(big, 10) == ("x" * 10, True)
+              and real.read_text_capped(big, 100) == ("x" * 100, False)
+              and real.read_text_capped(os.path.join(cap_dir, "none"), 10)
+              is None,
+              "a file over the cap is cut at the cap and reported as too "
+              "big, one at the cap is not, and a missing one is None")
+    finally:
+        shutil.rmtree(cap_dir, ignore_errors=True)
+    fake_cap = FakeEnv(text={r"C:\a.json": "x" * 100})
+    check(fake_cap.read_text_capped(r"C:\a.json", 10) == ("x" * 10, True)
+          and fake_cap.read_text_capped(r"C:\none.json", 10) is None,
+          "the stand-in machine caps a read the same way")
+
+    user_env_key, machine_env_key = ENVIRONMENT_KEYS[0][1], ENVIRONMENT_KEYS[1][1]
+    pro_dir = r"C:\Program Files\ArcGIS\Pro"
+
+    def variables(machine=None, user=None, folders=(), mutate=None):
+        """PF-47 on the healthy machine, with these variables set."""
+        env = fake_healthy()
+        env._reg[_norm(machine_env_key)] = dict(
+            {"Path": r"C:\Windows\system32"}, **(machine or {}))
+        if user is not None:
+            env._reg[_norm(user_env_key)] = user
+        for path in folders:
+            env._tree[_norm(path)] = (path, [])
+        if mutate:
+            mutate(env)
+        return by_id(run(env, opts_with())["checks"], "PF-47")
+
+    check(variables()["status"] == "Pass",
+          "no GIS, certificate or conda variable is a pass")
+    postgres = variables(machine={"PROJ_LIB": r"C:\Program Files\PostgreSQL"
+                                              r"\15\share\contrib\proj"},
+                         folders=[r"C:\Program Files\PostgreSQL\15\share"
+                                  r"\contrib\proj"])
+    check(postgres["status"] == "Warn" and "pyproj" in postgres["result"]
+          and "(machine)" in postgres["result"]
+          and "outside Pro's folders" in postgres["result"]
+          and "UNCONFIRMED" not in postgres["result"],
+          "a machine-wide PROJ_LIB under PostgreSQL warns, naming the "
+          "variable, its scope and its value, and claims nothing about Pro's "
+          "own GDAL")
+    check(variables(machine={"PROJ_DATA": pro_dir + r"\bin"})["status"]
+          == "Pass",
+          "PROJ_DATA inside the Pro install passes")
+    check(variables(user={"proj_lib": r"D:\x"})["status"] == "Warn"
+          and "(user)" in variables(user={"proj_lib": r"D:\x"})["result"],
+          "a lowercase variable name matches, and a user-scope variable says "
+          "so")
+    check(variables(machine={"GDAL_DATA": r"%ProgramFiles%\ArcGIS\Pro\bin"})
+          ["status"] == "Pass",
+          "a variable written with %ProgramFiles% is expanded before it is "
+          "compared")
+    check(variables(machine={"GDAL_DATA": pro_dir + r"\bin;D:\other"},
+                    folders=[r"D:\other"])["status"] == "Warn",
+          "one entry outside Pro, in a list of several, warns")
+    check(variables(machine={"GDAL_DATA": pro_dir + "\\bin" + chr(92)})
+          ["status"] == "Pass"
+          and variables(machine={"GDAL_DATA": "C:/Program Files/ArcGIS/Pro/bin"})
+          ["status"] == "Pass"
+          and variables(machine={"GDAL_DATA": pro_dir.lower() + r"\BIN"})
+          ["status"] == "Pass",
+          "a trailing backslash, forward slashes and another case all compare "
+          "equal")
+    clone_proj = (r"C:\Users\editor\AppData\Local\ESRI\conda\envs\clone"
+                  r"\Library\share\proj")
+    check(variables(machine={"PROJ_LIB": clone_proj},
+                    folders=[clone_proj])["status"] == "Pass",
+          "a cloned environment's own PROJ folder is allowed")
+    conda_proj = r"D:\conda\envs\x\Library\share\proj"
+    check(variables(machine={"PROJ_LIB": conda_proj}, folders=[conda_proj],
+                    mutate=lambda e: e._reg[_norm(PRO_REG_KEY)].__setitem__(
+                        "PythonCondaRoot", r"D:\conda"))["status"] == "Pass",
+          "and so is a folder under PythonCondaRoot")
+    gone = variables(machine={"PROJ_LIB": pro_dir + r"\nowhere"})
+    check(gone["status"] == "Warn" and "folder missing" in gone["result"]
+          and "outside" not in gone["result"],
+          "a folder under Pro that is not there warns as missing, not as "
+          "outside")
+    check(variables(machine={"PROJ_LIB": ""})["status"] == "Pass"
+          and variables(machine={"ARCTMPDIR": r"D:\tmp"})["status"] == "Pass",
+          "an empty value is not set, and ARCTMPDIR belongs to another check")
+    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE",
+                 "CONDA_PREFIX", "CONDA_DEFAULT_ENV"):
+        check(variables(user={name: r"D:\x"})["status"] == "Info"
+              and name in variables(user={name: r"D:\x"})["result"],
+              "%s set for every program is Info, and named" % name)
+    bundle = variables(user={"SSL_CERT_FILE": r"D:\x\ca.pem"})
+    check("replace" not in bundle["result"].lower()
+          and "can change which certificates" in bundle["result"],
+          "SSL_CERT_FILE is not said to replace the certificate store, which "
+          "is UNCONFIRMED  <-- pinned defect")
+    check("UNCONFIRMED" in variables(user={"CONDA_PREFIX": "x"})["result"],
+          "what a machine-wide conda variable does is labelled UNCONFIRMED")
+    check(variables(machine={"PROJ_LIB": r"D:\x", "REQUESTS_CA_BUNDLE": "y"})
+          ["status"] == "Warn",
+          "a warning beats an Info finding")
+    check(variables(mutate=lambda e: e._reg.pop(_norm(machine_env_key)))
+          ["measured"] is False
+          and variables(mutate=lambda e: setattr(e, "windows", False))
+          ["status"] == "Info",
+          "a registry that holds no machine environment at all did not "
+          "answer, so the result is unmeasured and not a pass")
+    check(make_check(**decide_envvars(False, [], [], set()))["status"]
+          == "Info",
+          "an unreadable registry is Info")
+
+    def gp_run(condarc=None, folders=None, reg=None, envvars=None):
+        """PF-30 on the healthy machine, with a .condarc and conda folders."""
+        env = fake_healthy()
+        if condarc is not None:
+            env._text[_norm(r"C:\Users\editor\.condarc")] = condarc
+        for path, entries in (folders or {}).items():
+            env._tree[_norm(path)] = (path, entries)
+        for key, values in (reg or {}).items():
+            env._reg.setdefault(_norm(key), {}).update(values)
+        env._env.update(envvars or {})
+        return by_id(run(env, opts_with())["checks"], "PF-30")
+
+    def rc_lines(*rows):
+        return "\n".join(rows)
+
+    check(parse_envs_dirs(rc_lines("envs_dirs:", r"  - D:\envs", r"  - 'E:\more'",
+                                "channels:", "  - defaults"))
+          == [r"D:\envs", r"E:\more"],
+          "a block envs_dirs list is read, quotes removed, and it stops at "
+          "the next key")
+    check(parse_envs_dirs(r'envs_dirs: [D:\a, "E:\b"]') == [r"D:\a", r"E:\b"]
+          and parse_envs_dirs(rc_lines("envs_dirs:", r"- D:\a", "channels:",
+                                    "- defaults")) == [r"D:\a"],
+          "the one-line form and an unindented list are read too")
+    check(parse_envs_dirs(rc_lines("# envs_dirs:", r"  - D:\no", "envs_dirs:",
+                                r"  - D:\a  # why", r"  # - D:\b",
+                                r"  - D:\c#d")) == [r"D:\a", r"D:\c#d"],
+          "comments are dropped, but a # inside a path is kept")
+    check(parse_envs_dirs(chr(0xfeff) + rc_lines("envs_dirs:", r"  - D:\a"))
+          == [r"D:\a"],
+          "a byte order mark in front does not hide the key")
+    check(parse_envs_dirs("") == [] and parse_envs_dirs(None) == []
+          and parse_envs_dirs("{{ not yaml \x00\n- x") == []
+          and parse_envs_dirs(rc_lines("channels:", "  - defaults")) == [],
+          "a file with no envs_dirs, or one that is not YAML at all, gives "
+          "an empty list and no error")
+    rc_env = fake_healthy()
+    rc_env._text[_norm(r"C:\Users\editor\.condarc")] = rc_lines(
+        "envs_dirs:", r"  - %USERPROFILE%\conda", r"  - ~\more", r"  - rel\p",
+        r"  - D:\Envs", r"  - d:\envs", "  - ")
+    check(conda_envs_dirs(rc_env)[0] == [r"C:\Users\editor\conda",
+                                         r"C:\Users\editor\more", r"D:\Envs"],
+          "%VAR% and ~ expand, a relative or empty entry is dropped, and a "
+          "folder named twice in another case is kept once")
+    rc_env._text[_norm(r"C:\Users\editor\.condarc")] = rc_lines(
+        "envs_dirs:", *[r"  - D:\e%d" % n for n in range(30)])
+    check(len(conda_envs_dirs(rc_env)[0]) == CONDA_ENVS_DIRS_MAX,
+          "the number of folders read from a .condarc is capped")
+    rc_env._text[_norm(r"C:\Users\editor\.condarc")] = rc_lines(
+        "envs_dirs:", r"  - D:\Envs")
+    rc_env._env["CONDARC"] = r"D:\rc\.condarc"
+    rc_env._tree[_norm(r"D:\rc")] = (r"D:\rc", [(".condarc", 9, 1, 0, False)])
+    rc_env._text[_norm(r"D:\rc\.condarc")] = rc_lines("envs_dirs:", r"  - F:\x")
+    check(r"F:\x" in conda_envs_dirs(rc_env)[0],
+          "a file that CONDARC names is read as well")
+    rc_env._text[_norm(r"D:\rc\.condarc")] = "channels: [defaults]"
+    check("holds no envs_dirs folder" in conda_envs_dirs(rc_env)[1][0],
+          "a .condarc with no envs_dirs is noted, not an error")
+
+    clone_tree = {
+        r"D:\envs": [("clone", 0, 5, 0, True),
+                     ("clone.tar.bz2", 2 * 1024 ** 3, 5, 0, False)],
+        r"D:\envs\clone": [("conda-meta", 0, 5, 0, True)],
+        r"D:\envs\clone\conda-meta":
+            [("arcpy-3.4.0-py311_1.json", 9, 5, 0, False)]}
+    cloned = gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\envs"),
+                    folders=clone_tree)
+    check("cloned environment clone: arcpy 3.4" in cloned["observed"]
+          and "conda environment folder D:\\envs" in cloned["observed"],
+          "a clone in an envs_dirs folder is listed with its arcpy release, "
+          "under the folder it lives in")
+    check(cloned["status"] == "Info" and "1 upgrade backup archive"
+          in cloned["result"] and "failed" not in cloned["result"].lower()
+          and "safe to delete" in cloned["result"],
+          "an upgrade backup archive beside a healthy environment is Info, "
+          "never a failed-upgrade Warn  <-- pinned defect")
+    check("clone.tar.bz2" in cloned["observed"]
+          and "delete" in cloned["fix"].lower(),
+          "the archive is listed with its size and the fix says to delete it "
+          "once the upgrade works")
+    pythonpath = {r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27"}}
+    check(gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\envs"), folders=clone_tree,
+                 reg=pythonpath)["status"] == "Warn",
+          "a Warn beats the archive Info")
+    check(gp_run()["status"] == "Pass",
+          "no .condarc and no archive changes nothing")
+    unreadable = gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\gone"))
+    check(r"D:\gone" in unreadable["observed"]
+          and "<not found or unreadable>" in unreadable["observed"]
+          and unreadable["status"] == "Pass",
+          "an envs_dirs folder that cannot be listed is noted, not graded")
+    noted = gp_run(condarc="channels: [defaults]")
+    check("holds no envs_dirs folder" in noted["observed"]
+          and noted["status"] == "Pass",
+          "a .condarc that names no folder is noted in the evidence")
+
+    pro_root = r"C:\Program Files\ArcGIS\Pro\bin\Python"
+    root_tree = {pro_root + r"\envs": [("arcgispro-py3", 0, 5, 0, True)],
+                 pro_root + r"\envs\arcgispro-py3": []}
+    hklm_root = {PRO_REG_KEY: {"PythonCondaRoot": pro_root}}
+    gone_env = {PRO_USER_KEY: {"PythonCondaEnv": "gone"}}
+    missing_env = gp_run(folders=root_tree, reg=dict(hklm_root, **gone_env))
+    check(missing_env["status"] == "Warn"
+          and "is not on this computer" in missing_env["result"]
+          and "<not found>" in missing_env["observed"],
+          "a named environment that is in no folder warns")
+    check(gp_run(folders=root_tree, reg=hklm_root)["status"] == "Pass"
+          and "<folder not verified>" not in gp_run(
+              folders=root_tree, reg=hklm_root)["observed"],
+          "arcgispro-py3 under PythonCondaRoot is found, and not warned about")
+    check(gp_run(reg=hklm_root)["status"] == "Pass"
+          and "<folder not verified>" in gp_run(reg=hklm_root)["observed"],
+          "with no folder readable, Pro's own arcgispro-py3 gets the benefit "
+          "of the doubt and is flagged as not verified, never warned about")
+    check(gp_run(folders={pro_root + r"\envs": []}, reg=hklm_root)["status"]
+          == "Warn",
+          "but with the envs folder readable and arcgispro-py3 not in it, "
+          "that warns too")
+    check(gp_run(reg=dict(gone_env))["status"] == "Warn",
+          "an environment with another name is warned about even when no "
+          "folder can be read")
+    check(gp_run(folders=root_tree,
+                 reg={PRO_REG_KEY: {"PythonCondaRoot": ""},
+                      PRO_USER_KEY: {"PythonCondaRoot": pro_root}})["status"]
+          == "Pass",
+          "PythonCondaRoot is taken from HKCU when HKLM holds none")
+    check(gp_run(folders=root_tree, reg={
+              PRO_USER_KEY: {"PythonCondaRoot": ""}, PRO_REG_KEY: {
+                  "PythonCondaRoot": pro_root}})["status"] == "Pass",
+          "and an empty HKCU value falls back to HKLM")
+    check(gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\envs"),
+                 folders=clone_tree,
+                 reg={PRO_USER_KEY: {"PythonCondaEnv": "clone"}})["status"]
+          == "Info",
+          "a name found under an envs_dirs folder is found")
+    check(gp_run(folders={r"D:\abs\env": []},
+                 reg={PRO_USER_KEY: {"PythonCondaEnv": r"D:\abs\env"}})
+          ["status"] == "Pass"
+          and gp_run(reg={PRO_USER_KEY: {"PythonCondaEnv": r"D:\abs\env"}})
+          ["status"] == "Warn",
+          "an absolute environment path is tested as it is")
+    local_envs = r"C:\Users\editor\AppData\Local\ESRI\conda\envs"
+    live_shape = gp_run(
+        folders={local_envs: [("asirpro", 0, 5, 0, True),
+                              ("asirpro36", 0, 5, 0, True),
+                              ("asirpro.tar.bz2", 724551372, 5, 0, False)],
+                 pro_root + r"\envs": [("arcgispro-py3", 0, 5, 0, True)],
+                 pro_root + r"\envs\arcgispro-py3": []},
+        reg=hklm_root)
+    check(live_shape["status"] == "Info"
+          and "asirpro.tar.bz2" in live_shape["observed"]
+          and "690.99 MB" in live_shape["result"]
+          and "cloned environment asirpro36" in live_shape["observed"],
+          "the shape of the Pro 3.8 machine this was built on: two clones, "
+          "arcgispro-py3 found, one 691 MB backup archive, Info only")
+    gpd = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
+        pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.cache", 9, 1.0)],
+        python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
+        **kw)))
+    check(gpd(active_missing=True)["status"] == "Warn"
+          and gpd(active_missing=False)["status"] == "Pass"
+          and gpd(active_missing=None)["status"] == "Pass",
+          "only a missing environment warns, and one that could not be "
+          "verified does not")
+    check(gpd(archives=[(r"C:\e\a.tar.bz2", 5)], clones=[("old", "3.2")],
+             active_env=None)["result"].count("archive") == 1
+          and "older release" in gpd(archives=[(r"C:\e\a.tar.bz2", 5)],
+                                    clones=[("old", "3.2")],
+                                    active_env=None)["result"],
+          "an old clone and an archive are both said in one Info result")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
