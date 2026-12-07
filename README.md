@@ -349,8 +349,8 @@ silent edit loss outranks every performance finding.
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
 | DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits. A junction or symbolic link is not a placeholder. |
-| DL-08 | The Offline Files cache, read from the policy value and from nowhere else. |
-| DL-09 | Crash dumps, and what dump collection is configured if there are none. |
+| DL-08 | The Offline Files cache, read from the policy value and from the Windows cache state (`Win32_OfflineFilesCache`: enabled, running). Neither readable is Info, never a pass. |
+| DL-09 | Crash dumps, and what dump collection is configured if there are none. Dumps that other Esri processes write under `ESRI\ArcGISPro` are listed by prefix and never counted as Pro crashes. |
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
@@ -365,11 +365,11 @@ silent edit loss outranks every performance finding.
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
-| PF-06 | The local cache: size, and how much of it is orphaned. |
+| PF-06 | The local cache: size, and how much of it is orphaned. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory. |
-| PF-13 | Free space on the system volume and on any local project volume. |
+| PF-13 | Free space (32 GB and 10%) on every volume Pro writes to: the system drive, the install, the cache, TEMP, the conda environments and any local project. A volume that cannot be read is named, never passed. |
 | PF-15 | The active power plan. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
