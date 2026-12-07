@@ -2038,6 +2038,8 @@ def decide_nic(adapters, error):
 # The timeline row text that marks an SMB client event. decide_events tells
 # these rows from a Pro hang or a dirty shutdown by this prefix.
 SMB_EVENT_PREFIX = "SMB client connectivity event"
+SMB_EVENT_LOG = "Microsoft-Windows-SMBClient/Connectivity"
+SMB_NEEDS_ADMIN = "SMB connectivity events need an elevated run"
 
 
 def classify_event(log, event):
@@ -2106,11 +2108,13 @@ def parse_events(text):
     return out
 
 
-def decide_events(rows, unreadable, queried, capped):
+def decide_events(rows, unreadable, queried, capped, needs_admin=()):
     """DL-13. The wall-clock record of hangs, crashes and dirty shutdowns.
 
-    rows: (when, what). unreadable: (log, reason). capped: logs that hit the
-    event cap. No event is never Pass: a hang the editor waits out leaves no
+    rows: (when, what). unreadable: (log, reason). queried: the logs that were
+    asked, which excludes needs_admin. capped: logs that hit the event cap.
+    needs_admin: logs left unread because the run is not elevated; they are
+    a note, not a fault, and never count as unreadable. No event is never Pass: a hang the editor waits out leaves no
     event at all, so an empty window is absence of evidence.
     """
     title = "Crashes and freezes in the Windows event log"
@@ -2121,6 +2125,7 @@ def decide_events(rows, unreadable, queried, capped):
     for log in capped:
         lines.append("%s: capped at %d events, so older ones are not shown"
                      % (log, EVENT_MAX))
+    lines.extend(needs_admin)
     serious = [r for r in rows if not r[1].startswith(SMB_EVENT_PREFIX)]
     if rows:
         ordered = sorted(rows, reverse=True)
@@ -2639,6 +2644,51 @@ def stamp(epoch):
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(epoch))
 
 
+def decode_output(raw, oem="oem"):
+    """Text of a child's output bytes, whatever codepage it was written in.
+
+    UTF-8 (with or without a BOM) is taken when the bytes are valid UTF-8.
+    Anything else is the console's OEM codepage: Windows PowerShell and
+    wevtutil write that to a pipe when the UTF-8 switch did not take. The
+    'oem' codec exists on Windows only, so elsewhere it falls back to
+    replacement characters rather than a traceback.
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode(oem, "replace")
+    except LookupError:
+        return raw.decode("utf-8", "replace")
+
+
+def without_psmodulepath(environ):
+    """A copy of the environment minus PSModulePath, whatever its case.
+
+    A child of PowerShell 7 inherits PowerShell 7's module path, and Windows
+    PowerShell started from an intermediate process like this one then loads
+    PowerShell 7's modules. Windows upper-cases the key, so a plain
+    pop("PSModulePath") would miss it.
+    """
+    return dict((k, v) for k, v in environ.items()
+                if k.upper() != "PSMODULEPATH")
+
+
+def powershell_reason(env, error):
+    """The reason a PowerShell read failed, naming Constrained Language Mode.
+
+    The mode comes from its own read of an enum string, never from the
+    wording of the error, which is localized. Whether the in-box modules the
+    probes use load under a real WDAC or AppLocker policy is UNCONFIRMED, so
+    the text says the mode can block the read, not that it did.
+    """
+    if env.language_mode() == "ConstrainedLanguage":
+        return ("%s (PowerShell is in Constrained Language Mode (CLM), which "
+                "can block this read)" % error)
+    return error
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -3020,21 +3070,24 @@ class Env(object):
     powershell = "powershell.exe"
     wevtutil = "wevtutil"
 
-    def _run(self, argv, timeout=120):
-        """(returncode, stdout text, first stderr line) of one bounded child."""
+    def _run(self, argv, timeout=120, env=None):
+        """(returncode, stdout text, first stderr line) of one bounded child.
+
+        env is the child's whole environment, or None to inherit ours.
+        """
         import subprocess   # imported here so a plain non-Windows run never
                             # spawns anything
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+                                stderr=subprocess.PIPE, env=env)
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()   # ponytail: a hung child is not reproducible offline
             proc.communicate()
             raise
-        lines = [l.strip() for l in err.decode("utf-8", "replace").splitlines()
+        lines = [l.strip() for l in decode_output(err).splitlines()
                  if l.strip()]
-        return (proc.returncode, out.decode("utf-8", "replace"),
+        return (proc.returncode, decode_output(out),
                 lines[0] if lines else "exit code %d" % proc.returncode)
 
     def _powershell_json(self, script):
@@ -3048,8 +3101,10 @@ class Env(object):
         try:
             code, out, err = self._run(
                 [self.powershell, "-NoProfile", "-NonInteractive", "-Command",
-                 "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding "
-                 "= [Text.Encoding]::UTF8; " + script])
+                 "$ErrorActionPreference = 'Stop'; try { "
+                 "[Console]::OutputEncoding = [Text.Encoding]::UTF8 } "
+                 "catch {}; " + script],
+                env=without_psmodulepath(os.environ))
         except Exception as exc:
             return None, "%s: %s" % (type(exc).__name__, exc)
         if code != 0:
@@ -3058,6 +3113,22 @@ class Env(object):
             return json.loads(out.lstrip(u"\ufeff").strip()), None
         except ValueError:
             return None, "PowerShell printed something that is not JSON"
+
+    _language_mode = False   # not read yet; None once read and unavailable
+
+    def language_mode(self):
+        """FullLanguage, ConstrainedLanguage and so on, or None when unread.
+
+        Its own read, never a side effect of another script. The answer is an
+        enum string, so it does not depend on the Windows display language.
+        """
+        if self._language_mode is False:
+            data, _reason = self._powershell_json(
+                "ConvertTo-Json -Compress -InputObject @{LanguageMode = "
+                "[string]$ExecutionContext.SessionState.LanguageMode}")
+            mode = data.get("LanguageMode") if isinstance(data, dict) else None
+            self._language_mode = mode if isinstance(mode, str) else None
+        return self._language_mode
 
     def defender_preferences(self):
         """The Defender fields PF-17 reads, as a dict, or (None, reason)."""
@@ -3614,7 +3685,7 @@ def probe_addins(env, facts):
 def probe_nic(env, facts):
     data, error = env.nic_power()
     if error is not None:
-        return decide_nic(None, error)
+        return decide_nic(None, powershell_reason(env, error))
     return decide_nic([("%s" % r.get("name"), "%s" % r.get("description"),
                         r.get("state"))
                        for r in as_list(data) if isinstance(r, dict)], None)
@@ -3630,7 +3701,7 @@ def event_queries():
          "@Name='Application Hang'] and (EventID=1000 or EventID=1002) and "
          "%s]]" % since),
         ("System", "*[System[(EventID=41 or EventID=6008) and %s]]" % since),
-        ("Microsoft-Windows-SMBClient/Connectivity",
+        (SMB_EVENT_LOG,
          "*[System[(Level=1 or Level=2 or Level=3) and %s]]" % since),
     ]
 
@@ -3639,8 +3710,16 @@ def probe_events(env, facts):
     rows = []
     unreadable = []
     capped = []
+    needs_admin = []
     queries = event_queries()
-    for log, query in queries:
+    for log, query in list(queries):
+        # Only administrators may read this channel (wevtutil gl: its access
+        # is O:BAG:SYD:(A;;0x5;;;BA)). Decided by elevation, never by the
+        # localized "Access is denied" text.
+        if log == SMB_EVENT_LOG and not env.elevated():
+            needs_admin.append(SMB_NEEDS_ADMIN)
+            queries.remove((log, query))
+            continue
         text, error = env.events(log, query, EVENT_MAX)
         found = None if error else parse_events(text)
         if found is None:
@@ -3652,7 +3731,7 @@ def probe_events(env, facts):
             what = classify_event(log, event)
             if what:
                 rows.append((event["when"], what))
-    return decide_events(rows, unreadable, len(queries), capped)
+    return decide_events(rows, unreadable, len(queries), capped, needs_admin)
 
 
 def probe_smb(env, facts):
@@ -3660,8 +3739,8 @@ def probe_smb(env, facts):
     shares = len([1 for _p, _w, cls in (facts.get("recent") or [])
                   if cls == "NETWORK"])
     if not isinstance(config, dict):
-        return decide_smb(None, error or "the answer was not a settings "
-                                         "object", shares)
+        return decide_smb(None, powershell_reason(
+            env, error or "the answer was not a settings object"), shares)
     return decide_smb(config, None, shares)
 
 
@@ -3705,6 +3784,8 @@ def probe_defender(env, facts):
     if not isinstance(prefs, dict):
         prefs = None
         error = error or "the answer was not a settings object"
+    if prefs is None:
+        error = powershell_reason(env, error)
     return decide_defender(prefs, error, base, exe, defender_system_env(env))
 
 
@@ -3995,6 +4076,7 @@ def run(env, opts):
         "taken": stamp(env.now()),
         "user": env.username(),
         "elevated": env.elevated(),
+        "powershell_language_mode": env.language_mode(),
         "checks": checks,
         "counts": dict(counts(checks)),
         "act_first": [c["id"] for c in act_first(checks)],
@@ -5393,6 +5475,9 @@ class FakeEnv(Env):
     def _answer(self, key):
         return self._ps.get(key, (None, "not available on the stand-in machine"))
 
+    def language_mode(self):
+        return self._answer("language_mode")[0]
+
     def defender_preferences(self):
         return self._answer("defender")
 
@@ -6447,6 +6532,67 @@ def self_test():
           "every query is bounded to fourteen days, in milliseconds")
     check("@Name='Application Hang'" in event_queries()[0][1],
           "and the Application query names the providers, not only the ids")
+
+    # DL-13 and the SMB channel that only administrators may read.
+    quiet_logs = {"Application": (event_xml(), None),
+                  "System": (event_xml(), None)}
+    non_admin = probe_events(FakeEnv(events=quiet_logs), {})
+    check(SMB_EVENT_LOG not in _join(non_admin["observed"])
+          and "Access is denied" not in _join(non_admin["observed"]),
+          "a run that is not elevated does not list the admin-only SMB log "
+          "as unreadable  <-- pinned defect")
+    check(SMB_NEEDS_ADMIN in _join(non_admin["observed"])
+          and non_admin["status"] == "Info"
+          and non_admin.get("measured") is not False,
+          "it says that SMB events need an elevated run, and the quiet "
+          "Application and System logs still decide")
+    blind_non_admin = probe_events(FakeEnv(), {})
+    check(blind_non_admin.get("measured") is False
+          and SMB_NEEDS_ADMIN in _join(blind_non_admin["observed"]),
+          "a run that is not elevated and cannot read Application or System "
+          "is still not measured  <-- pinned defect")
+    elevated_gap = probe_events(FakeEnv(admin=True, events=quiet_logs), {})
+    check(SMB_EVENT_LOG + ": unreadable" in _join(elevated_gap["observed"])
+          and SMB_NEEDS_ADMIN not in _join(elevated_gap["observed"]),
+          "an elevated run that cannot read the SMB log lists it as "
+          "unreadable, whatever the reason")
+    elevated_smb = probe_events(FakeEnv(admin=True, events=dict(
+        quiet_logs, **{SMB_EVENT_LOG: (event_xml(
+            ("Microsoft-Windows-SMBClient", 30999, "2026-09-02T14:29:55",
+             [r"\\files\gis"], 3)), None)})), {})
+    check("SMB client connectivity event 30999"
+          in _join(elevated_smb["observed"]),
+          "and an elevated run still reads the SMB log")
+    clm_env = FakeEnv(ps={"language_mode": ("ConstrainedLanguage", None),
+                          "smb": (None, "module could not be loaded"),
+                          "nic": (None, "module could not be loaded"),
+                          "defender": (None, "module could not be loaded")})
+    full_env = FakeEnv(ps={"language_mode": ("FullLanguage", None),
+                           "smb": (None, "module could not be loaded"),
+                           "nic": (None, "module could not be loaded"),
+                           "defender": (None, "module could not be loaded")})
+    for probe in (probe_smb, probe_nic, probe_defender):
+        blocked = probe(clm_env, {})
+        plain = probe(full_env, {})
+        check(blocked["status"] == "Info" and blocked["measured"] is False
+              and "Constrained Language Mode" in _join(blocked["observed"])
+              and "module could not be loaded" in _join(blocked["observed"]),
+              "%s names Constrained Language Mode in its Info when "
+              "PowerShell reports it  <-- pinned defect" % blocked["cid"])
+        check(plain["status"] == "Info"
+              and "Constrained" not in _join(plain["observed"]),
+              "and %s does not name it under FullLanguage" % plain["cid"])
+    check(run(clm_env, opts_with()).get("powershell_language_mode", "")
+          == "ConstrainedLanguage"
+          and run(FakeEnv(), opts_with()).get("powershell_language_mode",
+                                              "") is None,
+          "the JSON report carries the language mode, or null when unread")
+    check(SMB_NEEDS_ADMIN in _join(decide_events(
+        [], [], 2, [], [SMB_NEEDS_ADMIN])["observed"])
+        and decide_events([], [("Application", "x"), ("System", "y")], 2, [],
+                          [SMB_NEEDS_ADMIN]).get("measured") is False,
+          "the note is a line of its own and is left out of the count of "
+          "logs asked")
 
     check(decide_smb(None, "denied", 1)["status"] == "Info",
           "unreadable SMB settings are Info")
@@ -7670,6 +7816,7 @@ def self_test():
     check(decide_events([smb_row, pro_row], [], 3, [])["status"] == "Warn",
           "an SMB event beside a Pro hang still warns")
     smb_env = fake_sick()
+    smb_env._admin = True   # only an elevated run reads the SMB log
     smb_env._events = {
         "Application": (event_xml(), None), "System": (event_xml(), None),
         "Microsoft-Windows-SMBClient/Connectivity": (event_xml(
@@ -7680,6 +7827,9 @@ def self_test():
           and "DL-13" not in smb_run["act_first"],
           "in a whole run an SMB-only log leaves DL-13 out of the act-first "
           "list")
+    check(SMB_EVENT_PREFIX in _join(by_id(smb_run["checks"], "DL-13")
+                                    ["observed"]),
+          "and that run did read the SMB log, so the test is not vacuous")
     forty = [("2026-09-01 00:%02d:00" % n, "e%d" % n) for n in range(40)]
     check("more event(s)" not in
           _join(decide_events(forty, [], 3, [])["observed"]),
@@ -8025,6 +8175,107 @@ def self_test():
           == "exit code 4",
           "a child's exit code, output and first error line are returned, "
           "and a silent failure still gets a reason")
+
+    check(decode_output(u"caf\u00e9".encode("utf-8")) == u"caf\u00e9"
+          and decode_output(b"\xef\xbb\xbf{}").lstrip(u"\ufeff") == "{}",
+          "output that is valid UTF-8, with or without a BOM, is read as "
+          "UTF-8")
+    check(decode_output(u"\u00e9t\u00e9".encode("cp850"), "cp850")
+          == u"\u00e9t\u00e9",
+          "output in the console's OEM codepage is decoded with it, not "
+          "turned into replacement characters  <-- pinned defect")
+    check(decode_output(b"\x82", "prostall-no-such-codec") == u"\ufffd"
+          and len(decode_output(b"\x82")) == 1,
+          "a machine with no OEM codec gets replacement characters instead "
+          "of a traceback")
+    check(without_psmodulepath({"PSModulePath": "a", "Path": "b"})
+          == {"Path": "b"}
+          and without_psmodulepath({"PSMODULEPATH": "a", "Path": "b"})
+          == {"Path": "b"}
+          and without_psmodulepath({"Path": "b"}) == {"Path": "b"},
+          "PSModulePath is dropped from a copy of the environment in any "
+          "case, and an environment without it is unchanged  <-- pinned "
+          "defect")
+
+    captured = []
+
+    class FakeProcess(object):
+        returncode = 0
+
+        def __init__(self, argv, **kwargs):
+            captured.append((argv[0], kwargs.get("env")))
+
+        def communicate(self, timeout=None):
+            return b"{}", b""
+
+    real_popen = subprocess.Popen
+    real_psmodulepath = os.environ.get("PSModulePath")
+    os.environ["PSModulePath"] = "C:\\PowerShell7\\Modules"
+    subprocess.Popen = FakeProcess
+    try:
+        spy = Env()
+        spy.windows = True
+        spy._powershell_json("1")
+        spy.events("System", "*", 1)
+    finally:
+        subprocess.Popen = real_popen
+        if real_psmodulepath is None:
+            del os.environ["PSModulePath"]
+        else:
+            os.environ["PSModulePath"] = real_psmodulepath
+    passed_env = captured[0][1] or {}
+    check(captured[0][0] == spy.powershell and passed_env
+          and not [k for k in passed_env if k.upper() == "PSMODULEPATH"],
+          "Windows PowerShell is started without PowerShell 7's module path "
+          "and with the rest of the environment  <-- pinned defect")
+    check(captured[1] == (spy.wevtutil, None),
+          "and every other child keeps the environment it inherits")
+
+    modes = []
+
+    class ModeEnv(Env):
+        windows = True
+
+        def __init__(self, answer):
+            self.answer = answer
+
+        def _powershell_json(self, script):
+            modes.append(script)
+            return self.answer
+
+    check(ModeEnv(({"LanguageMode": "ConstrainedLanguage"}, None))
+          .language_mode() == "ConstrainedLanguage"
+          and ModeEnv((None, "no PowerShell")).language_mode() is None
+          and ModeEnv(([1], None)).language_mode() is None
+          and ModeEnv(({"LanguageMode": 4}, None)).language_mode() is None,
+          "the language mode is the enum string PowerShell reports, or "
+          "absent when it could not be read")
+    mode_env = ModeEnv(({"LanguageMode": "FullLanguage"}, None))
+    del modes[:]
+    mode_env.language_mode()
+    mode_env.language_mode()
+    check(len(modes) == 1 and "LanguageMode" in modes[0],
+          "it is read once per run, by its own script")
+    if os.name == "nt":
+        class ConstrainedEnv(Env):
+            """Windows PowerShell that starts in Constrained Language Mode."""
+
+            def _run(self, argv, timeout=120, env=None):
+                lock = "$ExecutionContext.SessionState.LanguageMode = " \
+                       "'ConstrainedLanguage'; "
+                return Env._run(self, argv[:-1] + [lock + argv[-1]], timeout,
+                                env)
+
+        constrained = ConstrainedEnv()
+        check(constrained._powershell_json(
+            "ConvertTo-Json -Compress -InputObject @{a = 1}") == ({"a": 1},
+                                                                  None),
+              "a PowerShell that starts in Constrained Language Mode still "
+              "answers: the output-encoding switch no longer ends the "
+              "script  <-- pinned defect")
+        check(constrained.language_mode() == "ConstrainedLanguage"
+              and isinstance(winenv.language_mode(), str),
+              "and each PowerShell reports its own language mode")
 
     lines, code = summarize(3, ["it broke"])
     check(code == 1 and lines == ["4 assertions, 1 failed",
