@@ -156,6 +156,8 @@ SHARE_FOLDERS_TIMED = 2
 # The .aprx read is bounded, because a project on a share is exactly where a
 # full read is slow.
 APRX_MAX_PROJECTS = 3
+RECENT_LINK_CAP = 40               # newest .aprx shortcuts read
+RECENT_LINK_BYTES = 64 * 1024     # a shortcut is a few hundred bytes
 APRX_MAX_ENTRIES = 300
 APRX_MAX_ENTRY_BYTES = 4 * 1024 ** 2
 APRX_MAX_BYTES = 32 * 1024 ** 2
@@ -581,6 +583,126 @@ def parse_user_config(text):
     return out
 
 
+def parse_recent_projects(text):
+    """The project paths in Pro's own RecentProjects setting, newest first.
+
+    Pro stores the list in user.config as an array of "path|" strings. Anything
+    after the bar is ignored and anything that is not an .aprx path is dropped.
+    Malformed XML is an empty list, as in parse_user_config.
+    """
+    from xml.etree import ElementTree
+
+    if not text or not text.strip():
+        return []
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return []
+    out = []
+    for node in root.iter("setting"):
+        if node.get("name") != "RecentProjects":
+            continue
+        for item in node.iter():
+            if item.tag.rsplit("}", 1)[-1] != "string":
+                continue
+            path = (item.text or "").split("|")[0].strip()
+            if path.lower().endswith(".aprx"):
+                out.append(path)
+        break
+    return out
+
+
+# The 20 bytes every shell link starts with: HeaderSize 0x4C, then the
+# LinkCLSID {00021401-0000-0000-C000-000000000046}.
+LNK_MAGIC = (b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00"
+             b"\xc0\x00\x00\x00\x00\x00\x00\x46")
+
+
+def _lnk_text(buf, offset, wide):
+    """A NUL-terminated string at offset, or None when the offset is 0."""
+    if offset == 0:
+        return None
+    if offset < 0 or offset >= len(buf):
+        raise ValueError("string offset outside the structure")
+    if not wide:
+        # shortcut: ANSI is read as cp1252. The Unicode copy is used whenever
+        # the link has one, which is every link Windows 10 and 11 write.
+        return buf[offset:buf.index(b"\0", offset)].decode("cp1252", "replace")
+    end = offset
+    while buf[end:end + 2] != b"\0\0":
+        if end >= len(buf):
+            raise ValueError("unterminated string")
+        end += 2
+    return buf[offset:end].decode("utf-16-le", "replace")
+
+
+def _lnk_link_info_path(info):
+    """The path inside a LinkInfo block, or None. MS-SHLLINK 2.3."""
+    header_size, flags = struct.unpack_from("<II", info, 4)
+    local_off, network_off, suffix_off = struct.unpack_from("<III", info, 16)
+    local_wide = suffix_wide = 0
+    if header_size >= 0x24:
+        local_wide, suffix_wide = struct.unpack_from("<II", info, 28)
+    suffix = (_lnk_text(info, suffix_wide, True) if suffix_wide
+              else _lnk_text(info, suffix_off, False)) or ""
+    if flags & 1:
+        base = (_lnk_text(info, local_wide, True) if local_wide
+                else _lnk_text(info, local_off, False))
+    elif flags & 2 and network_off:
+        net = info[network_off:]
+        name_off = struct.unpack_from("<I", net, 8)[0]
+        name_wide = (struct.unpack_from("<I", net, 20)[0]
+                     if name_off > 0x14 else 0)
+        base = (_lnk_text(net, name_wide, True) if name_wide
+                else _lnk_text(net, name_off, False))
+    else:
+        return None
+    if not base:
+        return None
+    return ntpath.join(base, suffix) if suffix else base
+
+
+def parse_lnk_target(data, lnk_folder=""):
+    """The path a Windows shortcut points at, or None.
+
+    Pure and tolerant: a truncated, garbled or foreign file is None, never an
+    exception. Reads the LinkInfo local base path (Unicode copy first), then
+    the network share name, then the relative path, which is resolved against
+    the folder the shortcut sits in. The shell item list is not decoded.
+    """
+    if not data or len(data) < 76 or data[:20] != LNK_MAGIC:
+        return None
+    try:
+        flags = struct.unpack_from("<I", data, 20)[0]
+        pos = 76
+        if flags & 0x1:
+            pos += 2 + struct.unpack_from("<H", data, pos)[0]
+        target = None
+        if flags & 0x2:
+            size = struct.unpack_from("<I", data, pos)[0]
+            target = _lnk_link_info_path(data[pos:pos + size])
+            pos += size
+        wide = bool(flags & 0x80)
+        for bit in (0x4, 0x8):          # name, then relative path
+            if not flags & bit:
+                continue
+            count = struct.unpack_from("<H", data, pos)[0]
+            width = 2 if wide else 1
+            raw = data[pos + 2:pos + 2 + count * width]
+            if len(raw) < count * width:
+                raise ValueError("string runs past the end of the file")
+            pos += 2 + count * width
+            if bit == 0x8 and target is None and raw:
+                relative = raw.decode("utf-16-le" if wide else "cp1252",
+                                      "replace")
+                target = ntpath.normpath(ntpath.join(lnk_folder, relative))
+    except (struct.error, ValueError, IndexError):
+        return None
+    if not target or not ntpath.isabs(target):
+        return None
+    return target
+
+
 def cfg(settings, name):
     """One setting, or None. Kept separate so <absent> prints in one place."""
     if settings and name in settings:
@@ -724,15 +846,28 @@ def decide_backup(config_path, settings, home_class):
                "is overwritten the next time Pro saves settings.")
 
 
-def decide_storage(entries):
+def decide_storage(entries, info=None):
     """DL-05. Where the recently opened projects actually live.
 
     entries: (path, when, class) newest first.
+    info: what recent_projects read, or None when every entry is a recent
+    project. "scanned" lists the folders walked, "listed" counts the entries
+    that came from Pro's own list or the Windows shortcuts, "sources" names
+    where they came from and "online_only" lists the cloud-only files that
+    were not opened.
 
     One title per check, and the outcome in the result. A title that stated
     the problem made a healthy machine print "[PASS] Active projects live on
     network storage", which reads as the failure.
+
+    A folder walk is not a recent list. When the walk found every project and
+    nothing else did, the result says what was scanned and is not a verdict:
+    a project opened from a share never sits in the default folder.
     """
+    info = info or {}
+    scanned = info.get("scanned") or []
+    listed = info.get("listed", len(entries))
+    online_only = set(ntpath.normcase(p) for p in info.get("online_only") or [])
     title = "Where projects are stored"
     if not entries:
         return dict(
@@ -745,18 +880,24 @@ def decide_storage(entries):
             fix="Ask the editor to open their project, then look at Project "
                 "> Options > General > Current Settings > Home Folder.")
     lines = []
+    if info.get("sources"):
+        lines.append("Read from: %s." % ", ".join(info["sources"]))
     remote = []
     for path, when, cls in entries:
-        lines.append("%-8s %s  %s" % (cls, when, path))
+        note = ("  [online-only, not opened]"
+                if ntpath.normcase(path) in online_only else "")
+        lines.append("%-8s %s  %s%s" % (cls, when, path, note))
         if cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
     if remote:
+        noun = ("recent project(s)" if listed
+                else "project(s) found under %s" % ", ".join(scanned))
         return dict(
             cid="DL-05", category="Storage", dataloss=True, status="Fail",
             title=title,
-            result="%d of %d recent project(s) are stored on a network drive "
+            result="%d of %d %s are stored on a network drive "
                    "or in OneDrive, not on this computer."
-                   % (len(remote), len(entries)),
+                   % (len(remote), len(entries), noun),
             observed=lines,
             expected="Projects used for active editing on a local disk. File "
                      "geodatabases and project files are chatty - many small "
@@ -772,10 +913,28 @@ def decide_storage(entries):
                 "on the server. prostall will not move projects for you.",
             detail="remote=%d of %d recent project(s)" % (len(remote),
                                                           len(entries)))
+    if not listed:
+        folders = ", ".join(scanned)
+        lines.insert(0, "Neither Pro's recent-project list nor the Windows "
+                        "shortcuts named a project, so only %s was scanned. "
+                        "A project opened from anywhere else was not "
+                        "measured." % folders)
+        return dict(
+            cid="DL-05", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check the recent projects: only %s was "
+                   "scanned, and the %d project(s) found there are on this "
+                   "computer." % (folders, len(entries)),
+            observed=lines,
+            expected="Projects used for active editing on a local disk.",
+            fix="Ask the editor to open their project, then look at Project "
+                "> Options > General > Current Settings > Home Folder.")
     return dict(
         cid="DL-05", category="Storage", dataloss=True, status="Pass",
         title=title,
-        result="Every recent project is stored on this computer.",
+        result="Every recent project is stored on this computer."
+               + (" Also scanned: %s." % ", ".join(scanned) if scanned
+                  else ""),
         observed=lines,
         expected="Projects used for active editing on a local disk.")
 
@@ -2841,6 +3000,23 @@ class Env(object):
         finally:
             handle.close()
 
+    def read_bytes(self, path, limit):
+        """At most limit bytes of a file, or None."""
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(limit)
+        except (OSError, IOError):
+            return None
+
+    def stat_file(self, path):
+        """(mtime, attributes) of a file, or None. Never reads its contents,
+        so it does not download an online-only file."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_mtime, getattr(st, "st_file_attributes", 0)
+
     def rename(self, src, dst):
         os.rename(src, dst)
 
@@ -3215,28 +3391,122 @@ def documents_path(env):
     return None
 
 
-def recent_projects(env, limit=12):
-    """The most recently opened projects, newest first.
+SOURCE_PRO = "Pro's recent-project list"
+SOURCE_LINKS = "Windows shortcuts"
+SOURCE_FOLDER = "a scan of the default project folder"
 
-    Read from the project folders Pro leaves under the Documents tree plus the
-    shortcuts Windows keeps, because Pro keeps no machine-readable list of its
-    own. The shortcut target is not resolved: the shortcut name carries the
-    project name, and the folder it sits in is what the storage question is
-    actually about.
+
+def pro_recent_list(env):
+    """The paths in Pro's own recent-project list, newest first.
+
+    Pro 3.8 keeps it in the RecentProjects setting of user.config and has no
+    registry copy. The roaming file is the live one, the local file is read
+    too for builds that still write there.
     """
+    paths = []
+    seen = set()
+    for config in (user_config_path(env),
+                   env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings",
+                           "UserConfigLocationLocal")):
+        if not config or config.lower() in seen or not env.isfile(config):
+            continue
+        seen.add(config.lower())
+        paths.extend(parse_recent_projects(env.read_text(config)))
+    return paths
+
+
+def shortcut_projects(env):
+    """[(target, shortcut mtime)] newest first, from the Windows Recent folder.
+
+    Only the newest RECENT_LINK_CAP .aprx shortcuts are read. The shortcut's
+    own time is when the project was last opened.
+    """
+    appdata = env.getenv("APPDATA")
+    if not appdata:
+        return []
+    folder = ntpath.join(appdata, "Microsoft", "Windows", "Recent")
+    entries, _ = env.scan(folder, depth=1, limit=5000)
+    links = sorted([e for e in entries if not e.isdir
+                    and e.name.lower().endswith(".aprx.lnk")],
+                   key=lambda e: e.mtime, reverse=True)
     out = []
+    for e in links[:RECENT_LINK_CAP]:
+        target = parse_lnk_target(env.read_bytes(e.path, RECENT_LINK_BYTES),
+                                  folder)
+        if target and target.lower().endswith(".aprx"):
+            out.append((target, e.mtime))
+    return out
+
+
+def recent_projects(env, limit=12):
+    """The most recently opened projects, newest first: (entries, info).
+
+    Three sources, merged and de-duplicated without regard to case: Pro's own
+    recent list, the .aprx shortcuts Windows keeps, and a scan of the default
+    Documents\\ArcGIS\\Projects folder. entries are (path, when, class).
+    info names what was read, how many entries came from a real recent list,
+    which folders were scanned and which files are online-only.
+
+    Ranked by when the shortcut was written, else by the file's own time. A
+    listed file that cannot be found has no time and ranks last, so the three
+    projects PF-22 reads are ones that exist.
+
+    Nothing here opens a project. A file is only stat-ed, and a file that
+    OneDrive has not downloaded is recorded in info["online_only"] so the
+    caller never opens it. A path on a share is not stat-ed: a dead share
+    would stall the run, and its time and attributes are not needed.
+    """
+    onedrive = onedrive_roots(env)
+    network = env.network_drives()
+    merged = {}
+
+    def add(path, opened, mtime, attrs, source):
+        item = merged.setdefault(ntpath.normcase(path), {
+            "path": path, "opened": None, "mtime": None, "attrs": None,
+            "sources": []})
+        for slot, value in (("opened", opened), ("mtime", mtime),
+                            ("attrs", attrs)):
+            if item[slot] is None:
+                item[slot] = value
+        if source not in item["sources"]:
+            item["sources"].append(source)
+
+    for path in pro_recent_list(env):
+        add(path, None, None, None, SOURCE_PRO)
+    for path, opened in shortcut_projects(env):
+        add(path, opened, None, None, SOURCE_LINKS)
+    scanned = []
     docs = documents_path(env)
-    roots = [ntpath.join(docs, "ArcGIS", "Projects")] if docs else []
-    for root in roots:
+    root = ntpath.join(docs, "ArcGIS", "Projects") if docs else None
+    if root and env.isdir(root):
+        scanned.append(root)
         entries, _ = env.scan(root, depth=2, limit=2000)
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
-                out.append((e.path, e.mtime))
-    out.sort(key=lambda pair: pair[1], reverse=True)
-    onedrive = onedrive_roots(env)
-    network = env.network_drives()
-    return [(path, stamp(when), path_class(path, onedrive, network))
-            for path, when in out[:limit]]
+                add(e.path, None, e.mtime, e.attrs, SOURCE_FOLDER)
+    for item in merged.values():
+        if (item["attrs"] is None
+                and path_class(item["path"], onedrive, network) != "NETWORK"):
+            seen = env.stat_file(item["path"])
+            if seen:
+                item["mtime"], item["attrs"] = seen
+    ranked = sorted(merged.values(),
+                    key=lambda i: i["opened"] or i["mtime"] or 0,
+                    reverse=True)[:limit]
+    entries = []
+    for item in ranked:
+        when = item["opened"] or item["mtime"]
+        entries.append((item["path"], stamp(when) if when else "unknown",
+                        path_class(item["path"], onedrive, network)))
+    info = {
+        "scanned": scanned,
+        "listed": len([i for i in ranked
+                       if i["sources"] != [SOURCE_FOLDER]]),
+        "sources": [name for name in (SOURCE_PRO, SOURCE_LINKS, SOURCE_FOLDER)
+                    if [i for i in ranked if name in i["sources"]]],
+        "online_only": [i["path"] for i in ranked
+                        if (i["attrs"] or 0) & PLACEHOLDER_ATTRS]}
+    return entries, info
 
 
 def probe_session(env, facts):
@@ -3263,8 +3533,11 @@ def probe_backup(env, facts):
 
 
 def probe_storage(env, facts):
-    facts["recent"] = recent_projects(env)
-    return decide_storage(facts["recent"])
+    entries, info = recent_projects(env)
+    facts["recent"] = entries
+    facts["recent_online_only"] = set(ntpath.normcase(p)
+                                      for p in info["online_only"])
+    return decide_storage(entries, info)
 
 
 def probe_kfm(env, facts):
@@ -3725,7 +3998,13 @@ def probe_aprx(env, facts):
     network = env.network_drives()
     recent = facts.get("recent") or []
     projects = []
+    online_only = facts.get("recent_online_only") or ()
     for path, _when, _cls in recent[:APRX_MAX_PROJECTS]:
+        if ntpath.normcase(path) in online_only:
+            projects.append({"path": path,
+                             "error": "online-only, not opened so it is not "
+                                      "downloaded"})
+            continue
         texts, truncated, error = env.read_zip_json(path)
         if error:
             projects.append({"path": path, "error": error})
@@ -5266,12 +5545,13 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None):
+                 dns=None, blobs=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
         self._tree = dict([(_norm(k), (k, v)) for k, v in (tree or {}).items()])
         self._text = dict([(_norm(k), v) for k, v in (text or {}).items()])
+        self._blobs = dict([(_norm(k), v) for k, v in (blobs or {}).items()])
         self._procs = None if procs is None else list(procs)
         self._mem = mem
         self._disks = dict([(_norm(k), v) for k, v in (disks or {}).items()])
@@ -5359,6 +5639,19 @@ class FakeEnv(Env):
     def read_text(self, path):
         return self._text.get(_norm(path))
 
+    def read_bytes(self, path, limit):
+        found = self._blobs.get(_norm(path))
+        return None if found is None else found[:limit]
+
+    def stat_file(self, path):
+        parent = _norm(ntpath.dirname(path.replace("/", "\\")))
+        leaf = ntpath.basename(path.replace("/", "\\")).lower()
+        for name, _size, age_days, attrs, is_dir in self._tree.get(
+                parent, ("", []))[1]:
+            if name.lower() == leaf and not is_dir:
+                return self._clock - age_days * 86400.0, attrs
+        return None
+
     def rename(self, src, dst):
         key = _norm(src)
         self._tree[_norm(dst)] = (dst, self._tree.pop(key)[1])
@@ -5445,6 +5738,17 @@ USER_CONFIG_XML = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
+def with_recent(config_xml, *paths):
+    """A user.config with Pro's RecentProjects list, the way Pro writes it."""
+    items = "".join(["<string>%s|</string>" % p for p in paths])
+    setting = ('<setting name="RecentProjects" serializeAs="Xml"><value>'
+               '<ArrayOfString xmlns:xsi="http://www.w3.org/2001/XMLSchema-'
+               'instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">%s'
+               '</ArrayOfString></value></setting>' % items)
+    return config_xml.replace("</ArcGIS.Desktop.Settings>",
+                              setting + "</ArcGIS.Desktop.Settings>")
+
+
 def event_xml(*events):
     """A synthetic wevtutil reply. events: (provider, id, when, data, level)."""
     body = []
@@ -5464,6 +5768,76 @@ QUIET_LOGS = {"Application": (event_xml(), None),
               "System": (event_xml(), None),
               "Microsoft-Windows-SMBClient/Connectivity":
                   (None, "Access is denied.")}
+
+
+def make_lnk(local=None, net=None, suffix="", relative=None, wide=True,
+             name=None):
+    """A synthetic Windows shortcut (MS-SHLLINK), built byte by byte.
+
+    local: a LinkInfo local base path. net: a share name for the network
+    form, with suffix the part below it. relative: the relative-path string
+    that is the only target when there is no LinkInfo. wide: whether the
+    Unicode copies are written beside the ANSI ones. name: the description
+    string that sits before the relative path. suffix=None writes none.
+    """
+    flags = 0x1                       # a shell item list, as Windows writes
+    if relative is not None or name is not None:
+        flags |= 0x80
+    if relative is not None:
+        flags |= 0x8
+    if name is not None:
+        flags |= 0x4
+    link = b""
+    if local is not None or net is not None:
+        flags |= 0x2
+        head = 0x24 if wide else 0x1C
+        chunks = []
+        pos = [head]
+
+        def put(blob):
+            at = pos[0]
+            chunks.append(blob)
+            pos[0] += len(blob)
+            return at
+
+        def ansi(text):
+            return text.encode("cp1252", "replace") + b"\0"
+
+        def uni(text):
+            return text.encode("utf-16-le") + b"\0\0"
+
+        local_off = local_uni = net_off = 0
+        if local is not None:
+            info_flags = 1
+            local_off = put(ansi(local))
+            local_uni = put(uni(local)) if wide else 0
+        else:
+            info_flags = 2
+            if wide:
+                size = 0x1C + len(ansi(net)) + len(uni(net))
+                cn = (struct.pack("<IIIIIII", size, 0, 0x1C, 0, 0,
+                                  0x1C + len(ansi(net)), 0)
+                      + ansi(net) + uni(net))
+            else:
+                cn = (struct.pack("<IIIII", 0x14 + len(ansi(net)), 0, 0x14,
+                                  0, 0) + ansi(net))
+            net_off = put(cn)
+        suffix_off = put(ansi(suffix)) if suffix is not None else 0
+        suffix_uni = put(uni(suffix)) if wide and suffix is not None else 0
+        body = b"".join(chunks)
+        link = (struct.pack("<IIIIIII", head + len(body), head, info_flags,
+                            0, local_off, net_off, suffix_off)
+                + (struct.pack("<II", local_uni, suffix_uni) if wide else b"")
+                + body)
+    data = LNK_MAGIC + struct.pack("<I", flags) + b"\0" * 52
+    data += struct.pack("<H", 2) + b"\0\0"
+    data += link
+    if name is not None:
+        data += struct.pack("<H", len(name)) + name.encode("utf-16-le")
+    if relative is not None:
+        data += (struct.pack("<H", len(relative))
+                 + relative.encode("utf-16-le"))
+    return data
 
 
 def aprx_texts(home, gdb, rate):
@@ -5528,8 +5902,9 @@ def fake_healthy():
               index + r"\ResourceIndex": [("seg0", 40960, 2, 0, False)],
               home + r"\AppData\Local\Temp": [],
               home + r"\AppData\Roaming\ESRI": [("settings.xml", 4096, 3, 0, False)]},
-        text={home + r"\user.config": USER_CONFIG_XML % ("False", "10", "OFF",
-                                                         "False")},
+        text={home + r"\user.config": with_recent(
+            USER_CONFIG_XML % ("False", "10", "OFF", "False"),
+            projects + r"\Roads.aprx")},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
         power=(HIGH_PERFORMANCE_PLAN, "High performance"),
@@ -6651,6 +7026,307 @@ def self_test():
     check(decide_aprx("closed", [{"path": "x", "error": "locked"}])["status"]
           == "Info", "a project that could not be opened is Info")
 
+    # -------------------------------------------- recent projects, all sources
+    print("-" * 70)
+    print("recent projects: Pro's list, the Windows shortcuts, and nothing "
+          "opened that is online-only")
+    single = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")],
+                            {"scanned": [r"C:\Docs\ArcGIS\Projects"],
+                             "listed": 0, "sources": [SOURCE_FOLDER],
+                             "online_only": []})
+    check(single["status"] == "Info" and single["measured"] is False,
+          "a folder scan that found only local projects is Info and not "
+          "measured, because nothing listed where the editor works  "
+          "<-- pinned defect")
+    check(r"C:\Docs\ArcGIS\Projects" in single["result"]
+          and "every recent project" not in single["result"].lower(),
+          "and the result names the folder that was scanned and does not "
+          "claim every recent project  <-- pinned defect")
+    listed = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")],
+                            {"scanned": [r"C:\Docs\ArcGIS\Projects"],
+                             "listed": 1, "sources": [SOURCE_PRO],
+                             "online_only": []})
+    check(listed["status"] == "Pass"
+          and r"C:\Docs\ArcGIS\Projects" in listed["result"]
+          and SOURCE_PRO in _join(listed["observed"]),
+          "a project from Pro's own list that is local passes, and the "
+          "result and the report name what was scanned and what was read")
+    walked = decide_storage(
+        [(r"C:\U\OneDrive\Documents\ArcGIS\Projects\a.aprx", "t", "ONEDRIVE")],
+        {"scanned": [r"C:\U\OneDrive\Documents\ArcGIS\Projects"], "listed": 0,
+         "sources": [SOURCE_FOLDER], "online_only": []})
+    check(walked["status"] == "Fail"
+          and "project(s) found under C:" in walked["result"],
+          "a synced project found by the folder scan still fails, and says "
+          "it was found by the scan and not by a recent list")
+    marked = decide_storage(
+        [(r"C:\U\OneDrive\a.aprx", "t", "ONEDRIVE")],
+        {"scanned": [], "listed": 1, "sources": [SOURCE_PRO],
+         "online_only": [r"c:\u\onedrive\A.APRX"]})
+    check("[online-only, not opened]" in _join(marked["observed"]),
+          "an online-only project is marked as not opened, matched without "
+          "regard to case")
+
+    check(parse_recent_projects("") == [] and parse_recent_projects(None) == []
+          and parse_recent_projects("<not xml") == [],
+          "a missing or malformed user.config has no recent list and does not "
+          "raise")
+    check(parse_recent_projects(USER_CONFIG_XML % ("False", "10", "OFF",
+                                                   "False")) == [],
+          "a user.config without the RecentProjects setting has none")
+    check(parse_recent_projects(with_recent(
+        USER_CONFIG_XML % ("False", "10", "OFF", "False"),
+        r"C:\A\one.aprx", r"https://portal/item", r"D:\B\Two.APRX",
+        "")) == [r"C:\A\one.aprx", r"D:\B\Two.APRX"],
+        "Pro's recent list is read in order, the bar suffix is dropped and "
+        "an entry that is not an .aprx path is skipped")
+    check(parse_recent_projects(
+        '<c xmlns:n="u"><setting name="RecentProjects"><value>'
+        '<A xmlns="urn:x"><string xmlns="urn:x">C:\\x\\y.aprx|1</string></A>'
+        '</value></setting></c>') == ["C:\\x\\y.aprx"],
+        "an element in a default namespace is still read")
+
+    folder = r"C:\Users\ed\AppData\Roaming\Microsoft\Windows\Recent"
+    local_ok = r"D:\GIS Work\Roads.aprx"
+    check(parse_lnk_target(make_lnk(local=local_ok)) == local_ok,
+          "a shortcut with a Unicode local base path gives its target")
+    check(parse_lnk_target(make_lnk(local=local_ok, wide=False)) == local_ok,
+          "and so does one that carries only the ANSI copy")
+    greek = "D:\\GIS\\\u03a9mega.aprx"
+    check(parse_lnk_target(make_lnk(local=greek)) == greek
+          and parse_lnk_target(make_lnk(local=greek, wide=False)) != greek,
+          "the Unicode copy is preferred, because the ANSI copy turns a name "
+          "outside the code page into a question mark  <-- pinned defect")
+    check(parse_lnk_target(make_lnk(local=r"D:\GIS", suffix="Roads.aprx"))
+          == r"D:\GIS\Roads.aprx",
+          "a local base path and a path suffix are joined")
+    check(parse_lnk_target(make_lnk(net=r"\\srv\gis", suffix=r"x\a.aprx"))
+          == r"\\srv\gis\x\a.aprx"
+          and parse_lnk_target(make_lnk(net=r"\\srv\gis", suffix=r"x\a.aprx",
+                                        wide=False)) == r"\\srv\gis\x\a.aprx",
+          "a network shortcut gives the share and the path below it, with "
+          "and without the Unicode copies")
+    check(parse_lnk_target(make_lnk(relative=r"..\..\..\GIS\a.aprx"), folder)
+          == r"C:\Users\ed\AppData\Roaming\GIS\a.aprx"
+          and parse_lnk_target(make_lnk(relative=r"..\a.aprx")) is None,
+          "a shortcut with no LinkInfo falls back to its relative path "
+          "against the shortcut's folder, and a path that cannot be made "
+          "absolute is None")
+    check(parse_lnk_target(make_lnk()) is None
+          and parse_lnk_target(b"") is None and parse_lnk_target(None) is None
+          and parse_lnk_target(b"MZ" * 80) is None,
+          "a shortcut with no target, an empty file and a foreign file are "
+          "None")
+    check(parse_lnk_target(make_lnk(local=local_ok, suffix=None)) == local_ok,
+          "a local shortcut with no path suffix gives the base path alone")
+    check(parse_lnk_target(make_lnk(local=local_ok, name="Roads",
+                                    relative=r"..\other.aprx")) == local_ok,
+          "the LinkInfo path wins over the relative path, and a description "
+          "string before it is skipped")
+    check(parse_lnk_target(make_lnk(name="Roads", relative=r"..\x.aprx"),
+                           r"C:\a\b") == r"C:\a\x.aprx",
+          "and with no LinkInfo the relative path is read past that "
+          "description")
+    good_lnk = make_lnk(local=local_ok)
+    damaged_lnks = []
+    for sample_lnk in (good_lnk, make_lnk(net=r"\\s\g", suffix="a.aprx"),
+                       make_lnk(local=local_ok, wide=False, name="n",
+                                relative=r"..\r.aprx"),
+                       make_lnk(name="n", relative=r"..\r.aprx")):
+        damaged_lnks.extend([sample_lnk[:cut]
+                             for cut in range(len(sample_lnk))])
+        damaged_lnks.extend([sample_lnk[:at] + bad_byte + sample_lnk[at + 1:]
+                             for at in range(len(sample_lnk))
+                             for bad_byte in (b"\xff", b"\x00")])
+    escaped = len([1 for blob in damaged_lnks
+                   if isinstance(attempt(parse_lnk_target, blob), Exception)])
+    check(escaped == 0,
+          "a shortcut cut at every length, or damaged at every byte, is "
+          "never an exception  <-- pinned defect")
+    far = bytearray(make_lnk(local=local_ok, wide=False))
+    struct.pack_into("<I", far, 76 + 4 + 16, 0xFFFF)
+    check(attempt(parse_lnk_target, bytes(far)) is None,
+          "a LinkInfo string offset that points outside the block is None")
+    raises(lambda: _lnk_text(b"\0\0a\0b\0", 2, True),
+           "a Unicode string with no terminator is an error the parser "
+           "catches")
+
+    home = r"C:\Users\ed"
+    docs = home + r"\Documents"
+    projects = docs + r"\ArcGIS\Projects"
+    recent_dir = home + r"\AppData\Roaming\Microsoft\Windows\Recent"
+    cfg_path = home + r"\AppData\Roaming\Esri\3.8\user.config"
+    shortcuts = {
+        "Delta.aprx.lnk": make_lnk(local=r"D:\Delta\Delta.aprx"),
+        "Gamma.aprx.lnk": make_lnk(local=r"C:\GIS\GAMMA.APRX"),
+        "Broken.aprx.lnk": make_lnk(local=r"D:\Broken.aprx")[:90],
+        "Folder.aprx.lnk": make_lnk(local=r"D:\Not a project"),
+        "Mapped.aprx.lnk": make_lnk(local=r"Z:\Maps\Mapped.aprx"),
+        "Delta (2).aprx.lnk": make_lnk(local=r"D:\Delta\DELTA.aprx")}
+    discovery = FakeEnv(
+        envvars={"APPDATA": home + r"\AppData\Roaming"},
+        reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+             r"Shell Folders": {"Personal": docs},
+             r"HKCU\Software\ESRI\ArcGISPro\Settings":
+                 {"UserConfigLocationRoaming": cfg_path}},
+        netdrives=["Z:"],
+        tree={ntpath.dirname(cfg_path): [("user.config", 900, 1, 0, False)],
+              recent_dir: [("Delta.aprx.lnk", 1, 1, 0, False),
+                           ("Gamma.aprx.lnk", 1, 2, 0, False),
+                           ("Broken.aprx.lnk", 1, 3, 0, False),
+                           ("Folder.aprx.lnk", 1, 4, 0, False),
+                           ("Mapped.aprx.lnk", 1, 5, 0, False),
+                           ("Delta (2).aprx.lnk", 1, 8, 0, False),
+                           ("note.txt.lnk", 1, 0, 0, False),
+                           ("Sub.aprx.lnk", 0, 0, 0, True)],
+              docs: [("ArcGIS", 0, 0, 0, True)],
+              docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
+              projects: [("Roads.aprx", 5, 6, 0, False),
+                         ("Cloud.aprx", 5, 0.5,
+                          FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, False),
+                         ("readme.txt", 5, 0, 0, False)],
+              r"C:\GIS": [("Gamma.aprx", 5, 9, 0, False),
+                          ("Hydr.aprx", 5, 10,
+                           FILE_ATTRIBUTE_RECALL_ON_OPEN, False)]},
+        text={cfg_path: with_recent(
+            USER_CONFIG_XML % ("False", "10", "OFF", "False"),
+            r"Z:\Share\Alpha.aprx", r"\\srv\gis\Beta.aprx",
+            r"c:\gis\gamma.aprx", r"C:\GIS\Hydr.aprx",
+            r"C:\Gone\Missing.aprx", r"C:\GIS\HYDR.aprx")},
+        blobs=dict([(recent_dir + "\\" + name, blob)
+                    for name, blob in shortcuts.items()]))
+    found, found_info = recent_projects(discovery)
+    found_paths = [p for p, _w, _c in found]
+    folded = [p.lower() for p in found_paths]
+    check(len(folded) == len(set(folded)),
+          "a project named by the list and by a shortcut, in different "
+          "case, appears once  <-- pinned defect")
+    check(r"D:\Delta\Delta.aprx" in found_paths
+          and r"Z:\Maps\Mapped.aprx" in found_paths
+          and len(found_paths) == 9
+          and projects + r"\Roads.aprx" in found_paths
+          and r"Z:\Share\Alpha.aprx" in found_paths,
+          "the list, the shortcuts and the default folder all contribute")
+    check(r"D:\Broken.aprx" not in found_paths
+          and r"D:\Not a project" not in found_paths
+          and not [p for p in found_paths if p.endswith("lnk")],
+          "a corrupt shortcut and one that points at a folder add nothing "
+          "and do not stop the others  <-- pinned defect")
+    by_path = collections.defaultdict(lambda: ("missing", "missing"))
+    by_path.update([(p.lower(), (w, c)) for p, w, c in found])
+    check(by_path[r"z:\maps\mapped.aprx"][1] == "NETWORK"
+          and by_path[r"\\srv\gis\beta.aprx"][1] == "NETWORK"
+          and by_path[r"d:\delta\delta.aprx"][1] == "LOCAL",
+          "a mapped drive and a share are classified as the network, a "
+          "local disk as local")
+    check(by_path[r"d:\delta\delta.aprx"][0] == stamp(
+        discovery._clock - 1 * 86400.0)
+        and by_path[r"c:\gis\gamma.aprx"][0] == stamp(
+            discovery._clock - 2 * 86400.0),
+        "the time shown is the shortcut's, which is when it was last opened, "
+        "and not the project file's")
+    check(by_path[r"c:\gone\missing.aprx"][0] == "unknown",
+          "an entry in Pro's list whose file cannot be found stays listed, "
+          "with an unknown time")
+    check(found_paths.index(r"D:\Delta\Delta.aprx")
+          < found_paths.index(projects + r"\Roads.aprx"),
+          "entries are newest first")
+    check(folded.index(r"c:\gis\gamma.aprx")
+          < folded.index((projects + r"\Roads.aprx").lower()),
+          "a project opened two days ago ranks above one whose file changed "
+          "six days ago, although its own file is nine days old, because the "
+          "shortcut time wins over the file time  <-- pinned defect")
+    check(len(recent_projects(discovery, limit=3)[0]) == 3,
+          "the limit applies to the merged list")
+    check(found_info["sources"] == [SOURCE_PRO, SOURCE_LINKS, SOURCE_FOLDER]
+          and found_info["scanned"] == [projects]
+          and found_info["listed"] == 7,
+          "the info names every source read, the folder scanned and how "
+          "many entries came from a real list")
+    check(sorted(found_info["online_only"]) == sorted(
+        [projects + r"\Cloud.aprx", r"C:\GIS\Hydr.aprx"]),
+        "a cloud-only file is recorded as online-only, whether the folder "
+        "scan or a stat of a listed path found it")
+
+    class _SpyEnv(FakeEnv):
+        stats = []
+
+        def stat_file(self, path):
+            _SpyEnv.stats.append(path)
+            return FakeEnv.stat_file(self, path)
+
+    spy = _SpyEnv(envvars=discovery._env, reg={
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+        r"Shell Folders": {"Personal": docs},
+        r"HKCU\Software\ESRI\ArcGISPro\Settings":
+            {"UserConfigLocationRoaming": cfg_path}},
+        netdrives=["Z:"], tree=dict(discovery._tree.values()),
+        text={cfg_path: discovery._text[_norm(cfg_path)]},
+        blobs=dict([(recent_dir + "\\" + n, b) for n, b in shortcuts.items()]))
+    recent_projects(spy)
+    check(_SpyEnv.stats and not [p for p in _SpyEnv.stats
+                                 if p.startswith(("Z:", "\\\\"))],
+          "a path on a share or a mapped drive is never stat-ed, so a dead "
+          "share cannot stall the run")
+
+    # PF-22 must not open what OneDrive has not downloaded.
+    facts = {"pro_running": False}
+    storage = probe_storage(discovery, facts)
+    full_run = probe_aprx(discovery, facts)
+    check("online-only, not opened" in _join(full_run["observed"])
+          and projects + r"\Cloud.aprx" in [p for p, _w, _c in facts["recent"]]
+        and projects + r"\Cloud.aprx" not in discovery.zip_reads
+        and r"C:\GIS\Hydr.aprx" not in discovery.zip_reads,
+        "a cloud-only project is never passed to the zip reader, so a "
+        "read-only run does not download it  <-- pinned defect")
+    online_facts = {"pro_running": False,
+                    "recent": [(projects + r"\Cloud.aprx", "t", "ONEDRIVE")],
+                    "recent_online_only": set([_norm(projects
+                                                     + r"\Cloud.aprx")])}
+    cloud_run = probe_aprx(discovery, online_facts)
+    check("online-only, not opened" in _join(cloud_run["observed"])
+          and cloud_run["status"] == "Info"
+          and projects + r"\Cloud.aprx" not in discovery.zip_reads,
+          "and the report records it as online-only and not opened  "
+          "<-- pinned defect")
+    check(storage["status"] == "Fail"
+          and "Windows shortcuts" in _join(storage["observed"]),
+          "DL-05 reads the shortcuts and the list, and fails the share "
+          "projects they name")
+
+    folder_only = FakeEnv(
+        envvars={"APPDATA": home + r"\AppData\Roaming"},
+        reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+             r"Shell Folders": {"Personal": docs}},
+        tree={docs: [("ArcGIS", 0, 0, 0, True)],
+              docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
+              projects: [("Roads.aprx", 5, 2, 0, False)]})
+    only = probe_storage(folder_only, {})
+    check(only["status"] == "Info" and only["measured"] is False
+          and projects in only["result"]
+          and "every recent project" not in only["result"].lower(),
+          "a machine whose only project is in the default folder gets an "
+          "Info that names the folder, not a Pass  <-- pinned defect")
+    check(probe_storage(FakeEnv(), {})["status"] == "Info",
+          "a machine with no list, no shortcuts and no folder has none")
+    no_appdata = FakeEnv(
+        reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+             r"Shell Folders": {"Personal": docs}},
+        tree={docs: [("ArcGIS", 0, 0, 0, True)],
+              docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
+              projects: [("Roads.aprx", 5, 2, 0, False)]})
+    check(shortcut_projects(no_appdata) == [],
+          "no APPDATA means no shortcut folder to read")
+    local_cfg = FakeEnv(
+        reg={r"HKCU\Software\ESRI\ArcGISPro\Settings":
+                 {"UserConfigLocationLocal": cfg_path}},
+        tree={ntpath.dirname(cfg_path): [("user.config", 900, 1, 0, False)]},
+        text={cfg_path: with_recent(
+            USER_CONFIG_XML % ("False", "10", "OFF", "False"),
+            r"D:\L\local.aprx")})
+    check(pro_recent_list(local_cfg) == [r"D:\L\local.aprx"],
+          "the local user.config is read when the roaming one is absent")
+
     # -------------------------------------------------------- the apply gate
     print("-" * 70)
     print("no fix runs off a determination that was never made")
@@ -7512,6 +8188,18 @@ def self_test():
               and "unreadable" in _join(mixed["observed"]),
               "one damaged project among two is reported, and the other is "
               "still read and its refresh timer found  <-- pinned defect")
+        sample = os.path.join(zroot, "sample.bin")
+        handle = io.open(sample, "wb")
+        handle.write(b"0123456789")
+        handle.close()
+        check(live.read_bytes(sample, 4) == b"0123"
+              and live.read_bytes(os.path.join(zroot, "nope.bin"), 4) is None,
+              "a file is read up to the limit, and a missing one is None")
+        seen = live.stat_file(sample)
+        check(seen is not None and seen[0] > 0
+              and live.stat_file(os.path.join(zroot, "nope.bin")) is None,
+              "a file is stat-ed for its time and attributes, and a missing "
+              "one is None")
     finally:
         shutil.rmtree(zroot, ignore_errors=True)
 

@@ -344,7 +344,7 @@ silent edit loss outranks every performance finding.
 | Id | What it measures |
 |---|---|
 | DL-00 | Whether the tool is running as the account that actually edits. If another profile carries the Pro data, every per-user result below is invalid. |
-| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. |
+| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
@@ -665,9 +665,12 @@ or recycles Pro's files checks that Pro is closed first.
 - PF-03 was exercised against a real local folder and a stand-in machine's listing, never against a
   real file server. The clock it uses is the system clock, so a clock step during a listing gives a
   wrong elapsed time.
-- It finds recently opened projects by looking under the Documents project folder. A project kept
-  somewhere else is not in that list, and DL-05 says what it looked at rather than claiming
-  coverage.
+- It finds recently opened projects from three places: Pro's own `RecentProjects` list in
+  `user.config`, the `.aprx` shortcuts in `%APPDATA%\Microsoft\Windows\Recent`, and a scan of
+  `Documents\ArcGIS\Projects`. Pro keeps no list in the registry. A project that appears in none
+  of them is not seen. When only the folder scan found projects, DL-05 is `Info` and says which
+  folder it scanned instead of passing. A project file that OneDrive has not downloaded is listed
+  but never opened, so PF-22 reports it as online-only and unread.
 - It does not diagnose a network. `DL-10` says the host answered in so many milliseconds, and PF-03
   says how long a share took to list a folder. Why it was slow is somebody else's tool.
 - Branch coverage of the self-test is 100% on Windows (Python 3.13, `coverage run --branch`). The
