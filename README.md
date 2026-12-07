@@ -336,7 +336,7 @@ fail the assertions that pin a verdict at the shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-four checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -380,6 +380,8 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-34 | Whether this is a remote or virtual desktop, and whether a Windows Server host runs more than one active session. Esri does not support several concurrent Pro sessions on one server. |
+| PF-59 | The graphics adapters, from the display class key: whether a real card exists, its video memory, whether the displays need more, the driver's age and whether Microsoft supplied it. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -400,6 +402,22 @@ recovery lead for the lost work into the performance section and out of the act-
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
+- **PF-59, graphics.** Video memory is read from the 64-bit `HardwareInformation.qwMemorySize`. The
+  32-bit `MemorySize` and WMI `AdapterRAM` saturate near 4 GB, so a 12 GB card reads as 4 GB. When
+  only the 32-bit value exists the check says it is capped and does not judge memory. A real
+  adapter is a PCI or ACPI device. Virtual and indirect display drivers (`root\`), Hyper-V Video
+  (`vmbus\`) and the Microsoft basic display driver are listed and not counted, and their outputs
+  add no pixels to the display total. Without a real adapter the check warns on a client console and
+  is `Info` on a server or a remote session. The 7.5 GB floor (Esri recommends 8 GB and sets no
+  minimum), the 4K pixel total and the 24-month driver age are this tool's allowances, not Esri's.
+  Integrated graphics is told by name, which is a heuristic.
+- **PF-34, remote sessions.** Reads `GetSystemMetrics(SM_REMOTESESSION)`, the session count from
+  `WTSEnumerateSessionsW` (counts only, no names, active sessions other than session 0) and the
+  installation type. A server warns only with more than one active session, and the text says it
+  "may be multi-session", because Windows Server allows two administrator sessions. A remote
+  session is `Info` when it has a real graphics adapter and when PF-59 gave no answer, and warns
+  when it has none. `SESSIONNAME` only names the protocol. PCoIP and Blast may leave the remote
+  metric at 0, which is unconfirmed.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -730,6 +748,13 @@ Every Windows, Esri and Defender behaviour the newer checks rely on, and where i
   an archived 2015 page. The current
   [Get-NetAdapterPowerManagement](https://learn.microsoft.com/en-us/powershell/module/netadapter/get-netadapterpowermanagement)
   page names the cmdlet and its output class and does not list the values.
+- Remote session metrics: [GetSystemMetrics](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmetrics),
+  and Esri on [virtualization](https://doc.esri.com/en/arcgis-pro/latest/get-started/virtualization-overview.html)
+  and [Citrix](https://doc.esri.com/en/arcgis-pro/latest/get-started/citrix-on-premises-vdi.html).
+- Graphics: [ArcGIS Pro system requirements](https://doc.esri.com/en/arcgis-pro/latest/get-started/arcgis-pro-system-requirements.html)
+  for video memory, 4K and driver advice. Microsoft documents `AdapterRAM` as a 32-bit value in
+  [Win32_VideoController](https://learn.microsoft.com/en-ie/Windows/Win32/cimwin32prov/win32-videocontroller).
+  `qwMemorySize` is not documented there and was confirmed only on a test workstation.
 - Mapped drive letters: [GetDriveTypeW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
   answers `DRIVE_REMOTE` (4) for a remote (network) drive.
 - The Diagnostic Monitor shortcut and its six tabs:
