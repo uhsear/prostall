@@ -499,7 +499,11 @@ remoted-in support session, where the per-user fix would write into the support 
 report success while changing nothing for the editor.
 
 AP-01 renames. It does not delete. A diagnostic that deletes a folder is how the last copy of
-something disappears, and the undo is a single `move` back.
+something disappears. The undo is one PowerShell line. Pro has usually rebuilt the folder by the
+time anyone runs it, so the line first renames the rebuilt folder to `<name>.rebuilt-<time>`, then
+renames the saved one back. It never moves the old folder inside the new one. It stops with a
+message, and changes nothing, if the saved folder is gone (for example because the undo already
+ran).
 
 Nothing else is automated, on purpose. OneDrive redirection, the project location, the power plan,
 Defender, the adapter power setting, the SMB client, the project file, dump collection and anything
@@ -599,7 +603,7 @@ each card. In "What to do next", each step also has:
 | Step | Script | Changes anything? |
 |---|---|---|
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
-| Leftover session folders (PF-07) | Recycle session folders older than 7 days | Previews first; `$Preview = $false` sends them to the Recycle Bin. Keeps any folder with a project file and any the report flagged |
+| Leftover session folders (PF-07) | Move session folders older than 7 days aside | Previews first; `$Preview = $false` renames them to `<name>.aside-<time>` and prints the undo. Keeps any folder with a project file and any the report flagged. They still take their disk space until you remove them yourself |
 | Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo |
 | ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
 | Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop | Only writes the CSV |
@@ -630,9 +634,15 @@ checks found. They are listed lightest first, and any or all of them can be run 
 
 Pro rebuilds every one of these on its next start, so that first start is slower than usual.
 
-No script deletes a file outright. Each multi-line script is one `& { }` block, so when a guard
+No script deletes a file or a folder. Each multi-line script is one `& { }` block, so when a guard
 stops it (for example because ArcGIS Pro is still open), the whole paste stops. A script that moves
-or recycles Pro's files checks that Pro is closed first.
+Pro's files checks that Pro is closed first.
+
+Every step that changes something stops on its own error and says what failed. A rename or move
+that fails never prints "Moved aside" or an undo, and the all-at-once script prints "Done" only when
+every folder moved. The soft reset checks that `reg export` wrote its backup before it renames the
+registry key. The undo lines are built while the script runs, and double any apostrophe in a path,
+so a profile called `o'brien` still gives a line that parses.
 
 ## Limits
 
