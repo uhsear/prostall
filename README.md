@@ -228,8 +228,9 @@ off, so each host walks the branch the other one takes and the count stays equal
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
 for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
-`Get-SmbClientConfiguration`, `wevtutil qe` for the event logs, `tasklist` for the process list and
-`powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
+`Get-SmbClientConfiguration`, `wevtutil qe` for the event logs and `tasklist` for the process list.
+It reads the power plan through the Windows power API (`powrprof`) and runs
+`powercfg /getactivescheme` only when that fails. It reads a project file with `zipfile` and never
 writes one.
 
 ## The existing alternatives
@@ -370,7 +371,7 @@ silent edit loss outranks every performance finding.
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
-| PF-15 | The active power plan. |
+| PF-15 | The active power plan, judged by its processor class (power saver, balanced or high performance) and not by its name. A Modern Standby PC, a laptop and a virtual machine get `Info`. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
