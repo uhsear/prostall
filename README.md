@@ -368,7 +368,7 @@ silent edit loss outranks every performance finding.
 | PF-06 | The local cache: size, and how much of it is orphaned. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
-| PF-12 | Installed and free memory. |
+| PF-12 | Installed and free memory, the system commit charge against the commit limit, the page file setting, and the low virtual memory events DL-13 found. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
@@ -419,6 +419,15 @@ recovery lead for the lost work into the performance section and out of the act-
   provider that writes Ntfs 98 and the casing of the `Process_N_Name` field in event 2004 are
   UNCONFIRMED. Disk events are not tied to a drive, because the drive is in message text that
   Windows translates. Event 2004 is a record of a past low-memory condition, not a current fault.
+- **PF-12, commit and page file.** The commit limit is never compared with the installed memory:
+  a system-managed page file puts it above RAM on a healthy machine (1.39 times on the test
+  workstation). The commit figures come from `GetPerformanceInfo`, not from the page-file fields
+  of `GlobalMemoryStatusEx`, which hold the smaller of the system and the calling process. Two
+  verdicts are this tool's proposed thresholds (UNCONFIRMED): no page file at all, and commit
+  charge at 90% of the limit. The 90% rule applies only to a fixed-size page file: on a
+  system-managed one, 90% is where Windows grows the file by design, so only the DL-13 count of
+  event 2004 speaks there. A page file setting, commit figure or event count that could not be
+  read is shown as unknown or not read, never as zero or as a Pass.
 - **PF-02 and PF-03, SMB and share latency.** Multichannel is on by default in Windows. Off, it
   warns only when a recent project is on a share. The listing time is graded at 400 ms (Warn) and
   1500 ms (Fail). Those are this tool's allowances, not a published figure. Only the first two
@@ -738,6 +747,13 @@ Every Windows, Esri and Defender behaviour the newer checks rely on, and where i
   and [Event ID 55](https://learn.microsoft.com/en-us/archive/blogs/askcore/event-id-55-when-good-bits-go-bad).
   The pages on Display 4101, event 129 and event 153 were not fetched, so what those ids mean is
   UNCONFIRMED here.
+- Commit charge and commit limit:
+  [PERFORMANCE_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-performance_information).
+  The 90% growth point and the no-page-file limit:
+  [page file size for 64-bit Windows](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size-for-64-bit-versions-of-windows).
+  Event 2004 is documented only for Server 2008, as "a normal condition":
+  [event 2004](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2008-r2-and-2008/cc774731(v=ws.10)).
+  That it is unchanged on Windows 10, 11 and Server 2016 and later is UNCONFIRMED.
 - `AllowComputerToTurnOffDevice` values `Unsupported`, `Disabled`, `Enabled`:
   [MSFT_NetAdapterPowerManagementSettingData](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/hh872363(v=vs.85)),
   an archived 2015 page. The current

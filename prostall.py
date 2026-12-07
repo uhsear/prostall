@@ -127,6 +127,10 @@ SDE_LATENCY_WARN_MS = 250       # a LAN SQL host answers far inside this
 PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
 LOW_FREE_MEMORY_GB = 2.0
+# Commit charge at or over this share of the commit limit, on a fixed-size
+# page file, is a Warn. A proposed prostall threshold (UNCONFIRMED): Microsoft
+# documents 0.90 only as the point where a system-managed page file grows.
+COMMIT_WARN_RATIO = 0.90
 MIN_FREE_DISK_GB = 20.0
 MIN_FREE_DISK_PCT = 10.0
 CACHE_BIG_BYTES = 2 * 1024 ** 3
@@ -262,6 +266,11 @@ ENVIRONMENT_KEYS = (
      r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
 )
 PYTHON_VARIABLES = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")
+
+# PagingFiles (REG_MULTI_SZ) lists the page files. The key and value name
+# are the ones the Windows System Properties dialog writes.
+MEMORY_MGMT_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control"
+                   r"\Session Manager\Memory Management")
 
 # Each installed ODBC driver is one subkey here. ODBC tracing writes every
 # database call to a log file, and is switched on per user or per machine.
@@ -1433,12 +1442,92 @@ def decide_gpu_preference(exe, value, readable=True):
         autofixable=True)
 
 
-def decide_memory(total_gb, free_gb):
-    """PF-12. Installed and free memory.
+def parse_paging_files(value):
+    """How Windows is set to page: none, managed, fixed, or None if unread.
+
+    value is the PagingFiles registry value: a list of "path [initial max]"
+    entries. "?:\\pagefile.sys", a path alone, or sizes of 0 0 let Windows
+    size the file. Any managed entry makes the answer managed, because that
+    file can still grow. Absent (None) is unknown, never "none": a missing
+    key is not a machine with no page file.
+    """
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return None
+    entries = [e.strip() for e in value if isinstance(e, str) and e.strip()]
+    if not entries:
+        return "none"
+    for entry in entries:
+        parts = entry.rsplit(None, 2)
+        sizes = parts[1:] if len(parts) == 3 else []
+        if (entry.startswith("?:") or not sizes
+                or not [n for n in sizes if n.isdigit() and int(n) != 0]):
+            return "managed"
+    return "fixed"
+
+
+def commit_note(commit):
+    """The commit-charge lines for PF-12, and the ratio (None when unread)."""
+    if not commit or not commit.get("commit_limit"):
+        return ["Commit charge: unknown (Windows gave no figure)."], None
+    gib = float(1024 ** 3)
+    limit = commit["commit_limit"]
+    ratio = commit["commit_total"] / float(limit)
+    return ["Commit charge %.1f GiB of a %.1f GiB limit (%.0f%%); peak since "
+            "boot %.1f GiB (%.0f%% of the current limit)."
+            % (commit["commit_total"] / gib, limit / gib, ratio * 100,
+               commit["commit_peak"] / gib,
+               commit["commit_peak"] * 100.0 / limit)], ratio
+
+
+def memory_pressure(commit, paging, low_vm):
+    """(observed lines, warnings, fix steps) from commit, page file, 2004.
+
+    Thresholds are proposed ones (UNCONFIRMED): no page file, and commit
+    charge at COMMIT_WARN_RATIO of the limit on a fixed-size page file. On a
+    system-managed file that ratio is where Windows grows the file by design,
+    so only the low-memory events speak there.
+    """
+    lines, ratio = commit_note(commit)
+    lines.append("Page file: %s." % {
+        "none": "none configured", "managed": "system-managed",
+        "fixed": "fixed size", None: "not read"}[paging])
+    lines.append("Low virtual memory events (Resource-Exhaustion-Detector "
+                 "2004) in the last %d days: %s." % (
+                     EVENT_WINDOW_DAYS,
+                     "not read" if low_vm is None else low_vm))
+    warns = []
+    fixes = []
+    if paging == "none":
+        warns.append("No page file is set, so the commit limit is slightly "
+                     "less than the installed memory and a crash leaves no "
+                     "dump")
+        fixes.append("Ask IT to turn the page file back on (System Properties "
+                     "> Advanced > Performance > Virtual memory).")
+    if paging == "fixed" and ratio is not None and ratio >= COMMIT_WARN_RATIO:
+        warns.append("Memory is committed to %.0f%% of a fixed-size limit"
+                     % (ratio * 100))
+        fixes.append("Ask IT to let Windows manage the page file size, or "
+                     "to raise the fixed size.")
+    if low_vm:
+        warns.append("Windows logged %d low virtual memory event(s), "
+                     "evidence of a past low-memory event" % low_vm)
+        fixes.append("Close other large programs while a big job runs.")
+    return lines, warns, fixes
+
+
+def decide_memory(total_gb, free_gb, commit=None, paging=None, low_vm=None):
+    """PF-12. Installed and free memory, commit pressure and page file.
 
     Without the unread guard a failed read computed zero and rendered as
     "Fail, total 0 GB" - a hardware verdict off a value nobody read, telling
-    the operator to replace memory that is probably fine.
+    the operator to replace memory that is probably fine. The commit limit
+    is never compared with the installed memory: a system-managed page file
+    puts it well above RAM on a healthy machine, and a "limit under 1.5x
+    RAM" rule would fail that machine. commit: dict of bytes from
+    Env.perf_info, or None. paging: parse_paging_files. low_vm: the DL-13
+    count of event 2004, or None when DL-13 did not read it.
     """
     title = "Memory (RAM)"
     if total_gb is None:
@@ -1469,18 +1558,32 @@ def decide_memory(total_gb, free_gb):
         status = "Pass"
         result = ("%.0f GB of memory, %.1f GB free." % (total_gb, free_gb))
         fix = ""
+    impact = ("" if status == "Pass" else
+              "When memory runs short Windows swaps to disk, which makes Pro "
+              "slow to open and freeze while drawing.")
+    lines, warns, fixes = memory_pressure(commit, paging, low_vm)
+    if warns:
+        # Fail stays Fail: the extension only ever raises a Pass to a Warn.
+        result = (("%s %s." % (result, "; ".join(warns))) if status != "Pass"
+                  else "%s." % "; ".join(warns))
+        status = "Fail" if status == "Fail" else "Warn"
+        impact = (impact + " Large geoprocessing jobs fail or stall when "
+                  "Windows cannot promise more memory.").strip()
+        fix = " ".join([fix] + fixes).strip()
     return dict(
         cid="PF-12", category="Hardware", status=status,
         title=title, result=result,
-        observed="Total %.2f GB; free %.2f GB at the time of the check, which "
-                 "is a live snapshot and not a specification."
-                 % (total_gb, free_gb),
+        observed=["Total %.2f GB; free %.2f GB at the time of the check, "
+                  "which is a live snapshot and not a specification."
+                  % (total_gb, free_gb)] + lines,
         expected="At least %.0f GB for enterprise editing; %.0f GB comfortable."
                  % (MIN_MEMORY_GB, MIN_MEMORY_GB * 2),
-        impact="" if status == "Pass" else
-               "When memory runs short Windows swaps to disk, which makes Pro "
-               "slow to open and freeze while drawing.",
-        fix=fix)
+        impact=impact,
+        fix=fix,
+        detail="The commit limit is not compared with the installed memory. "
+               "A fixed-size page file at %.0f%% commit charge, and no page "
+               "file at all, are proposed prostall thresholds (UNCONFIRMED), "
+               "not Microsoft figures." % (COMMIT_WARN_RATIO * 100))
 
 
 def decide_disk(volumes):
@@ -3023,6 +3126,48 @@ class Env(object):
         except Exception:
             return None, None
 
+    def perf_info(self):
+        """The system commit figures in bytes, or None when unreadable.
+
+        GetPerformanceInfo, not the page-file fields of GlobalMemoryStatusEx:
+        those are the smaller of the system and the calling process.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PerformanceInfo(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("CommitTotal", ctypes.c_size_t),
+                            ("CommitLimit", ctypes.c_size_t),
+                            ("CommitPeak", ctypes.c_size_t),
+                            ("PhysicalTotal", ctypes.c_size_t),
+                            ("PhysicalAvailable", ctypes.c_size_t),
+                            ("SystemCache", ctypes.c_size_t),
+                            ("KernelTotal", ctypes.c_size_t),
+                            ("KernelPaged", ctypes.c_size_t),
+                            ("KernelNonpaged", ctypes.c_size_t),
+                            ("PageSize", ctypes.c_size_t),
+                            ("HandleCount", wintypes.DWORD),
+                            ("ProcessCount", wintypes.DWORD),
+                            ("ThreadCount", wintypes.DWORD)]
+
+            func = ctypes.WinDLL("kernel32").K32GetPerformanceInfo
+            func.argtypes = [ctypes.POINTER(PerformanceInfo), wintypes.DWORD]
+            func.restype = wintypes.BOOL
+            info = PerformanceInfo()
+            if not func(ctypes.byref(info), ctypes.sizeof(info)):
+                return None
+            page = info.PageSize
+            return {"commit_total": info.CommitTotal * page,
+                    "commit_limit": info.CommitLimit * page,
+                    "commit_peak": info.CommitPeak * page,
+                    "physical_total": info.PhysicalTotal * page}
+        except Exception:
+            return None
+
     def disk(self, root):
         """(total_bytes, free_bytes) for a volume, or None."""
         try:
@@ -3583,7 +3728,9 @@ def probe_gpu_preference(env, facts):
 
 def probe_memory(env, facts):
     total, free = env.memory()
-    return decide_memory(total, free)
+    paging = parse_paging_files(env.reg(MEMORY_MGMT_KEY, "PagingFiles"))
+    return decide_memory(total, free, env.perf_info(), paging,
+                         facts.get("low_vm_events"))
 
 
 def probe_disk(env, facts):
@@ -5400,7 +5547,8 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None):
+                 dns=None, perf=None):
+        self._perf = perf
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -5516,6 +5664,9 @@ class FakeEnv(Env):
 
     def memory(self):
         return self._mem
+
+    def perf_info(self):
+        return self._perf
 
     def disk(self, root):
         return self._disks.get(_norm(root))
@@ -6413,6 +6564,117 @@ def self_test():
     check(decide_memory(32.0, 1.0)["status"] == "Warn",
           "plenty installed but nearly none free warns")
     check(decide_memory(32.0, 12.0)["status"] == "Pass", "and a healthy box passes")
+
+    # PF-12: commit limit, page file and low-memory events.
+    gib = 1024 ** 3
+
+    def commit_of(total, limit, peak=None):
+        return {"commit_total": int(total * gib),
+                "commit_limit": int(limit * gib),
+                "commit_peak": int((peak or total) * gib),
+                "physical_total": int(31.73 * gib)}
+
+    check([parse_paging_files(v) for v in (
+        None, [], [""], ["?:\\pagefile.sys"], ["C:\\pagefile.sys 0 0"],
+        ["C:\\pagefile.sys"], ["C:\\pagefile.sys 4096 8192"],
+        ["C:\\pagefile.sys 4096 8192", "D:\\pagefile.sys 0 0"],
+        "C:\\pagefile.sys 4096 8192", 7)]
+        == [None, "none", "none", "managed", "managed", "managed", "fixed",
+            "managed", "fixed", None],
+        "the page file setting is read as unknown, none, managed or fixed, "
+        "and a missing value is unknown, never none  <-- pinned defect")
+    managed = decide_memory(31.73, 12.0, commit_of(24.78, 44.23, 26.0),
+                            "managed", 0)
+    check(managed["status"] == "Pass" and managed["fix"] == ""
+          and "44.2 GiB limit (56%)" in _join(managed["observed"])
+          and "system-managed" in _join(managed["observed"]),
+          "a system-managed page file with a commit limit of 1.39 times the "
+          "memory is a Pass: a limit under 1.5 times RAM was never a fault "
+          "<-- pinned defect")
+    check("Total 31.73 GB" in _join(managed["observed"])
+          and "peak since boot 26.0 GiB (59% of the current limit)"
+          in _join(managed["observed"]),
+          "and the base reading and the peak commit are still shown")
+    check(decide_memory(31.73, 12.0, commit_of(95, 100), "managed",
+                        0)["status"] == "Pass",
+          "commit at 95% on a system-managed page file is no Warn: Windows "
+          "grows the file at 90% by design")
+    fixed_hot = decide_memory(31.73, 12.0, commit_of(95, 100), "fixed", 0)
+    check(fixed_hot["status"] == "Warn" and "95%" in fixed_hot["result"]
+          and "fixed-size" in fixed_hot["result"]
+          and "UNCONFIRMED" in fixed_hot["detail"],
+          "commit at 95% on a fixed-size page file warns, and the detail "
+          "says the threshold is proposed")
+    check(decide_memory(31.73, 12.0, commit_of(90, 100), "fixed",
+                        0)["status"] == "Warn"
+          and decide_memory(31.73, 12.0, commit_of(89.9, 100), "fixed",
+                            0)["status"] == "Pass",
+          "the 90% boundary is a Warn at 90 and a Pass just under")
+    check(decide_memory(31.73, 12.0, commit_of(95, 100), None,
+                        0)["status"] == "Pass",
+          "a page file setting that was not read gives no ratio verdict")
+    nopage = decide_memory(31.73, 12.0, commit_of(10, 31), "none", 0)
+    check(nopage["status"] == "Warn" and "No page file" in nopage["result"]
+          and "slightly less than" in nopage["result"]
+          and "dump" in nopage["result"] and "page file" in nopage["fix"],
+          "no page file warns, and says the limit is slightly under the "
+          "installed memory")
+    check(decide_memory(31.73, 12.0, None, None, None)["status"] == "Pass"
+          and "unknown" in _join(decide_memory(
+              31.73, 12.0, None, None, None)["observed"])
+          and "Page file: not read" in _join(decide_memory(
+              31.73, 12.0, None, None, None)["observed"]),
+          "an unreadable commit figure and page file leave the base verdict "
+          "and say unknown")
+    check(decide_memory(31.73, 12.0, {"commit_limit": 0}, "fixed",
+                        0)["status"] == "Pass",
+          "a commit limit of zero is no ratio, not a division by zero")
+    two_events = decide_memory(31.73, 12.0, commit_of(10, 44), "managed", 2)
+    check(two_events["status"] == "Warn"
+          and "2 low virtual memory event(s)" in two_events["result"]
+          and "evidence of a past low-memory event" in two_events["result"],
+          "two low-memory events warn, worded as a past event")
+    check("Low virtual memory events (Resource-Exhaustion-Detector 2004) in "
+          "the last 14 days: 2." in _join(two_events["observed"]),
+          "and the count is shown")
+    unread = decide_memory(31.73, 12.0, commit_of(10, 44), "managed", None)
+    check(unread["status"] == "Pass" and "14 days: not read."
+          in _join(unread["observed"]),
+          "a count DL-13 never wrote reads not read, never zero  "
+          "<-- pinned defect")
+    check("14 days: 0." in _join(decide_memory(
+        31.73, 12.0, commit_of(10, 44), "managed", 0)["observed"]),
+        "while a count of zero reads zero")
+    stays_fail = decide_memory(8.0, 4.0, commit_of(10, 44), "none", 3)
+    check(stays_fail["status"] == "Fail"
+          and "page file" in stays_fail["result"]
+          and "at least 16 GB" in stays_fail["result"],
+          "a machine that fails on memory stays Fail and also lists the "
+          "pressure findings")
+    low_free = decide_memory(32.0, 1.0, commit_of(10, 44), "managed", 1)
+    check(low_free["status"] == "Warn" and "Only 1.0 GB" in low_free["result"]
+          and "low virtual memory" in low_free["result"],
+          "low free memory and a past event are both stated")
+    check(decide_memory(None, None, commit_of(95, 100), "none", 5)["status"]
+          == "Info", "memory that was not read stays Info whatever else was "
+          "read")
+    pf_env = FakeEnv(mem=(31.73, 12.0), perf=commit_of(95, 100), reg={
+        MEMORY_MGMT_KEY: {"PagingFiles": ["C:\\pagefile.sys 4096 8192"]}})
+    check(probe_memory(pf_env, {})["status"] == "Warn"
+          and probe_memory(pf_env, {"low_vm_events": 0})["status"] == "Warn",
+          "probe_memory reads the commit figures and the page file setting")
+    check(probe_memory(FakeEnv(mem=(31.73, 12.0)), {})["status"] == "Pass"
+          and probe_memory(FakeEnv(mem=(31.73, 12.0), reg={
+              MEMORY_MGMT_KEY: {"PagingFiles": [""]}}), {})["status"]
+          == "Warn",
+          "no registry value is unknown and Pass, an empty one is no page "
+          "file and Warn")
+    check(probe_memory(FakeEnv(mem=(31.73, 12.0)), {"low_vm_events": 2}
+                       )["status"] == "Warn",
+          "and the DL-13 count reaches PF-12 through the facts")
+    class_off = type("OffEnv", (FakeEnv,), {"windows": False})
+    check(Env.perf_info(class_off()) is None,
+          "off Windows no commit figure is read")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
     check(decide_disk([("C:\\", 500 * 1024 ** 3,
@@ -8070,6 +8332,25 @@ def self_test():
           and "DL-13" not in smb_run["act_first"],
           "in a whole run an SMB-only log leaves DL-13 out of the act-first "
           "list")
+    vm_env = fake_healthy()
+    vm_env._events = {
+        "Application": (event_xml(), None),
+        "System": (event_xml((LOW_VM_PROVIDER, 2004, "2026-09-02T14:29:55",
+                              [("Process_0_Name", "ArcGISPro.exe")], 3)),
+                   None),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}
+    vm_env._mem = (31.73, 12.0)
+    vm_run = run(vm_env, opts_with())
+    check(by_id(vm_run["checks"], "DL-13")["status"] == "Warn"
+          and by_id(vm_run["checks"], "PF-12")["status"] == "Warn"
+          and "1 low virtual memory event(s)"
+          in by_id(vm_run["checks"], "PF-12")["result"],
+          "in a whole run the DL-13 count of event 2004 reaches PF-12, "
+          "because DL-13 runs first")
+    quiet_run = run(fake_healthy(), opts_with())
+    check("not read" not in by_id(quiet_run["checks"], "PF-12")["observed"]
+          .split("Low virtual memory events")[1].split("\n")[0],
+          "and a quiet System log gives PF-12 a count, not a not-read")
     forty = [("2026-09-01 00:%02d:00" % n, "e%d" % n) for n in range(40)]
     check("more event(s)" not in
           _join(decide_events(forty, [], 3, [])["observed"]),
@@ -8320,6 +8601,42 @@ def self_test():
         GlobalMemoryStatusEx=lambda ref: 0)), winenv.memory) == (None, None)
         and with_windll(_BrokenWindll(), winenv.memory) == (None, None),
         "and a call that reports failure, or raises, is unread")
+
+    def with_win_dll(fake, fn):
+        """fn() with ctypes.WinDLL replaced, then put back as it was."""
+        saved = vars(ctypes).get("WinDLL", absent)
+        ctypes.WinDLL = fake
+        try:
+            return fn()
+        finally:
+            vars(ctypes).pop("WinDLL", None)
+            vars(ctypes).update(
+                dict([("WinDLL", saved)][:int(saved is not absent)]))
+
+    def fill_perf(ref, size):
+        info = ref._obj
+        info.CommitTotal, info.CommitLimit = 6, 10
+        info.CommitPeak, info.PhysicalTotal, info.PageSize = 8, 4, 4096
+        return size > 0
+
+    def fail_perf(ref, size):
+        return 0
+
+    def load_kernel32(func):
+        return lambda name: types.SimpleNamespace(K32GetPerformanceInfo=func)
+
+    def no_library(name):
+        raise OSError("no kernel32")
+
+    check(with_win_dll(load_kernel32(fill_perf), winenv.perf_info)
+          == {"commit_total": 6 * 4096, "commit_limit": 10 * 4096,
+              "commit_peak": 8 * 4096, "physical_total": 4 * 4096},
+          "the commit figures are read in bytes, each page count times the "
+          "page size")
+    check(with_win_dll(load_kernel32(fail_perf), winenv.perf_info) is None
+          and with_win_dll(no_library, winenv.perf_info) is None,
+          "and a call that reports failure, or a library that will not "
+          "load, is unread")
 
     registry_calls = []
 
