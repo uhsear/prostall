@@ -227,10 +227,11 @@ for the path. The reads that only exist on Windows are run twice, once with the 
 off, so each host walks the branch the other one takes and the count stays equal.
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
-for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
-`Get-SmbClientConfiguration`, `wevtutil qe` for the event logs, `tasklist` for the process list and
-`powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
-writes one.
+for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement`,
+`Get-SmbClientConfiguration`, `Get-CimInstance` and `Get-Partition` (the disk type under the drives
+Pro uses) and the `Shell.Application` object (BitLocker), `wevtutil qe` for the event logs,
+`tasklist` for the process list and `powercfg /getactivescheme` for the power plan. It reads a
+project file with `zipfile` and never writes one.
 
 ## The existing alternatives
 
@@ -336,7 +337,7 @@ fail the assertions that pin a verdict at the shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-five checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -380,6 +381,9 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-44 | The kind of disk (HDD, SSD or USB) under the drives Pro uses: the system drive, the install folder, the display cache, TEMP and ARCTMPDIR, the conda root and each local recent project. |
+| PF-53 | Where TEMP, TMP and ARCTMPDIR point, in Esri's order, and whether each folder is local and exists. |
+| PF-58 | Whether BitLocker protects the drives Pro uses. `Info` or `Pass`, never a `Warn`. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -401,6 +405,24 @@ recovery lead for the lost work into the performance section and out of the act-
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
 
+- **PF-44, disk type.** The media type and bus come from `MSFT_PhysicalDisk` through CIM, as whole
+  numbers. `Get-PhysicalDisk` prints enum names, and casting one to an integer throws. A hard disk
+  warns only under the cache, TEMP, ARCTMPDIR or a recent project. A USB bus warns under any role,
+  because a USB SSD still reports a USB bus. A drive with no matching disk, or one that reports
+  media type 0 (a virtual disk or a RAID set), is `Info`, never `Pass`. A folder on a share has no
+  local disk and is never asked about. `SpindleSpeed` is not read.
+- **PF-53, TEMP and ARCTMPDIR.** Read from the user and system environment in the registry, with a
+  user value replacing the system value, because a newly started Pro inherits those. A variable
+  set only in the shell that started prostall is `Info`. A bad ARCTMPDIR (a share, OneDrive, a
+  missing, empty, relative or unexpandable path) warns. A bad TMP or TEMP is `Info`, because a
+  missing folder can be a mapped letter this session cannot see. A share is never tested with
+  `isdir`, which can hang. A TEMP moved to another local drive is `Info`, and the text does not say
+  Esri forbids it: no Esri page found says so. An 8.3 name for the profile folder is not a move.
+- **PF-58, BitLocker.** The padlock value is the undocumented
+  `System.Volume.BitLockerProtection` shell property. 2 reads as off. 1, 3 and 5 read as on, which
+  is a community mapping and not confirmed. Any other value is unknown, and one unknown drive
+  beside an off drive stops a `Pass`. The encryption method needs an elevated session and is shown
+  only then. The text never suggests undoing the encryption.
 - **PF-06, cache location.** `Cache Path` is expanded, so a path typed with `%LOCALAPPDATA%` is not
   reported as missing. `LocalCachePath` is never read: no Esri page documents it. A cache on a
   share or in OneDrive warns and is not renamed by `--apply` or by the offered scripts. Esri allows
