@@ -392,7 +392,8 @@ recovery lead for the lost work into the performance section and out of the act-
   prostall may set Python variables of its own. A clone's release is read from its `conda-meta`
   record names (`arcpy-3.2.0-....json`), without starting its Python. An old clone Pro is not using
   is listed and not graded. If which environment Pro uses cannot be read, an old clone makes the
-  check `Info`, not a verdict either way. A third-party package or add-in that breaks the cache
+  check `Info`, not a verdict either way. The same holds when the Pro release cannot be read:
+  with clones present and nothing to compare them with, the check is `Info`. A third-party package or add-in that breaks the cache
   build cannot be told apart from a working one by reading files, so the fix names it and the
   check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure.
 - **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a

@@ -1811,9 +1811,19 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         observed.append("%s  %d log file(s), %s"
                         % (history[0], history[1], format_bytes(history[2])))
 
+    measured = True
     if problems:
         status = "Warn"
         result = "Geoprocessing start-up is slowed: %s." % "; ".join(problems)
+    elif release is None and clones:
+        # With no release there is nothing to compare a clone against, so
+        # "no stale clone" is a verdict nobody measured.
+        status = "Info"
+        measured = False
+        observed.append("Clone age was not measured this run: no Pro release "
+                        "to compare the cloned environments with.")
+        result = ("Could not check: the Pro release could not be read, so the "
+                  "cloned environments could not be compared with it.")
     elif stale and not active_name:
         status = "Info"
         result = ("An environment cloned from an older release is on this "
@@ -1824,7 +1834,7 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                   "cache.")
     return dict(
         cid="PF-30", category="ArcGISPro", status=status, title=title,
-        result=result, observed=observed,
+        measured=measured, result=result, observed=observed,
         expected="No Python variables set for every program, Pro using its "
                  "own environment or a clone made under this release, and a "
                  "geoprocessing cache built once per release in seconds.",
@@ -8507,6 +8517,18 @@ def self_test():
     check(gp(pro_version=None, gp_files=None)["status"] == "Info"
           and gp(pro_version=None, gp_files=None)["measured"] is False,
           "no Pro and no cache folder is unmeasured, not a pass")
+    no_release = gp(pro_version=None, clones=[("old", "3.2")],
+                    active_env="old")
+    check(no_release["status"] == "Info" and no_release["measured"] is False
+          and "release" in no_release["result"],
+          "clones with no Pro release to compare them with are Info, not a "
+          "pass  <-- pinned defect")
+    check(gp(pro_version=None)["status"] == "Pass",
+          "no Pro release and no clones leaves nothing to compare, and "
+          "passes as before")
+    check(gp(pro_version=None, clones=[("old", "3.2")],
+             python_vars=[("user", "PYTHONPATH", "x")])["status"] == "Warn",
+          "a Python variable still warns when the release is unknown")
     var_env = fake_healthy()
     var_env._env["PYTHONPATH"] = r"C:\launcher\lib"
     check(by_id(run(var_env, opts_with())["checks"], "PF-30")["status"]
