@@ -403,8 +403,10 @@ recovery lead for the lost work into the performance section and out of the act-
   allowance is this tool's.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
-  `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
-  test workstation.
+  `Info`, never `Pass`. An unelevated `Get-NetAdapterPowerManagement` often answers nothing, and did
+  on the test workstation. The tool then reads the WMI class `MSPower_DeviceEnable` and the
+  adapter's `PnPCapabilities` registry value. Only WMI can say `Enabled`. A clear bit or a missing
+  value is the driver default, which is `Info`, not `Warn`.
 - **DL-13, event timeline.** Each log is queried with `wevtutil qe`. A log that answers "Access is
   denied", or a reply that is not XML, is named as unreadable. It is never counted as a quiet log.
   Events are matched on the provider as well as the id, because Winlogon also writes event 1002.

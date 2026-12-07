@@ -257,6 +257,48 @@ POWER_OVERLAY_BEST = "ded574b5-45a0-4f42-8737-46345c09c238"
 # high-performance plan answered 1 here.
 POWER_PERSONALITY = {0: "power saver", 1: "high performance", 2: "balanced"}
 BIOS_KEY = r"HKLM\HARDWARE\DESCRIPTION\System\BIOS"
+# DL-04 reads each adapter through up to three sources, in order, because the
+# NetAdapter provider refuses a standard user on some machines ("A device
+# attached to the system is not functioning"). Every source sits in a try
+# block, so a failure falls through and never ends the run.
+#   1. Get-NetAdapterPowerManagement.
+#   2. The root/wmi class MSPower_DeviceEnable, matched by the adapter's
+#      PnPDeviceID. A standard user could read it on the one machine tested;
+#      elsewhere that is UNCONFIRMED. WMI is the only source that may say
+#      Enabled.
+#   3. PnPCapabilities in the adapter's class key. A standard user may not
+#      open one subkey (Properties), so the listing keeps what it could
+#      read. The bit semantics are UNCONFIRMED: "bit 0x08 set" is taken as
+#      power saving off, and a clear bit or an absent value is the driver
+#      default (state Default), not proof that it is on.
+# A state of Default or null leaves the check undetermined.
+NIC_POWER_SCRIPT = (
+    "$classKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\"
+    "Class\\{4d36e972-e325-11ce-bfc1-08002be10318}'; "
+    "$r = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | "
+    "ForEach-Object { $a = $_; $state = $null; "
+    "try { $state = [string](Get-NetAdapterPowerManagement -Name $a.Name "
+    "-ErrorAction Stop).AllowComputerToTurnOffDevice } "
+    "catch { $state = $null }; "
+    "if (-not $state -and $a.PnPDeviceID) { try { "
+    "$w = @(Get-CimInstance -Namespace root/wmi "
+    "-ClassName MSPower_DeviceEnable -ErrorAction Stop | "
+    "Where-Object { $_.InstanceName.StartsWith("
+    "$a.PnPDeviceID, [StringComparison]::OrdinalIgnoreCase) }); "
+    "if ($w.Count -gt 0 -and $w[0].Enable -is [bool]) { "
+    "$state = if ($w[0].Enable) { 'Enabled' } else { 'Disabled' } } "
+    "} catch { $state = $null } }; "
+    "if (-not $state -and $a.InterfaceGuid) { try { "
+    "$p = Get-ChildItem -LiteralPath $classKey "
+    "-ErrorAction SilentlyContinue | "
+    "ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath "
+    "-ErrorAction SilentlyContinue } | Where-Object { "
+    "$_.NetCfgInstanceId -eq $a.InterfaceGuid } | Select-Object -First 1; "
+    "if ($p -and $p.PnPCapabilities -is [int] -and "
+    "($p.PnPCapabilities -band 8)) { $state = 'Disabled' } "
+    "elseif ($p) { $state = 'Default' } } catch { $state = $null } }; "
+    "[pscustomobject]@{name = $a.Name; description = $a.InterfaceDescription; "
+    "state = $state} }); ConvertTo-Json -Compress -InputObject $r")
 # A hypervisor puts its own name in the firmware strings. The CPUID
 # hypervisor bit is no use: a physical PC running Windows on top of Hyper-V
 # (virtualization-based security) sets it too.
@@ -3284,14 +3326,12 @@ class Env(object):
             "ExclusionProcess = @($p.ExclusionProcess)}")
 
     def nic_power(self):
-        """[{name, description, state}] for each physical adapter that is up."""
-        return self._powershell_json(
-            "$r = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq "
-            "'Up' } | ForEach-Object { $pm = Get-NetAdapterPowerManagement "
-            "-Name $_.Name -ErrorAction SilentlyContinue; [pscustomobject]@{"
-            "name = $_.Name; description = $_.InterfaceDescription; state = "
-            "$(if ($pm) { [string]$pm.AllowComputerToTurnOffDevice } else "
-            "{ $null })} }); ConvertTo-Json -Compress -InputObject $r")
+        """[{name, description, state}] for each physical adapter that is up.
+
+        state is Enabled, Disabled, Unsupported or Default, or null when no
+        source could read it. See NIC_POWER_SCRIPT for the sources.
+        """
+        return self._powershell_json(NIC_POWER_SCRIPT)
 
     def smb_client(self):
         """The SMB client settings PF-02 reads, as a dict, or (None, reason)."""
@@ -6657,6 +6697,16 @@ def self_test():
     check(decide_nic([("Eth", "e", "Disabled"), ("Usb", "u", "Unsupported")],
                      None)["status"] == "Pass",
           "Disabled and Unsupported on every adapter passes")
+    nic_default = decide_nic([("Eth", "e", "Disabled"), ("Dock", "d",
+                                                          "Default")], None)
+    check(nic_default["status"] == "Info" and nic_default["measured"] is False
+          and "Default" in "\n".join(nic_default["observed"]),
+          "an adapter whose class key holds no power-off override is the "
+          "driver default, which is not a reading: Info, never Pass or Warn  "
+          "<-- pinned defect")
+    check(decide_nic([("Eth", "e", "Default"), ("Wi-Fi", "w", "Enabled")],
+                     None)["status"] == "Warn",
+          "while an adapter that reads Enabled still warns beside it")
 
     check(parse_events("Access is denied.") is None,
           "a reply that is not XML is an unread log, not an empty one  "
@@ -7695,6 +7745,59 @@ def self_test():
         data, reason = getattr(live, name)()
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
+    # DL-04 through its three sources, with the provider cmdlets replaced by
+    # stand-ins that fail the way a standard user's session does. This runs
+    # the real script text.
+    nic_stubs = (
+        "$CimThrows = %s; "
+        "function Get-NetAdapter { param([switch]$Physical) "
+        "foreach ($n in 'A','B','C','D','E','F') { [pscustomobject]@{ "
+        "Name = $n; Status = 'Up'; InterfaceDescription = 'nic ' + $n; "
+        "PnPDeviceID = 'pci\\ven_' + $n.ToLower() + '&dev_1\\4&1'; "
+        "InterfaceGuid = '{' + $n + '-GUID}' } } "
+        "[pscustomobject]@{ Name = 'Z'; Status = 'Disconnected' } }; "
+        "function Get-NetAdapterPowerManagement { param($Name, $ErrorAction) "
+        "if ($Name -eq 'A') { [pscustomobject]@{ "
+        "AllowComputerToTurnOffDevice = 'Disabled' } } else { "
+        "throw 'A device attached to the system is not functioning' } }; "
+        "function Get-CimInstance { param($Namespace, $ClassName, "
+        "$ErrorAction) if ($CimThrows) { throw 'Access denied' }; "
+        "[pscustomobject]@{ InstanceName = 'PCI\\VEN_B&DEV_1\\4&1_0'; "
+        "Enable = $true }; [pscustomobject]@{ "
+        "InstanceName = 'PCI\\VEN_F&DEV_1\\4&1_0'; Enable = $false } }; "
+        "function Get-ChildItem { [CmdletBinding()] param($LiteralPath) "
+        "Write-Error 'Requested registry access is not allowed'; "
+        "'k0','k1','k2' | ForEach-Object { [pscustomobject]@{ PSPath = $_ } } "
+        "}; "
+        "function Get-ItemProperty { param($LiteralPath, $ErrorAction) "
+        "switch ($LiteralPath) { "
+        "'k0' { [pscustomobject]@{ NetCfgInstanceId = '{c-guid}'; "
+        "PnPCapabilities = 280 } } "
+        "'k1' { [pscustomobject]@{ NetCfgInstanceId = '{d-guid}'; "
+        "PnPCapabilities = 256 } } "
+        "default { [pscustomobject]@{ DriverDesc = 'x' } } } }; ")
+    nic_states = []
+    for throws in ("$false", "$true"):
+        data, reason = live._powershell_json(nic_stubs % throws
+                                             + NIC_POWER_SCRIPT)
+        nic_states.append(None if reason else
+                          dict([(r["name"], r["state"]) for r in data]))
+    if live.windows:
+        check(nic_states[0] == {"A": "Disabled", "B": "Enabled",
+                                "C": "Disabled", "D": "Default", "E": None,
+                                "F": "Disabled"},
+              "each adapter is read from the first source that answers: the "
+              "provider, then WMI matched by device id in any case, then the "
+              "class key matched by interface guid even though one of its "
+              "subkeys refuses a standard user, and a down adapter is left "
+              "out  <-- pinned defect")
+        check(nic_states[1] == {"A": "Disabled", "B": None, "C": "Disabled",
+                                "D": "Default", "E": None, "F": None},
+              "and when WMI throws, the class key still answers, and the "
+              "adapters only WMI knew are unreadable, not Pass or Warn")
+    else:
+        check(nic_states == [None, None],
+              "off Windows the DL-04 script is not run")
     check(live.events("Prostall-No-Such/Log", "*", 1)[1],
           "a log that does not exist is an error, not an empty timeline  "
           "<-- pinned defect")
