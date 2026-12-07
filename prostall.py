@@ -8490,6 +8490,17 @@ def self_test():
         check(re.search(r"\b\d+ assertions", readme) is None,
               "and it states no assertion count, which went stale twice and "
               "contradicted the tool  <-- pinned defect")
+        sections = dict((part.split("\n", 1)[0].strip(), part)
+                        for part in re.split(r"(?m)^## ", readme)[1:])
+        verified = [body for title, body in sections.items()
+                    if title.startswith("Verified on")]
+        check("The existing alternatives" in sections
+              and "Diagnostic Monitor" in sections["The existing alternatives"]
+              and verified != []
+              and all("Diagnostic Monitor" not in body for body in verified),
+              "the README keeps the comparison with other tools under its own "
+              "heading, not inside the verified-on-Pro section  "
+              "<-- pinned defect")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)

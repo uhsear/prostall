@@ -246,7 +246,9 @@ installed. Every run was read-only. `--apply` was not used.
   from `HKLM\SOFTWARE\ESRI\ArcGISPro`. It reported "ArcGIS Pro 3.8.0 is installed, build 4371."
 - **Whole run.** `python prostall.py --json` returned a record for all 32 checks. None of them
   died. Three were `Skipped` because no `--sde-server` or `--portal` was given. Three more, DL-04,
-  DL-08 and PF-17, had no answer to read in an unelevated session and said so as `Info`.
+  DL-08 and PF-17, said `Info` because each had nothing to measure. DL-04 could not read the
+  adapter power setting and PF-17 got "Must be an administrator to view exclusions" from Defender,
+  both in an unelevated session. DL-08 found no Offline Files policy value set.
 - **Pro's own Python.** Pro 3.8 ships Python 3.13. `--self-test` passed with zero failures under
   `C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe -I`. A `--json` run under
   that Python gave the same check counts as one under the system Python.
@@ -256,6 +258,8 @@ installed. Every run was read-only. `--apply` was not used.
 
 Not tested on 3.8: an elevated run, a run with `--sde-server` or `--portal`, `--apply`, and any
 other Pro release. Treat a result from those as unproven until you have run it.
+
+## The existing alternatives
 
 ArcGIS Pro ships the [Diagnostic Monitor](https://doc.esri.com/en/arcgis-pro/latest/get-started/arcgis-diagnostic-monitor.html),
 opened with Ctrl+Alt+M while Pro is open, and it is the right tool for what it does. It traces Pro
