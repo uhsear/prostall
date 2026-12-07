@@ -174,6 +174,9 @@ DNS_WARN_MS = 200
 # Five statuses, and no sixth. A check that wants to say something else is
 # saying one of these badly.
 STATUSES = ("Pass", "Warn", "Fail", "Info", "Skipped")
+# The fix text of a Pass: a healthy result must not send the reader to change
+# anything.
+NO_ACTION = "No action needed."
 
 # A verdict about the machine. Only a check that measured something may carry
 # one of these.
@@ -1315,8 +1318,9 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
     else:
         result = ("The local cache is a normal size (%s)."
                   % format_bytes(total_bytes))
+    status = "Warn" if (big or stale) else "Pass"
     return dict(
-        cid="PF-06", category="Cache", status="Warn" if (big or stale) else "Pass",
+        cid="PF-06", category="Cache", status=status,
         title=title, result=result,
         observed=[path,
                   "%s in %d files; oldest %s; %d cache file(s) older than %d days"
@@ -1329,12 +1333,15 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
                  "purge these.",
         impact="A bloated cache slows Pro's start-up and map drawing over "
                "time. It does not affect saved data.",
-        fix="With Pro closed, run prostall with --apply to move the cache "
-            "folder aside; Pro builds a fresh one on the next start. prostall "
-            "renames the folder and never deletes it, and prints the command "
-            "to undo. To stop it growing, tick \"Clear cache when the "
-            "application closes\" in Project > Options > Display.",
-        autofixable=True)
+        # Esri's Display options page names the option; the menu path to it
+        # is UNCONFIRMED in the 3.8 interface, so the text gives no path.
+        fix=("With Pro closed, run prostall with --apply to move the cache "
+             "folder aside; Pro builds a fresh one on the next start. prostall "
+             "renames the folder and never deletes it, and prints the command "
+             "to undo. To stop it growing, turn on \"Clear Cache each time "
+             "the application closes\" in Pro's Display options."
+             if status == "Warn" else NO_ACTION),
+        autofixable=(status == "Warn"))
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
@@ -1427,10 +1434,11 @@ def decide_gpu_preference(exe, value, readable=True):
                  "integrated adapter, 2 is high performance."
                  % GPU_PREFERENCE_WANTED,
         impact="" if good else "Maps draw more slowly.",
-        fix="Run prostall with --apply to set it, or set it yourself in "
-            "Settings > System > Display > Graphics. If the machine has only "
-            "one graphics card, also check the card maker's control panel.",
-        autofixable=True)
+        fix=(NO_ACTION if good else
+             "Run prostall with --apply to set it, or set it yourself in "
+             "Settings > System > Display > Graphics. If the machine has only "
+             "one graphics card, also check the card maker's control panel."),
+        autofixable=not good)
 
 
 def decide_memory(total_gb, free_gb):
@@ -1759,12 +1767,13 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         impact="Pro shows \"Creating geoprocessing cache\" at start-up and "
                "geoprocessing tools are slow to open until it finishes. This "
                "is a slow project open, not lost data.",
-        fix="With Pro closed, use the scripts in the HTML report: remove the "
-            "Python variable, switch Pro back to arcgispro-py3 (or re-clone "
-            "it under this release), then move the geoprocessing cache files "
-            "aside so Pro builds them once, cleanly. If the wait comes back at "
-            "the next start, a third-party package or add-in is the usual "
-            "cause: test with add-ins turned off, and see PF-33.",
+        fix=(NO_ACTION if status == "Pass" else
+             "With Pro closed, use the scripts in the HTML report: remove the "
+             "Python variable, switch Pro back to arcgispro-py3 (or re-clone "
+             "it under this release), then move the geoprocessing cache files "
+             "aside so Pro builds them once, cleanly. If the wait comes back "
+             "at the next start, a third-party package or add-in is the usual "
+             "cause: test with add-ins turned off, and see PF-33."),
         autofixable=False)
 
 
@@ -1791,6 +1800,7 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     sql = [d for d in drivers if "sql server" in d.lower()]
     supported = [d for d in sql if d in ODBC_SUPPORTED]
     older = [d for d in sql if d not in ODBC_SUPPORTED and d != ODBC_BUILTIN]
+    missing = not supported and sql_server_named
     problems = []
     if traces:
         problems.append("ODBC tracing is on (%s), so every database call is "
@@ -1799,7 +1809,7 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     if supported and older:
         problems.append("an older SQL Server driver (%s) is installed beside "
                         "the supported one" % ", ".join(older))
-    if not supported and sql_server_named:
+    if missing:
         problems.append("no supported SQL Server driver is installed (Pro "
                         "needs %s)" % " or ".join(ODBC_SUPPORTED))
     observed = ["SQL Server drivers: %s" % (", ".join(sql) or "<none>"),
@@ -1816,6 +1826,18 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     else:
         status = "Pass"
         result = "%s is installed and ODBC tracing is off." % supported[-1]
+    steps = []
+    if traces:
+        steps.append("Turn ODBC tracing off with the script in the HTML "
+                     "report (or in ODBC Data Sources (64-bit) > Tracing > "
+                     "Stop Tracing Now).")
+    if supported and older:
+        steps.append("Ask IT to remove an older SQL Server driver.")
+    if missing:
+        steps.append("Ask IT to install ODBC Driver 18 for SQL Server.")
+    elif status == "Info":
+        steps.append("If the geodatabase is SQL Server, ask IT to install "
+                     "ODBC Driver 18 for SQL Server.")
     return dict(
         cid="PF-31", category="Geodatabase", status=status, title=title,
         result=result, observed=observed,
@@ -1823,10 +1845,7 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
                  "beside it, and tracing off." % " or ".join(ODBC_SUPPORTED),
         impact="Each connection Pro reopens at start-up waits on the driver, "
                "so a slow driver setup is a slow project open.",
-        fix="Turn ODBC tracing off with the script in the HTML report (or in "
-            "ODBC Data Sources (64-bit) > Tracing > Stop Tracing Now). Ask IT "
-            "to remove an older SQL Server driver, or to install ODBC Driver "
-            "18 for SQL Server.",
+        fix=" ".join(steps) if steps else NO_ACTION,
         autofixable=False)
 
 
@@ -6224,6 +6243,17 @@ def self_test():
     check("never deletes" in stale_cache["fix"],
           "which renames the folder aside and prints the undo, because a "
           "diagnostic that deletes is how the last copy of something goes")
+    fresh_cache = decide_caches("p", True, 1024, 3, "s", 2.0, 0)
+    check(fresh_cache["fix"] == NO_ACTION
+          and fresh_cache["autofixable"] is False,
+          "a healthy cache gets no fix advice and no apply offer: it used to "
+          "say run with --apply while Pass  <-- pinned defect")
+    check('"Clear Cache each time the application closes"' in stale_cache["fix"]
+          and "Project > Options" not in stale_cache["fix"],
+          "and a warned cache names Esri's option label, not a menu path "
+          "nobody confirmed in the 3.8 interface  <-- pinned defect")
+    check(make_check(**decide_caches("p", False, 0, 0, "n/a", None, 0))
+          ["autofixable"] is False, "an absent cache folder offers no fix")
 
     check(decide_index(0, 0, 0, "<absent>", {})["status"] == "Info",
           "an empty index is not a finding")
@@ -6241,8 +6271,16 @@ def self_test():
     check(nogpu["autofixable"] is True, "and that one has a fix here")
     check(decide_gpu_preference("e", "GpuPreference=2;")["status"] == "Pass",
           "high performance already pinned: Pass")
+    gpu_good = decide_gpu_preference("e", "GpuPreference=2;")
+    check(gpu_good["fix"] == NO_ACTION and gpu_good["autofixable"] is False,
+          "and it gets no fix advice and no apply offer, where it used to "
+          "say run with --apply  <-- pinned defect")
     check(decide_gpu_preference("e", "GpuPreference=1;")["status"] == "Warn",
           "power saving pinned warns")
+    gpu_low = decide_gpu_preference("e", "GpuPreference=1;")
+    check(gpu_low["autofixable"] is True and "--apply" in gpu_low["fix"]
+          and "--apply" in nogpu["fix"],
+          "and both Warn cases still offer --apply")
     check(decide_gpu_preference("e", None, readable=False)["status"] == "Info",
           "but a registry that could not be read at all is Info: unreadable "
           "and absent are different answers, and only one of them is a "
@@ -6880,6 +6918,18 @@ def self_test():
     check(healthy["counts"]["Fail"] == 0, "nothing failed")
     check(healthy["counts"]["Warn"] == 0, "and nothing warned")
     check(healthy["fixable"] == [], "so no fix is offered")
+    pass_ids = [c["id"] for c in healthy["checks"] if c["status"] == "Pass"]
+    check(all([c["fix"] in ("", NO_ACTION) and c["autofixable"] is False
+               for c in healthy["checks"] if c["status"] == "Pass"]),
+          "no Pass record carries fix advice or an apply offer, only an empty "
+          "fix or \"No action needed.\"  <-- pinned defect")
+    check(not [c for c in healthy["checks"]
+               if c["status"] == "Pass" and "--apply" in c["fix"]],
+          "and none of them mentions --apply  <-- pinned defect")
+    check(all([cid in pass_ids and by_id(healthy["checks"], cid)["fix"]
+               == NO_ACTION for cid in ("PF-06", "PF-11", "PF-30", "PF-31")]),
+          "PF-06, PF-11, PF-30 and PF-31 are the Pass records that used to "
+          "carry advice, and they say so plainly")
     check(len([n for n in healthy["notes"] if n.startswith("skip [AP-02]")]) == 1,
           "the graphics fix reports itself already healthy rather than silently "
           "doing nothing")
@@ -8263,8 +8313,14 @@ def self_test():
         python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
         **kw)))
     check(gp()["status"] == "Pass", "a clean setup passes")
+    check(gp()["fix"] == NO_ACTION and gp()["autofixable"] is False,
+          "with no fix advice, where it used to tell a healthy machine to "
+          "remove a Python variable  <-- pinned defect")
     check(gp(python_vars=[("user", "PYTHONPATH", r"C:\Python27")])["status"]
           == "Warn", "a PYTHONPATH set for every program warns")
+    check("scripts in the HTML report"
+          in gp(python_vars=[("user", "PYTHONPATH", r"C:\Python27")])["fix"],
+          "and its fix is still the cleanup steps")
     check(gp(clones=[("old", "3.2")], active_env=r"C:\x\old")["status"]
           == "Warn",
           "Pro pointed at a clone from an older release warns")
@@ -8294,6 +8350,36 @@ def self_test():
     check(odbc()["status"] == "Pass",
           "Windows' own \"SQL Server\" driver beside a supported one is not "
           "a second version  <-- pinned defect")
+    check(odbc()["fix"] == NO_ACTION,
+          "and a pass has no fix advice, where it used to say to turn ODBC "
+          "tracing off while tracing was off  <-- pinned defect")
+    old_only = odbc(drivers=["SQL Server Native Client 11.0",
+                             "ODBC Driver 18 for SQL Server"])
+    check("tracing" not in old_only["fix"].lower()
+          and "remove an older" in old_only["fix"],
+          "an older driver alone is not told to turn tracing off  "
+          "<-- pinned defect")
+    traced = odbc(traces=[("user", "k")])
+    check("tracing off" in traced["fix"]
+          and "older" not in traced["fix"]
+          and "install" not in traced["fix"],
+          "tracing on alone says to turn it off and nothing about drivers")
+    both = odbc(traces=[("user", "k")],
+                drivers=["SQL Server Native Client 11.0",
+                         "ODBC Driver 18 for SQL Server"])
+    check("tracing off" in both["fix"] and "remove an older" in both["fix"],
+          "tracing and an older driver together get both steps")
+    no_driver = odbc(drivers=["SQL Server"], sql_server_named=True)
+    check("install ODBC Driver 18" in no_driver["fix"]
+          and "tracing" not in no_driver["fix"].lower(),
+          "a named SQL Server with no supported driver is told to install "
+          "one, not to turn tracing off  <-- pinned defect")
+    info_driver = odbc(drivers=["SQL Server"])
+    check(info_driver["status"] == "Info"
+          and "If the geodatabase is SQL Server" in info_driver["fix"]
+          and "tracing" not in info_driver["fix"].lower(),
+          "and with no host named the Info advice is conditional on SQL "
+          "Server  <-- pinned defect")
     check(odbc(drivers=["ODBC Driver 17 for SQL Server",
                         "ODBC Driver 18 for SQL Server"])["status"] == "Pass",
           "two supported drivers side by side pass")
