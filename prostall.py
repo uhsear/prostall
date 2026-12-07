@@ -159,12 +159,9 @@ APRX_MAX_ENTRIES = 300
 APRX_MAX_ENTRY_BYTES = 4 * 1024 ** 2
 APRX_MAX_BYTES = 32 * 1024 ** 2
 
-# Geoprocessing and database start-up. Both are this tool's allowances, not a
-# published figure. Pro writes one XML file per tool run into the history
-# folder when geoprocessing logging is on, and nothing ever prunes it. A name
-# lookup on a LAN answers in a few milliseconds; Pro looks the database host up
-# again for every connection it opens at start-up.
-GP_HISTORY_MANY = 1000
+# Database start-up. This is this tool's allowance, not a published figure. A
+# name lookup on a LAN answers in a few milliseconds; Pro looks the database
+# host up again for every connection it opens at start-up.
 DNS_WARN_MS = 200
 
 # =============================================================================
@@ -1528,7 +1525,7 @@ def decide_memory(total_gb, free_gb):
     return dict(
         cid="PF-12", category="Hardware", status=status,
         title=title, result=result,
-        observed="Total %.2f GB; free %.2f GB at the time of the check, which "
+        observed="Total %.1f GB; free %.1f GB at the time of the check, which "
                  "is a live snapshot and not a specification."
                  % (total_gb, free_gb),
         expected="At least %.0f GB for enterprise editing; %.0f GB comfortable."
@@ -1736,6 +1733,11 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     breaks the build. The last cannot be told apart from a working package by
     reading files, so it is named in the fix and not graded.
 
+    The geoprocessing history folder is listed and never graded. Pro writes
+    one XML file per tool run when logging is on, and no source ties a long
+    folder to a slow start. A report with 1260 log files, no cache file to
+    time and no other cause warned that start-up was slowed, off a count.
+
     pro_version: "3.4" or None. gp_files: [(name, size, age_days)] or None
     when the cache folder could not be read. python_vars: [(scope, name,
     value)]. active_env: the environment Pro is set to use, or None when that
@@ -1769,9 +1771,6 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     if active_stale:
         problems.append("Pro is set to use %s, an environment cloned from an "
                         "older release" % active_stale[0])
-    if history and history[1] >= GP_HISTORY_MANY:
-        problems.append("%d geoprocessing log files have built up"
-                        % history[1])
 
     observed = ["Pro release = %s" % (pro_version or "<absent>")]
     if gp_files is None:
@@ -1798,7 +1797,7 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                         % (name, ver or "<unknown>",
                            "  <older release>" if (name, ver) in stale else ""))
     if history:
-        observed.append("%s  %d log file(s), %s"
+        observed.append("%s  %d log file(s), %s  (listed, not graded)"
                         % (history[0], history[1], format_bytes(history[2])))
 
     if problems:
@@ -5682,7 +5681,7 @@ def fake_sick():
                   [("arcpy-3.2.0-py39_arcgispro_49690.json", 9000, 400, 0, False),
                    ("numpy-1.24.3-py39.json", 9000, 400, 0, False)],
               history: [("hist%04d.xml" % n, 2048, 1, 0, False)
-                        for n in range(GP_HISTORY_MANY + 200)],
+                        for n in range(1200)],
               temp: [("ArcGISProTemp12345", 0, 0, 0, True),
                      ("ArcGISProTemp67890", 0, 0, 0, True),
                      ("ArcGISProTemp24680", 0, 0, 0, True)],
@@ -6447,6 +6446,11 @@ def self_test():
     check(decide_memory(32.0, 1.0)["status"] == "Warn",
           "plenty installed but nearly none free warns")
     check(decide_memory(32.0, 12.0)["status"] == "Pass", "and a healthy box passes")
+    mem = decide_memory(32.0, 12.0)
+    check("Total 32.0 GB; free 12.0 GB" in mem["observed"]
+          and "32.0 GB of memory" in mem["result"],
+          "the Found line and the Result line print memory to one decimal  "
+          "<-- pinned defect")
     check(decide_memory(15.8, 8.0)["status"] == "Pass",
           "a 16 GB machine that reads 15.8 usable passes: the check failed it "
           "with 'this computer has 16 GB; at least 16 GB'  <-- pinned defect")
@@ -8521,9 +8525,9 @@ def self_test():
           "guess either way  <-- pinned defect")
     check(gp(clones=[("new", "3.4")], active_env="new")["status"] == "Pass",
           "a clone made under this release is fine")
-    check(gp(history=("h", GP_HISTORY_MANY - 1, 0))["status"] == "Pass"
-          and gp(history=("h", GP_HISTORY_MANY, 0))["status"] == "Warn",
-          "the log-file allowance is inclusive at its threshold")
+    check(gp(history=("h", 100000, 10 ** 9))["status"] == "Pass",
+          "a huge geoprocessing log folder is listed, not graded: the count "
+          "alone does not show a slow start  <-- pinned defect")
     check(gp(pro_version=None, gp_files=None)["status"] == "Info"
           and gp(pro_version=None, gp_files=None)["measured"] is False,
           "no Pro and no cache folder is unmeasured, not a pass")
