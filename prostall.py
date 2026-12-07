@@ -936,7 +936,7 @@ def decide_offline_files(policy_value):
             "does not change it.")
 
 
-def decide_crash(dumps, recent, wer_lines, wer_configured):
+def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
     """DL-09. Crash artefacts, and the honest reading of finding none.
 
     No dump is not health. Ending a hang with Task Manager writes no minidump
@@ -944,16 +944,25 @@ def decide_crash(dumps, recent, wer_lines, wer_configured):
     dump is absence of evidence. Reporting Pass here would be the same green
     light on a value that was never going to exist that this tool exists to
     stop, so the empty branch reports what collection is configured instead.
+
+    dumps is the list shown, and total the count found, which may be larger:
+    recent is counted over every dump, so a count taken from the shown list
+    let "recent" exceed the total.
     """
     title = "ArcGIS Pro crash files"
+    if total is None:
+        total = len(dumps)
     if dumps:
         return dict(
             cid="DL-09", category="ArcGISPro", dataloss=True,
             status="Warn" if recent else "Info",
             title=title,
             result="Found %d crash file(s) from ArcGIS Pro, %d from the last "
-                   "%d days." % (len(dumps), recent, CRASH_RECENT_DAYS),
-            observed=dumps,
+                   "%d days." % (total, recent, CRASH_RECENT_DAYS),
+            observed=(list(dumps) if total <= len(dumps) else
+                      list(dumps) + ["%d more not listed (the newest %d are "
+                                     "shown)" % (total - len(dumps),
+                                                 len(dumps))]),
             expected="No recent ArcGIS Pro dump. A dump timestamped inside an "
                      "editing window is the moment the session died.",
             impact="Each crash file marks the moment Pro crashed. Compare the "
@@ -978,6 +987,25 @@ def decide_crash(dumps, recent, wer_lines, wer_configured):
              "machine-wide setting, so prostall does not change it."))
 
 
+def tcp_failure_kind(error):
+    """Name why a TCP connect failed, from the error text of Env.tcp.
+
+    "refused", "timeout", "unreachable", "dns" or "other". A refusal returns
+    in a few milliseconds and points at the port or a firewall. A timeout
+    points at the path to the host. They go to different teams, so the report
+    must not word one as the other.
+    """
+    text = (error or "").lower()
+    for kind, words in (("refused", ("10061", "refused", "errno 111")),
+                        ("timeout", ("10060", "timed out", "no answer")),
+                        ("unreachable", ("10051", "10065", "unreachable")),
+                        ("dns", ("11001", "getaddrinfo", "did not resolve",
+                                 "name or service"))):
+        if [w for w in words if w in text]:
+            return kind
+    return "other"
+
+
 def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
                dataloss=False, flag="--sde-server"):
     """DL-10 and PF-19. One bounded TCP connect, reported honestly.
@@ -999,7 +1027,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
             fix="To test it, run prostall again with %s <server name>."
                 % flag)
     opened, elapsed, error = probe
-    if opened is None:
+    kind = tcp_failure_kind(error)
+    if opened is None or (opened is False and kind == "dns"):
         return dict(
             cid=cid, category=category, dataloss=dataloss, status="Info",
             measured=False, title=title,
@@ -1014,8 +1043,20 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
         host, port, opened, elapsed, (" (%s)" % error) if error else "")
     if not opened:
         status = "Fail"
-        result = ("%s did not answer on port %d within %d ms."
-                  % (host, port, elapsed))
+        if kind == "refused":
+            result = ("%s refused the connection on port %d after %d ms. The "
+                      "host was reached, but nothing accepts connections on "
+                      "that port, or a firewall rejected it."
+                      % (host, port, elapsed))
+        elif kind == "unreachable":
+            result = ("%s could not be reached on port %d: the network has "
+                      "no route to it (%d ms)." % (host, port, elapsed))
+        elif kind == "timeout":
+            result = ("%s did not answer on port %d within %d ms."
+                      % (host, port, elapsed))
+        else:
+            result = ("%s did not accept a connection on port %d after %d ms."
+                      % (host, port, elapsed))
     elif elapsed > warn_ms:
         status = "Warn"
         result = ("%s answered, but slowly: %d ms (should be under %d ms)."
@@ -1068,8 +1109,12 @@ def decide_sde_files(paths, index_copies):
                            % index_copies)
         if risky:
             reasons.append("%d are stored off this computer" % len(risky))
-        result = ("Found %d connection files, more than needed: %s."
-                  % (len(paths), " and ".join(reasons)))
+        if index_copies >= INDEX_MANY_CONNECTIONS:
+            result = ("Found %d connection files, more than needed: %s."
+                      % (len(paths), " and ".join(reasons)))
+        else:
+            result = ("Found %d connection file(s); %d stored off this "
+                      "computer." % (len(paths), len(risky)))
     else:
         result = "Found %d connection file(s)." % len(paths)
     return dict(
@@ -1518,13 +1563,19 @@ def decide_disk(volumes):
         pct = (100.0 * free / total) if total else 0.0
         lines.append("%s %.2f GB free of %.2f GB (%.1f%%)"
                      % (name, free_gb, total_gb, pct))
-        if free_gb < MIN_FREE_DISK_GB or pct < MIN_FREE_DISK_PCT:
-            low.append("%s has %.1f GB free" % (name.rstrip("\\"), free_gb))
+        floors = []
+        if free_gb < MIN_FREE_DISK_GB:
+            floors.append("%.0f GB" % MIN_FREE_DISK_GB)
+        if pct < MIN_FREE_DISK_PCT:
+            floors.append("%.0f%%" % MIN_FREE_DISK_PCT)
+        if floors:
+            low.append("%s has %.1f GB free, %.1f%% of the drive (at least %s "
+                       "is recommended)" % (name.rstrip("\\"), free_gb, pct,
+                                            " and ".join(floors)))
     return dict(
         cid="PF-13", category="Hardware", status="Warn" if low else "Pass",
         title=title,
-        result=("Low disk space: %s (at least %.0f GB is recommended)."
-                % ("; ".join(low), MIN_FREE_DISK_GB) if low else
+        result=("Low disk space: %s." % "; ".join(low) if low else
                 "Enough free disk space on every drive checked."),
         observed=lines,
         expected="At least %.0f GB and %.0f%% free on the volume holding the "
@@ -3357,7 +3408,8 @@ def probe_crash(env, facts):
              "LocalDumps for ArcGISPro.exe: DumpFolder = %s; DumpType = %s"
              % ("<absent>" if pro is None else pro,
                 "<absent>" if kind is None else kind)]
-    return decide_crash(dumps[:20], recent, lines, bool(glob or pro))
+    return decide_crash(dumps[:20], recent, lines, bool(glob or pro),
+                        len(dumps))
 
 
 def probe_sde_reach(env, facts, opts):
@@ -6180,6 +6232,28 @@ def self_test():
           "an old dump is history")
     check(decide_crash(["a dump"], 1, [], True)["status"] == "Warn",
           "a recent one warns")
+    many_dumps = decide_crash(["d%d" % n for n in range(20)], 35, [], True, 40)
+    check("Found 40 crash file(s)" in many_dumps["result"]
+          and "35 from the last" in many_dumps["result"],
+          "the count in the result is the full count, so the recent count "
+          "never exceeds it: it printed 'Found 20 crash file(s), 35 from the "
+          "last 45 days'  <-- pinned defect")
+    check(many_dumps["observed"][-1].startswith("20 more not listed")
+          and len(many_dumps["observed"]) == 21,
+          "and the list says how many more are not listed")
+    check(decide_crash(["a", "b"], 1, [], True)["observed"] == ["a", "b"],
+          "with nothing cut off, the list is the dumps alone")
+    crash_root = r"C:\Users\editor\AppData\Local\ESRI\ErrorReports"
+    crash_run = probe_crash(
+        FakeEnv(envvars={"LOCALAPPDATA": r"C:\Users\editor\AppData\Local"},
+                tree={crash_root: [("ArcGISPro%d.dmp" % n, 2048, n + 1, 0,
+                                    False) for n in range(25)]}), {})
+    check("Found 25 crash file(s)" in crash_run["result"]
+          and "25 from the last" in crash_run["result"]
+          and crash_run["observed"][-1].startswith("5 more not listed"),
+          "twenty-five recent dumps found by the probe: the result counts all "
+          "twenty-five, lists twenty and says five more are not listed  "
+          "<-- pinned defect")
 
     skipped = decide_tcp("T-1", "Network", "t", None, 1433, None, 250, "i", "f")
     check(skipped["status"] == "Skipped",
@@ -6194,6 +6268,41 @@ def self_test():
     check(closed["status"] == "Fail", "a closed port fails")
     check("no answer within 4000 ms" in closed["observed"],
           "and the reason is in the report, not only in the verdict")
+    check("did not answer on port 1433 within 4000 ms" in closed["result"],
+          "a timeout says the host did not answer within the time")
+
+    def tcp_result(error, elapsed=5):
+        return decide_tcp("T-1", "Network", "t", "h", 1433,
+                          (False, elapsed, error), 250, "i", "f")
+
+    refusal = tcp_result("[WinError 10061] No connection could be made "
+                         "because the target machine actively refused it")
+    check(refusal["status"] == "Fail" and "refused" in refusal["result"]
+          and "did not answer" not in refusal["result"]
+          and "within 5 ms" not in refusal["result"],
+          "a refused connection says refused and not 'did not answer within "
+          "5 ms': a refusal and a timeout go to different teams  "
+          "<-- pinned defect")
+    check("refused" in tcp_result("[Errno 111] Connection refused")["result"],
+          "the refusal is recognised from the Linux text too")
+    check("did not answer" in tcp_result("timed out", 5000)["result"]
+          and "did not answer" in tcp_result("[WinError 10060] A connection "
+                                             "attempt failed")["result"],
+          "a timeout is recognised from both of its texts")
+    check("no route" in tcp_result("[WinError 10065] A socket operation was "
+                                   "attempted to an unreachable host")["result"],
+          "an unreachable host says there is no route")
+    other = tcp_result("something odd", 7)
+    check(other["status"] == "Fail" and "did not accept" in other["result"]
+          and "did not answer" not in other["result"],
+          "an unrecognised error claims neither a timeout nor a refusal")
+    check(tcp_result(None)["status"] == "Fail",
+          "and a failure with no error text at all still fails")
+    lookup = tcp_result("[Errno 11001] getaddrinfo failed")
+    check(lookup["status"] == "Info" and lookup["measured"] is False,
+          "a lookup failure that surfaces as a connect error is Info and "
+          "unmeasured, never a Fail on a server nobody reached  "
+          "<-- pinned defect")
     fast_db = probe_sde_reach(FakeEnv(tcp_map={"db": (True, 200, None)}), {},
                               opts_with(sde_server="db"))
     slow_db = probe_sde_reach(FakeEnv(tcp_map={"db": (True, 300, None)}), {},
@@ -6223,6 +6332,14 @@ def self_test():
           "a connection file on a share warns")
     check(decide_sde_files([(r"C:\c.sde", "LOCAL")], 12)["status"] == "Warn",
           "and so does a search index caching a dozen copies of them")
+    off_box = decide_sde_files([(r"\\s\c.sde", "NETWORK")], 0)
+    check("more than needed" not in off_box["result"]
+          and "1 stored off this computer" in off_box["result"],
+          "one connection file on a share is not 'more than needed': the "
+          "problem is where it is stored  <-- pinned defect")
+    check("more than needed" in decide_sde_files([(r"C:\c.sde", "LOCAL")],
+                                                 12)["result"],
+          "twelve index copies are")
     check("never open or copy" in decide_sde_files([(r"C:\c.sde", "LOCAL")],
                                                    12)["fix"].lower(),
           "the fix says never to open a connection file, because they carry "
@@ -6369,6 +6486,18 @@ def self_test():
     check(decide_disk([("C:\\", 200 * 1024 ** 3,
                         40 * 1024 ** 3)])["status"] == "Pass",
           "forty gigabytes and twenty percent clears both and passes")
+    pct_only = decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3)])
+    check("10%" in pct_only["result"] and "20 GB" not in pct_only["result"],
+          "fifty of a thousand gigabytes names the ten percent floor that "
+          "fired and not the twenty gigabyte floor it cleared: the result "
+          "read '50.0 GB free (at least 20 GB is recommended)'  "
+          "<-- pinned defect")
+    gb_only = decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3)])
+    check("20 GB" in gb_only["result"] and "10%" not in gb_only["result"],
+          "ten of forty names the twenty gigabyte floor alone")
+    both_floors = decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3)])
+    check("20 GB and 10%" in both_floors["result"],
+          "and five of five hundred names both floors")
 
     check(decide_power_plan(None, None)["status"] == "Info",
           "an unparsable power scheme is undetermined")
