@@ -228,6 +228,12 @@ REPORT_VERSION = 2
 # reports every exclusion missing on a machine that may have them all.
 DEFENDER_SENTINEL = re.compile(r"^\s*N/A\s*:|must be an administrator",
                                re.IGNORECASE)
+# The sentinel above is English, and whether Defender localizes it is
+# UNCONFIRMED. A real exclusion path starts with a drive (? is a wildcard
+# drive), a UNC or extended prefix, a variable or a wildcard. Anything else in
+# a non-empty ExclusionPath list is not a path and is read as unreadable too.
+# Never applied to ExclusionProcess, which holds bare names like ArcGISPro.exe.
+DEFENDER_PATH_SHAPE = re.compile(r"^(?:[A-Za-z?]:\\|\\\\|%|\*)")
 
 # Defender expands variables in an exclusion as LocalSystem, not as the user.
 # These five resolve under the system profile, so an exclusion written with
@@ -2370,18 +2376,26 @@ def decide_defender(prefs, error, base_paths, pro_exe, system_env):
     procs = [p for p in as_list(prefs.get("ExclusionProcess")) if p]
     lines = ["DisableRealtimeMonitoring = %s"
              % prefs.get("DisableRealtimeMonitoring")]
+    if prefs.get("HideExclusionsFromLocalUsers") is not None:
+        # Observed only. Older platforms do not report it, and its
+        # documentation is UNCONFIRMED, so it decides nothing.
+        lines.append("HideExclusionsFromLocalUsers = %s"
+                     % prefs.get("HideExclusionsFromLocalUsers"))
     baseline = (["path     %s" % p for p in base_paths]
                 + ["process  %s" % pro_exe])
-    if [p for p in paths + procs if DEFENDER_SENTINEL.search("%s" % p)]:
+    shown = [p for p in paths + procs if DEFENDER_SENTINEL.search("%s" % p)]
+    shown += [p for p in paths if p not in shown
+              and not DEFENDER_PATH_SHAPE.match("%s" % p)]
+    if shown:
         return dict(
             cid="PF-17", category="Security", status="Info", measured=False,
             title=title,
             result="Could not check: Defender only shows its exclusions to "
                    "an administrator.",
-            observed=lines + ["Defender put \"N/A: Must be an administrator "
-                              "to view exclusions\" where each list should "
+            observed=lines + ["Defender put \"%s\" where each list should "
                               "be, so what is excluded could not be "
-                              "determined. Baseline that would be checked:"]
+                              "determined. Baseline that would be checked:"
+                              % shown[0][:120]]
                      + ["  " + b for b in baseline],
             expected="A read that returns the real lists.",
             impact="This does not mean the exclusions are missing.",
@@ -3065,6 +3079,7 @@ class Env(object):
             "$p = Get-MpPreference; ConvertTo-Json -Compress -InputObject "
             "@{DisableRealtimeMonitoring = $p.DisableRealtimeMonitoring; "
             "HideExclusionsFromLocalAdmins = $p.HideExclusionsFromLocalAdmins; "
+            "HideExclusionsFromLocalUsers = $p.HideExclusionsFromLocalUsers; "
             "ExclusionPath = @($p.ExclusionPath); "
             "ExclusionProcess = @($p.ExclusionProcess)}")
 
@@ -3689,6 +3704,13 @@ def defender_system_env(env):
         value = env.getenv(name)
         if value:
             out[name.upper()] = value
+    # A 32-bit Python sees ProgramFiles as the x86 folder. LocalSystem's
+    # Defender expands %ProgramFiles% to the 64-bit one, which these name.
+    for src, dst in (("ProgramW6432", "PROGRAMFILES"),
+                     ("CommonProgramW6432", "COMMONPROGRAMFILES")):
+        value = env.getenv(src)
+        if value:
+            out[dst] = value
     for name, tail in LOCALSYSTEM_PROFILE_VARS.items():
         out[name] = ntpath.join(root, tail)
     return out
@@ -4519,8 +4541,9 @@ def _check_scripts(check):
                 "    $pro = (Get-ItemProperty -LiteralPath "
                 "'HKLM:\\SOFTWARE\\ESRI\\ArcGISPro' -ErrorAction "
                 "SilentlyContinue).InstallDir\n"
-                "    if (-not $pro) { $pro = Join-Path $env:ProgramFiles "
-                "'ArcGIS\\Pro' }\n"
+                "    if (-not $pro) { $pf = $env:ProgramW6432; "
+                "if (-not $pf) { $pf = $env:ProgramFiles }; "
+                "$pro = Join-Path $pf 'ArcGIS\\Pro' }\n"
                 "    $swap = Join-Path $pro 'bin\\Python\\Scripts\\proswap.bat'\n"
                 "    if (-not (Test-Path -LiteralPath $swap)) {\n"
                 "        Write-Warning \"proswap.bat is not at $swap.\"; return\n"
@@ -6561,6 +6584,86 @@ def self_test():
                                 "ExclusionProcess": entries}, None, base, exe,
                                sysenv)["status"]
 
+    def path_status(entries, procs=("ArcGISPro.exe",)):
+        return decide_defender({"ExclusionPath": entries,
+                                "ExclusionProcess": list(procs)}, None, base,
+                               exe, sysenv)
+
+    localized = path_status(["N/V: Sie muessen Administrator sein"])
+    check(localized["status"] == "Info" and localized["measured"] is False
+          and "NOT EXCLUDED" not in _join(localized["observed"]),
+          "a localized non-admin text in the path list is unreadable, not a "
+          "folder to compare  <-- pinned defect")
+    check("N/V: Sie muessen" in _join(localized["observed"]),
+          "and the observed text quotes what Defender really returned")
+    check(path_status(["N/V: Sie muessen Administrator sein"] + base
+                      )["status"] == "Info",
+          "one entry that is not a path makes the whole list unreadable")
+    for readable in (r"C:\Program Files\ArcGIS", r"%ProgramFiles%\ArcGIS",
+                     r"\\fs01\gis", r"*\ESRI", r"?:\ESRI",
+                     r"\\?\C:\ESRI", r"c:\esri",
+                     base[0] + "\\", base[0] + r"\:{ScanTrigger:OnDemand}"):
+        check(DEFENDER_PATH_SHAPE.match(readable)
+              and path_status([readable])["status"] == "Warn",
+              "an exclusion path of the shape %s is read as a path, not as "
+              "the unreadable sentinel" % readable[:3])
+    check(path_status([base[0] + "\\", base[1] + "\\", base[2] + "\\"]
+                      )["status"] == "Pass",
+          "paths with a trailing backslash cover the baseline and pass")
+    check(path_status([], ["ArcGISPro.exe"])["status"] == "Warn"
+          and path_status([], ["ArcGISPro.exe"]).get("measured") is not False,
+          "an empty path list is never read as unreadable, only the hide "
+          "policy says that")
+    check(path_status(base, ["ArcGISPro.exe", "tool.exe"])["status"] == "Pass",
+          "bare names in the process list never trip the path shape test")
+    check(path_status(base, ["N/A: Must be an administrator"])["status"]
+          == "Info",
+          "the English sentinel in the process list still counts")
+    hide_users = decide_defender(
+        {"HideExclusionsFromLocalUsers": True, "ExclusionPath": base,
+         "ExclusionProcess": ["ArcGISPro.exe"]}, None, base, exe, sysenv)
+    check("HideExclusionsFromLocalUsers = True" in _join(
+              hide_users["observed"]) and hide_users["status"] == "Pass",
+          "the hide-from-users policy is shown and decides nothing")
+    check("HideExclusionsFromLocalUsers" not in _join(
+              path_status(base)["observed"]),
+          "an older platform that does not report it adds no line")
+
+    class ScriptProbe(Env):
+        script = ""
+
+        def _powershell_json(self, script):
+            self.script = script
+            return {}, None
+
+    asked = ScriptProbe()
+    asked.defender_preferences()
+    check("HideExclusionsFromLocalUsers = $p.HideExclusionsFromLocalUsers"
+          in asked.script,
+          "the Defender read asks for the hide-from-users setting")
+    wow = defender_system_env(FakeEnv(envvars={
+        "SystemRoot": r"C:\Windows", "ProgramFiles": r"C:\Program Files (x86)",
+        "ProgramW6432": r"C:\Program Files",
+        "CommonProgramFiles": r"C:\Program Files (x86)\Common Files",
+        "CommonProgramW6432": r"C:\Program Files\Common Files"}))
+    check(decide_defender({"ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
+                                             base[1], base[2]],
+                           "ExclusionProcess": ["ArcGISPro.exe"]},
+                          None, base, exe, wow)["status"] == "Pass",
+          "under a 32-bit Python %ProgramFiles% is the 64-bit folder, as "
+          "Defender expands it  <-- pinned defect")
+    check(wow["COMMONPROGRAMFILES"] == r"C:\Program Files\Common Files",
+          "and so is the common files folder")
+    x86_only = defender_system_env(FakeEnv(envvars={
+        "SystemRoot": r"C:\Windows", "ProgramFiles": r"C:\Program Files"}))
+    check(x86_only["PROGRAMFILES"] == r"C:\Program Files"
+          and "COMMONPROGRAMFILES" not in x86_only,
+          "with no ProgramW6432, a 64-bit run, the variables are as read")
+    check(defender_system_env(FakeEnv(envvars={
+        "ProgramFiles": r"C:\Program Files (x86)", "ProgramW6432": ""}
+        ))["PROGRAMFILES"] == r"C:\Program Files (x86)",
+          "an empty ProgramW6432 does not replace ProgramFiles")
+
     check(procs_of(["arcgispro.EXE"]) == "Pass",
           "a process excluded by image name covers Pro wherever it runs")
     check(procs_of([exe]) == "Pass", "and by its full path")
@@ -8249,6 +8352,14 @@ def self_test():
           and "Turn off ODBC tracing" not in healthy_html,
           "a step for a new check carries its own scripts, and only on the "
           "machine that needs them")
+    switch_back = [code for c in sick_doc["checks"]
+                   for t, w, code in cleanup_scripts(c)
+                   if t.startswith("Switch Pro back")]
+    check(len(switch_back) == 1 and "$env:ProgramW6432" in switch_back[0]
+          and switch_back[0].index("$env:ProgramW6432")
+          < switch_back[0].index("$env:ProgramFiles"),
+          "the Pro folder a script falls back to is the 64-bit Program Files "
+          "when the shell is 32-bit  <-- pinned defect")
 
     # --------------------------------- geoprocessing and database start-up
     print("-" * 70)
