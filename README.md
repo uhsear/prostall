@@ -139,7 +139,7 @@ PASS  a file that is not a dump is not counted as one, because a Windows name fi
 PASS  a project folder the walk could not open is reported as unreadable rather than as clean: a scan that returns nothing for a folder it could not read says the tree is fine when it has no idea  <-- pinned defect
 PASS  and every per-user fix is refused under that profile, even with --apply, rather than reporting success and changing nothing for the editor  <-- pinned defect
 PASS  nothing is promoted to the act-first list off an unread machine  <-- pinned defect
-PASS  exactly three checks can still answer on a machine that reads back nothing: who is running the tool, whether Pro is open, and a graphics preference whose absence IS the finding. Every other check reports Info or Skipped rather than a verdict  <-- pinned defect
+PASS  exactly two checks can still answer on a machine that reads back nothing: who is running the tool and whether Pro is open. The graphics preference is Info with no Pro to set it for. Every other check reports Info or Skipped rather than a verdict  <-- pinned defect
 PASS  the cache folder is renamed aside, never deleted  <-- pinned defect
 PASS  when there was a previous value, the undo restores that value rather than deleting the setting  <-- pinned defect
 ...
