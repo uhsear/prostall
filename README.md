@@ -343,7 +343,7 @@ silent edit loss outranks every performance finding.
 
 | Id | What it measures |
 |---|---|
-| DL-00 | Whether the tool is running as the account that actually edits. If another profile carries the Pro data, every per-user result below is invalid. |
+| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
 | DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
@@ -433,7 +433,9 @@ recovery lead for the lost work into the performance section and out of the act-
 - **DL-10, PF-19 and DL-12, a name or a list nobody could read.** A host name that does not resolve
   is `Info` and unmeasured. It is not `Fail`, because nothing reached the server, and it does not
   reach the act-first list. A refused or timed-out connect to a name that did resolve still fails.
-  A `tasklist` that fails is `Info`, never an empty list that reads as a closed Pro.
+  A `tasklist` that fails is `Info`, never an empty list that reads as a closed Pro. Only Pro in the
+  running session counts, so another editor's Pro on a terminal server does not block this one. The
+  rows are read as CSV by column, so a localized Windows does not change the answer.
 
 Three checks were deleted rather than rewritten. Two read a geodatabase the workstation cannot see,
 and the third read an attribute rule definition that lives on the server. All three printed
@@ -493,8 +495,11 @@ command that undoes them.
 
 Four gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
 `Fail` (an `Info` check is refused as not determined, never called healthy), and a per-user fix is
-refused when the session check failed. AP-01 also needs DL-12 to be a `Pass`: Pro running, or a
-process list nobody could read, refuses it. That last one matters on a
+refused unless the session check (DL-00) is a `Pass`. A `Fail`, an `Info`, a `Skipped` or a DL-00
+turned off in `CHECKS_ENABLED` all refuse it. AP-01 also needs DL-12 to be a `Pass`: Pro running, or a
+process list nobody could read, refuses it. AP-01 asks again for the process list right before the
+rename, because the checks between DL-12 and the fix take time, and refuses if Pro has opened or
+the list cannot be read. The session gate matters on a
 remoted-in support session, where the per-user fix would write into the support account's hive and
 report success while changing nothing for the editor.
 
