@@ -20,9 +20,11 @@ this fills, from the outside, before the case is opened.
 Check by default. A plain run reads and prints. --apply is the only path that
 changes machine state, every applied change prints its own undo, and nothing
 here deletes anything. The network probes are opt-in: without --sde-server and
---portal no host is contacted. The one exception is a project folder that
-already lives on a share: reading it crosses the network, as Pro does when it
-opens the project, and PF-03 times one listing of it.
+--portal no host is contacted. With --portal, PF-40 also contacts the hosts
+the portal's certificate names for revocation, and PF-35 fetches a PAC script.
+The one exception is a project folder that already lives on a share: reading
+it crosses the network, as Pro does when it opens the project, and PF-03
+times one listing of it.
 
     python prostall.py --self-test
     python prostall.py
@@ -44,6 +46,7 @@ import ntpath
 import os
 import re
 import socket
+import struct
 import sys
 import textwrap
 import time
@@ -92,6 +95,8 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-35": True,   # Proxy, PAC and auto-detect settings
+    "PF-40": True,   # Certificate revocation servers for the portal
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -166,6 +171,18 @@ APRX_MAX_BYTES = 32 * 1024 ** 2
 # again for every connection it opens at start-up.
 GP_HISTORY_MANY = 1000
 DNS_WARN_MS = 200
+
+# Proxy, certificate revocation and name-search checks (PF-35, PF-40, PF-32).
+# These figures are this tool's allowances, not published ones. Windows
+# honours only the first 50 DNS suffixes (a 2016 code review, UNCONFIRMED for
+# current builds).
+PAC_WARN_MS = 1000              # a PAC script this slow is worth naming
+PAC_MAX_BYTES = 1024 ** 2       # the most of a PAC script that is read
+REVOCATION_HOSTS_MAX = 6        # revocation hosts probed, one connect each
+DNS_SUFFIX_MANY = 10
+DNS_SUFFIX_LIMIT = 50
+DNS_1014_MANY = 10              # event 1014 in the window, with no host named
+DNS_1014_DAYS = 7
 
 # =============================================================================
 # THE STATUS CONTRACT. This is the whole point of the tool.
@@ -279,6 +296,19 @@ ADDIN_FOLDER_KEYS = (
     ("user", PRO_USER_KEY + r"\Settings\Add-In Folders"),
     ("machine", PRO_REG_KEY + r"\Settings\Add-In Folders"),
 )
+
+# Windows' proxy settings. The Connections blob holds the flags WinINet reads.
+# ProxySettingsPerUser = 0 in the policy key moves every setting to HKLM.
+INTERNET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+PROXY_POLICY_KEY = (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion"
+                    r"\Internet Settings")
+PROXY_FLAG_NAMES = ((0x02, "manual proxy"), (0x04, "PAC script"),
+                    (0x08, "auto-detect"))
+
+# Where the DNS suffix search list lives. A Group Policy list wins over the
+# Tcpip one (UNCONFIRMED in the sources this was written from).
+DNS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"
+TCPIP_PARAMETERS_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
 
 
 class UnmeasuredFinding(ValueError):
@@ -975,14 +1005,15 @@ def decide_crash(dumps, recent, wer_lines, wer_configured):
 
 
 def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
-               dataloss=False, flag="--sde-server"):
+               dataloss=False, flag="--sde-server", note=""):
     """DL-10 and PF-19. One bounded TCP connect, reported honestly.
 
     probe: None when no host was given, else (open, elapsed_ms, error). open
     is None when the host name did not resolve.
 
     Connect only. No credential is read, sent or stored, and nothing is written
-    to the socket after the handshake.
+    to the socket after the handshake. The connect is direct: it does not use
+    the Windows proxy or PAC script, so note says so where that matters.
     """
     if not host:
         return dict(
@@ -1024,7 +1055,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
         cid=cid, category=category, dataloss=dataloss, status=status,
         title=title, result=result, observed=observed,
         expected="A TCP connect well inside %d ms. Connect only: no "
-                 "credential is used." % warn_ms,
+                 "credential is used.%s" % (warn_ms,
+                                            (" " + note) if note else ""),
         impact=impact, fix=fix)
 
 
@@ -1830,15 +1862,120 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
         autofixable=False)
 
 
-def decide_dns(host, lookup):
-    """PF-32. How long the database server's name takes to resolve.
+def parse_search_list(text):
+    """The DNS suffixes in a comma-separated SearchList value, blanks dropped."""
+    return [part.strip() for part in ("%s" % (text or "")).split(",")
+            if part.strip()]
 
-    DL-10 times the name lookup and the connect together. A lookup that is
-    slow on its own is a DNS or VPN problem, and Pro repeats it for every
-    connection it opens, so it is split out here.
 
-    lookup: None when no host was given, else (addresses, elapsed_ms, error).
+def dns_query_names(text):
+    """The QueryName of each event in a wevtutil answer, or None if not XML.
+
+    An event that carries no QueryName still counts, as an empty name, so the
+    total stays the number of events.
     """
+    from xml.etree import ElementTree
+
+    try:
+        root = ElementTree.fromstring(text or "")
+    except ElementTree.ParseError:
+        return None
+    names = []
+    for node in root.iter(EVENT_NS + "Event"):
+        name = ""
+        for data in node.iter(EVENT_NS + "Data"):
+            if data.get("Name") == "QueryName":
+                name = (data.text or "").strip()
+                break
+        names.append(name)
+    return names
+
+
+def dns_context(host, suffixes, dns_names, event_error):
+    """PF-32. (observed lines, trigger sentences) for the search list and the
+    DNS Client 1014 events.
+
+    suffixes is None when the registry could not be read. dns_names is None
+    when the System log could not be read, and then event_error says why: an
+    unread log is never counted as zero events.
+    """
+    lines = []
+    triggers = []
+    if suffixes is not None:
+        lines.append("DNS suffix search list: %d entries in the registry. "
+                     "This is a lower bound: per-adapter lists, the primary "
+                     "suffix and devolution add more." % len(suffixes))
+        if len(suffixes) > DNS_SUFFIX_LIMIT:
+            lines.append("Only the first %d are used, so later ones are never "
+                         "tried." % DNS_SUFFIX_LIMIT)
+        if len(suffixes) > DNS_SUFFIX_MANY and (not host or "." not in host):
+            triggers.append("The search list holds %d DNS suffixes, and a "
+                            "short name is tried against them in order."
+                            % len(suffixes))
+    if dns_names is None:
+        if event_error:
+            lines.append("DNS Client event 1014 in the last %d days: unread "
+                         "(%s)." % (DNS_1014_DAYS, event_error))
+        return lines, triggers
+    total = len(dns_names)
+    shown = ("at least %d" % total) if total >= EVENT_MAX else "%d" % total
+    meaning = ("DNS Client event 1014, a name lookup that timed out "
+               "(meaning UNCONFIRMED by a Microsoft page)")
+    if host:
+        want = host.lower().rstrip(".")
+        mine = len([n for n in dns_names
+                    if n.lower().rstrip(".") == want
+                    or n.lower().startswith(want + ".")])
+        lines.append("%s, in the last %d days: %s in total, %d for %s."
+                     % (meaning, DNS_1014_DAYS, shown, mine, host))
+        if mine:
+            triggers.append("Windows logged %d timed-out lookups for %s in "
+                            "the last %d days." % (mine, host, DNS_1014_DAYS))
+    else:
+        lines.append("%s, in the last %d days: %s." % (meaning, DNS_1014_DAYS,
+                                                       shown))
+        if total > DNS_1014_MANY:
+            triggers.append("Windows logged %s timed-out name lookups in the "
+                            "last %d days, for various names."
+                            % (shown, DNS_1014_DAYS))
+    return lines, triggers
+
+
+def decide_dns(host, lookup, suffixes=None, dns_names=None, event_error=None):
+    """PF-32. How long the database server's name takes to resolve, and what
+    else slows a name lookup on this machine.
+
+    The lookup time is judged only for a given host. The DNS suffix search
+    list and the DNS Client 1014 events add context to it. With no host they
+    decide nothing unless one of them is past its allowance, and then the
+    record is Info. A 1014 event counts toward a host only when its QueryName
+    is that host or a name under it: one on any machine names unrelated sites.
+    """
+    record = _dns_lookup_record(host, lookup)
+    lines, triggers = dns_context(host, suffixes, dns_names, event_error)
+    if not host:
+        if not triggers:
+            return record
+        return dict(
+            cid="PF-32", category="Network", status="Info",
+            title=record["title"], result=" ".join(triggers), observed=lines,
+            expected="A short search list and no timed-out lookups.",
+            fix="Give these results to the network team. A long DNS suffix "
+                "list or lookups that time out slow every connection to a "
+                "short server name.")
+    record["observed"] = [record["observed"]] + lines
+    if triggers and record["status"] == "Pass":
+        record.update(
+            status="Info", result=record["result"] + " " + " ".join(triggers),
+            fix="Give these results to the network team. Connecting by the "
+                "server's full name (server.domain) avoids the suffix list.")
+    elif triggers and record["status"] == "Warn":
+        record["result"] += " " + " ".join(triggers)
+    return record
+
+
+def _dns_lookup_record(host, lookup):
+    """The PF-32 record for the lookup time alone."""
     title = "Name lookup for the database server"
     if not host:
         return dict(
@@ -1879,6 +2016,291 @@ def decide_dns(host, lookup):
         result="%s was found in %d ms." % (host, elapsed),
         observed=observed,
         expected="A lookup well inside %d ms." % DNS_WARN_MS)
+
+
+def parse_connection_settings(blob):
+    """PF-35. The proxy settings in a DefaultConnectionSettings value, or None.
+
+    Layout, from Microsoft's reference source for the .NET proxy reader: a
+    DWORD struct size (60 or more), a DWORD counter that is ignored, a DWORD of
+    flags, then the proxy, the bypass list and the PAC address. Each string is
+    a 4-byte length and that many UTF-8 bytes. A length of zero or less is a
+    null string and uses only its 4 length bytes. A length past the end of the
+    blob is clamped to what is left.
+
+    Returns None for a value too short to hold the flags, or a struct size
+    under 60. .NET reads the second as "auto-detect on"; this tool does not,
+    because that would claim a measurement nobody made.
+    """
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) < 12:
+        return None
+    blob = bytes(blob)
+    if struct.unpack_from("<I", blob, 0)[0] < 60:
+        return None
+    flags = struct.unpack_from("<I", blob, 8)[0]
+    strings = []
+    offset = 12
+    for _ in range(3):
+        length = 0
+        if offset + 4 <= len(blob):
+            length = struct.unpack_from("<i", blob, offset)[0]
+            offset += 4
+        length = max(min(length, len(blob) - offset), 0)
+        strings.append(blob[offset:offset + length].decode("utf-8", "replace"))
+        offset += length
+    return dict(flags=flags, proxy=strings[0], bypass=strings[1],
+                pac=strings[2])
+
+
+def bypass_covers(bypass, host):
+    """Whether a proxy bypass list names this host. Not authoritative.
+
+    Entries are separated by ";". "<local>" means a name with no dot, and a
+    "*" matches any text. Scheme and port parts of an entry are not read.
+    """
+    host = (host or "").lower()
+    for entry in ("%s" % (bypass or "")).lower().split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if entry == "<local>":
+            if "." not in host:
+                return True
+            continue
+        pattern = ".*".join([re.escape(part) for part in entry.split("*")])
+        if re.match("^%s$" % pattern, host):
+            return True
+    return False
+
+
+def pac_fetchable(url):
+    """Whether a PAC address is one this tool will fetch: http or https only.
+
+    A file: address is refused, because Windows 10 and later no longer fetch
+    one and a read of a local path is no business of a network check.
+    """
+    return bool(re.match(r"^https?://[^/?#\s]", url or "", re.IGNORECASE))
+
+
+def url_host(url):
+    """Only the host of an address. Userinfo, path and query can carry
+    credentials or tokens, so they are never printed."""
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit(url or "").hostname or "<unreadable>"
+    except ValueError:
+        return "<unreadable>"
+
+
+def decide_proxy(settings, source, portal, pac_fetch, legacy):
+    """PF-35. The Windows proxy settings Pro takes its proxy from.
+
+    settings: parse_connection_settings() output, or None. source: where it
+    was read. portal: the --portal host or None. pac_fetch: None when the PAC
+    script was not fetched, else (body, elapsed_ms, error) from Env.http_get.
+    legacy: the ProxyEnable, ProxyServer and AutoConfigURL values, shown and
+    never judged, because the flags are what Windows reads.
+    """
+    title = "Proxy settings"
+    if settings is None:
+        return dict(
+            cid="PF-35", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Windows proxy settings were not "
+                   "found, or are not in a form this tool reads.",
+            observed="The DefaultConnectionSettings value was missing, too "
+                     "short or unreadable, so the proxy was not measured "
+                     "this run.",
+            expected="A readable proxy setting.",
+            fix="Open Windows Settings, Network and internet, Proxy to see "
+                "the setting, then run prostall again.")
+    flags = settings["flags"]
+    summary = ", ".join(["%s %s" % (name, "on" if flags & bit else "off")
+                         for bit, name in PROXY_FLAG_NAMES])
+    absent = lambda value: "<absent>" if value is None else "%s" % value
+    lines = ["Read from %s." % source,
+             "Connection flags 0x%02X: %s." % (flags, summary)]
+    if settings["proxy"]:
+        lines.append("Manual proxy: %s" % settings["proxy"])
+    if settings["bypass"]:
+        lines.append("Bypass list: %s" % settings["bypass"])
+    if settings["pac"]:
+        lines.append("PAC script host: %s" % url_host(settings["pac"]))
+    lines.append("ProxyEnable=%s ProxyServer=%s AutoConfigURL host=%s"
+                 % (absent(legacy.get("enabled")), absent(legacy.get("server")),
+                    url_host(legacy["auto_url"]) if legacy.get("auto_url")
+                    else "<absent>"))
+    if flags & 0x02 and portal:
+        lines.append("The portal host %s %s the bypass list (a plain match, "
+                     "not authoritative)."
+                     % (portal, "appears in" if bypass_covers(
+                         settings["bypass"], portal) else "does not appear in"))
+    slow = False
+    if flags & 0x04:
+        if not settings["pac"]:
+            lines.append("PAC script: the PAC flag is on but no address is "
+                         "stored.")
+        elif not portal:
+            lines.append("PAC script: not fetched, because no --portal was "
+                         "given and no packet is sent unasked.")
+        elif not pac_fetchable(settings["pac"]):
+            lines.append("PAC script: not fetched. Only http and https "
+                         "addresses are fetched.")
+        elif pac_fetch is not None:
+            body, elapsed, error = pac_fetch
+            slow = body is None or elapsed > PAC_WARN_MS
+            lines.append("PAC script fetch: %s"
+                         % (("failed after %d ms (%s)" % (elapsed, error))
+                            if body is None else "%d ms" % elapsed))
+    expected = ("A direct connection, or a proxy and PAC script that answer "
+                "quickly. WinHTTP programs use a separate setting "
+                "(netsh winhttp show proxy).")
+    if slow:
+        host = url_host(settings["pac"])
+        return dict(
+            cid="PF-35", category="Network", status="Warn", title=title,
+            result="The PAC script at %s %s." % (
+                host, ("could not be fetched" if pac_fetch[0] is None else
+                       "took %d ms to fetch (should be under %d ms)"
+                       % (pac_fetch[1], PAC_WARN_MS))),
+            observed=lines, expected=expected,
+            impact="Windows asks the PAC script about each web address "
+                   "before it connects, so a script that is slow or cannot "
+                   "be fetched can slow the portal sign-in (UNCONFIRMED for "
+                   "Pro itself). A PAC script that uses DNS-dependent "
+                   "functions adds DNS queries to every request.",
+            fix="Give these results to the network team: the PAC script "
+                "host is slow or unreachable from this machine.")
+    if not flags & 0x0E:
+        return dict(
+            cid="PF-35", category="Network", status="Pass", title=title,
+            result="Windows connects directly: no manual proxy, PAC script "
+                   "or auto-detect is on.",
+            observed=lines, expected=expected)
+    return dict(
+        cid="PF-35", category="Network", status="Info", title=title,
+        result="Windows proxy settings: %s. Pro takes its proxy from these "
+               "settings." % summary,
+        observed=lines, expected=expected,
+        fix="Nothing here is a fault on its own. If sign-in or portal layers "
+            "are slow, ask IT whether this proxy, PAC script or "
+            "auto-detect (WPAD) is slow to answer.")
+
+
+def revocation_targets(cert):
+    """PF-40. [(host, port, kinds)] for the http:// addresses in a certificate.
+
+    cert is what ssl's getpeercert() returns. Only crlDistributionPoints,
+    OCSP and caIssuers are read, with .get() because a certificate may carry
+    none of them. ldap:// and https:// addresses are skipped. A host repeated
+    across the three is listed once.
+    """
+    from urllib.parse import urlsplit
+
+    found = {}
+    order = []
+    for kind, key in (("CRL", "crlDistributionPoints"), ("OCSP", "OCSP"),
+                      ("CA issuer", "caIssuers")):
+        urls = cert.get(key, ()) or ()
+        if isinstance(urls, str):
+            urls = (urls,)
+        for url in urls:
+            if not re.match(r"^http://", "%s" % url, re.IGNORECASE):
+                continue
+            try:
+                parts = urlsplit(url)
+                host, port = parts.hostname, parts.port or 80
+            except ValueError:
+                continue
+            if not host:
+                continue
+            slot = (host.lower(), port)
+            if slot not in found:
+                found[slot] = []
+                order.append(slot)
+            if kind not in found[slot]:
+                found[slot].append(kind)
+    return [(host, port, found[(host, port)]) for host, port in order]
+
+
+def decide_revocation(portal, cert_error, targets, probes, hidden):
+    """PF-40. Whether the hosts the portal certificate names for revocation
+    and issuer lookups accept a connection.
+
+    cert_error: why the TLS handshake or the certificate read failed, else
+    None. targets: revocation_targets() output. probes: Env.tcp answers, one
+    per target probed. hidden: targets past REVOCATION_HOSTS_MAX, not probed.
+
+    A TCP connect shows a host is reachable. It does not show that a
+    revocation check succeeds: no HTTP request is sent.
+    """
+    title = "Certificate revocation servers for the portal"
+    if not portal:
+        return dict(
+            cid="PF-40", category="Network", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: no portal name was given.",
+            observed="No portal was given, so nothing was measured this run. "
+                     "Network probes are opt-in.",
+            expected="Revocation hosts that accept a connection.",
+            fix="To test it, run prostall again with --portal <portal name>.")
+    if cert_error is not None:
+        return dict(
+            cid="PF-40", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: the secure connection to %s did not "
+                   "complete." % portal,
+            observed="The TLS handshake or the certificate check failed (%s), "
+                     "so the certificate was not measured this run. PF-19 "
+                     "owns plain reachability." % cert_error,
+            expected="A certificate the checker can read.",
+            fix="Check the portal name and the connection, then run prostall "
+                "again.")
+    if not targets:
+        return dict(
+            cid="PF-40", category="Network", status="Info", title=title,
+            result="The certificate for %s lists no http:// revocation or "
+                   "issuer address, so there is nothing to reach." % portal,
+            observed="No http:// address in crlDistributionPoints, OCSP or "
+                     "caIssuers. ldap:// and https:// addresses are not "
+                     "tested.",
+            expected="Revocation hosts that accept a connection.")
+    lines = []
+    failed = []
+    for (host, port, kinds), (opened, elapsed, error) in zip(targets, probes):
+        label = "%s:%d (%s)" % (host, port, ", ".join(kinds))
+        if opened:
+            lines.append("%s accepted a connection in %d ms" % (label, elapsed))
+        else:
+            failed.append(host)
+            lines.append("%s did not connect (%s)" % (label, error))
+    if hidden:
+        lines.append("%d more host(s) were not probed." % hidden)
+    expected = ("Every revocation host accepts a connection. This is a "
+                "direct TCP connect: no HTTP request is sent.")
+    if failed:
+        return dict(
+            cid="PF-40", category="Network", status="Warn", title=title,
+            result="%d of %d certificate hosts for %s did not accept a "
+                   "connection: %s." % (len(failed), len(probes), portal,
+                                        ", ".join(failed)),
+            observed=lines, expected=expected,
+            impact="If Windows cannot fetch a certificate revocation list, a "
+                   "secure connection to the portal can stall or be refused. "
+                   "This is a hypothesis, not a proven cause of a slow Pro "
+                   "start (UNCONFIRMED).",
+            fix="Ask IT to allow outbound HTTP on port 80 to these hosts. On a "
+                "network where all web traffic goes through a proxy, Windows "
+                "fetches these lists through the proxy and this direct "
+                "connect gives a false Warn: ask IT whether CRL traffic goes "
+                "through the proxy.")
+    return dict(
+        cid="PF-40", category="Network", status="Pass", title=title,
+        result="All %d certificate hosts for %s are reachable. That shows a "
+               "connection, not that revocation checks succeed."
+               % (len(probes), portal),
+        observed=lines, expected=expected)
 
 
 def decide_addins(folders, cache_path, cached):
@@ -3015,6 +3437,66 @@ class Env(object):
                 addresses.append(info[4][0])
         return addresses, int((time.time() - started) * 1000), None
 
+    def http_get(self, url, timeout_ms, max_bytes=PAC_MAX_BYTES):
+        """(body bytes, elapsed_ms, None) or (None, elapsed_ms, reason).
+
+        Standard library only. The system proxy is ignored, so a PAC script is
+        fetched from its own host and not through the proxy it configures.
+        Only http and https are fetched, and a redirect is followed only to
+        those two. At most max_bytes are read. The timeout bounds each socket
+        wait; the name lookup is not bounded by it.
+        """
+        started = time.time()
+
+        def took():
+            return int((time.time() - started) * 1000)
+
+        web = r"^https?://"
+        if not re.match(web, url or "", re.IGNORECASE):
+            return None, took(), "only http and https addresses are fetched"
+        from urllib import request   # imported here so a run that never
+                                     # fetches loads no network stack
+
+        class WebOnly(request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if not re.match(web, newurl, re.IGNORECASE):
+                    raise request.HTTPError(
+                        newurl, code, "a redirect to a non-web address was "
+                                      "refused", headers, fp)
+                return request.HTTPRedirectHandler.redirect_request(
+                    self, req, fp, code, msg, headers, newurl)
+
+        opener = request.build_opener(request.ProxyHandler({}), WebOnly)
+        try:
+            with opener.open(url, timeout=timeout_ms / 1000.0) as reply:
+                body = reply.read(max_bytes)
+        except Exception as exc:   # a refusal, a timeout or a bad address
+            return None, took(), "%s" % exc
+        return body, took(), None
+
+    def peer_cert(self, host, port, timeout_ms):
+        """(certificate dict, None) or (None, reason) for a verified TLS peer.
+
+        The handshake verifies the chain against the system store, so a
+        certificate that does not verify is a reason and not a certificate.
+        The connect is direct, with no proxy.
+        """
+        import ssl   # imported here so a run that never handshakes loads no TLS
+        try:
+            context = ssl.create_default_context()
+            raw = socket.create_connection((host, port),
+                                           timeout=timeout_ms / 1000.0)
+            try:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    cert = tls.getpeercert()
+            finally:
+                raw.close()
+        except (OSError, ValueError, UnicodeError) as exc:   # ssl errors too
+            return None, "%s" % exc
+        if not cert:
+            return None, "the server sent no certificate that verified"
+        return cert, None
+
     # -- read-only PowerShell, event log, share and project reads (1.6) ------
 
     powershell = "powershell.exe"
@@ -3515,7 +3997,10 @@ def probe_portal(env, facts, opts):
         fix="Check the network connection and VPN. If it is still slow or "
             "closed, give these results to the network team before changing "
             "any Pro setting.",
-        flag="--portal")
+        flag="--portal",
+        note="The connect is direct. It does not use the proxy or PAC script "
+             "that PF-35 reports, so a portal reached through a proxy can "
+             "behave differently for Pro.")
 
 
 def probe_roaming(env, facts):
@@ -3582,9 +4067,64 @@ def probe_odbc(env, facts, opts):
     return decide_odbc(env.registry_readable(), drivers, traces, named)
 
 
+def dns_events_query():
+    """The XPath for DNS Client event 1014 in the System log."""
+    return ("*[System[Provider[@Name='Microsoft-Windows-DNS-Client'] and "
+            "EventID=1014 and TimeCreated[timediff(@SystemTime) <= %d]]]"
+            % (DNS_1014_DAYS * 86400000))
+
+
 def probe_dns(env, facts, opts):
     host = opts.get("sde_server")
-    return decide_dns(host, env.resolve(host) if host else None)
+    suffixes = None
+    if env.registry_readable():
+        listed = (env.reg(DNS_POLICY_KEY, "SearchList")
+                  or env.reg(TCPIP_PARAMETERS_KEY, "SearchList"))
+        suffixes = parse_search_list(listed)
+    # A separate query: event_queries() feeds the timeline, and DNS timeouts
+    # for unrelated names would crowd it.
+    text, error = env.events("System", dns_events_query(), EVENT_MAX)
+    names = None if error else dns_query_names(text)
+    if names is None and not error:
+        error = "the reply was not XML"
+    return decide_dns(host, env.resolve(host) if host else None, suffixes,
+                      names, error)
+
+
+def probe_proxy(env, facts, opts):
+    per_machine = ("%s" % env.reg(PROXY_POLICY_KEY, "ProxySettingsPerUser")
+                   == "0")
+    base = ("HKLM\\" if per_machine else "HKCU\\") + INTERNET_SETTINGS
+    settings = parse_connection_settings(
+        env.reg(base + r"\Connections", "DefaultConnectionSettings"))
+    legacy = dict(enabled=env.reg(base, "ProxyEnable"),
+                  server=env.reg(base, "ProxyServer"),
+                  auto_url=env.reg(base, "AutoConfigURL"))
+    portal = opts.get("portal")
+    fetch = None
+    if (settings and portal and settings["flags"] & 0x04
+            and pac_fetchable(settings["pac"])):
+        fetch = env.http_get(settings["pac"], opts["timeout"])
+    return decide_proxy(
+        settings,
+        "this machine (ProxySettingsPerUser is 0)" if per_machine
+        else "this account",
+        portal, fetch, legacy)
+
+
+def probe_revocation(env, facts, opts):
+    portal = opts.get("portal")
+    if not portal:
+        return decide_revocation(None, None, [], [], 0)
+    cert, error = env.peer_cert(portal, 443, opts["timeout"])
+    if not cert:
+        return decide_revocation(portal, error or "no certificate", [], [], 0)
+    targets = revocation_targets(cert)
+    probed = targets[:REVOCATION_HOSTS_MAX]
+    probes = [env.tcp(host, port, opts["timeout"])
+              for host, port, _kinds in probed]
+    return decide_revocation(portal, None, probed, probes,
+                             len(targets) - len(probed))
 
 
 def probe_addins(env, facts):
@@ -3808,6 +4348,10 @@ def registrations(env, facts, opts):
          lambda: probe_dns(env, facts, opts)),
         ("PF-33", "ArcGISPro", "Add-ins loaded at start-up", False,
          lambda: probe_addins(env, facts)),
+        ("PF-35", "Network", "Proxy settings", False,
+         lambda: probe_proxy(env, facts, opts)),
+        ("PF-40", "Network", "Certificate revocation servers for the portal",
+         False, lambda: probe_revocation(env, facts, opts)),
     ]
 
 
@@ -5259,7 +5803,7 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None):
+                 dns=None, web=None, certs=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -5281,6 +5825,10 @@ class FakeEnv(Env):
         self._zips = dict([(_norm(k), v) for k, v in (zips or {}).items()])
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
+        self._web = dict(web or {})
+        self._certs = dict(certs or {})
+        self.web_calls = []
+        self.cert_calls = []
         self.zip_reads = []
         self.written = []
 
@@ -5390,6 +5938,16 @@ class FakeEnv(Env):
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
                                               "machine"))
 
+    def http_get(self, url, timeout_ms, max_bytes=PAC_MAX_BYTES):
+        self.web_calls.append(url)
+        return self._web.get(url, (None, 5, "no such address on the stand-in "
+                                            "machine"))
+
+    def peer_cert(self, host, port, timeout_ms):
+        self.cert_calls.append(host)
+        return self._certs.get(host, (None, "no certificate on the stand-in "
+                                            "machine"))
+
     def _answer(self, key):
         return self._ps.get(key, (None, "not available on the stand-in machine"))
 
@@ -5497,6 +6055,10 @@ def fake_healthy():
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro",
                            "PythonCondaEnv": "arcgispro-py3"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
+             # direct connection: flags 0x01, three null strings
+             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+             r"\Connections": {"DefaultConnectionSettings":
+                               struct.pack("<IIIiii", 60, 1, 1, 0, 0, 0)},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
              GPU_PREFERENCE_KEY:
@@ -5575,6 +6137,12 @@ def fake_sick():
              PRO_REG_KEY + r"\Settings\Add-In Folders":
                  {r"\\files\gis\addins": ""},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 1},
+             # a manual proxy that bypasses *.example.org
+             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+             r"\Connections": {"DefaultConnectionSettings": struct.pack(
+                 "<IIIi", 60, 1, 3, 22) + b"proxy.example.org:8080"
+                 + struct.pack("<i", 13) + b"*.example.org"
+                 + struct.pack("<i", 0)},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"}},
@@ -5631,6 +6199,9 @@ def fake_sick():
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
+        # a portal certificate whose OCSP host nothing answers
+        certs={"portal.example.org": ({"OCSP": ("http://ocsp.example.org",)},
+                                      None)},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
         ps={"defender": ({"DisableRealtimeMonitoring": False,
@@ -6686,6 +7257,7 @@ def self_test():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
+        "PF-35": "Info", "PF-40": "Warn",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -6877,6 +7449,14 @@ def self_test():
           "with no host named, the database probe is skipped and no packet "
           "leaves the machine")
     check(healthy_status["PF-19"] == "Skipped", "and so is the portal probe")
+    check(healthy_status["PF-35"] == "Pass"
+          and healthy_status["PF-40"] == "Skipped",
+          "a direct connection passes PF-35, and the revocation probe is "
+          "skipped with no portal named")
+    check(by_id(document["checks"], "PF-35")["status"] == "Info"
+          and "proxy.example.org" in by_id(document["checks"], "PF-35")
+          ["observed"],
+          "a manual proxy shows in the sick run as Info")
     check(healthy["counts"]["Fail"] == 0, "nothing failed")
     check(healthy["counts"]["Warn"] == 0, "and nothing warned")
     check(healthy["fixable"] == [], "so no fix is offered")
@@ -7307,6 +7887,164 @@ def self_test():
           "Linux refuses a dead loopback port at once, Windows retransmits and "
           "times out, and the connect this replaced blocked for tens of "
           "seconds against a dead host  <-- pinned defect")
+
+    def proxy_and_trust_reads():
+        """Env.http_get and Env.peer_cert, for real. A function, so its names stay local."""
+        # PF-35 and PF-40 reads, against a loopback web server and a loopback TLS
+        # peer. Nothing leaves this machine.
+        import ssl
+        import threading
+        from http import server as http_server
+
+        class Pages(http_server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/pac":
+                    self.send_response(200)
+                    body = b"function FindProxyForURL(u, h) { return 'DIRECT'; }"
+                elif self.path == "/big":
+                    self.send_response(200)
+                    body = b"x" * 5000
+                elif self.path in ("/hop", "/file", "/ftp"):
+                    self.send_response(302)
+                    self.send_header("Location", {
+                        "/hop": "/pac", "/file": "file:///C:/Windows/win.ini",
+                        "/ftp": "ftp://127.0.0.1:1/x"}[self.path])
+                    body = b""
+                else:
+                    self.send_response(404)
+                    body = b""
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        web_server = http_server.HTTPServer(("127.0.0.1", 0), Pages)
+        web_port = web_server.server_address[1]
+        web_thread = threading.Thread(target=web_server.serve_forever)
+        web_thread.daemon = True
+        web_thread.start()
+        base = "http://127.0.0.1:%d" % web_port
+        real_proxy = os.environ.get("HTTP_PROXY")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
+        try:
+            fetched = live.http_get(base + "/pac", 2000)
+            capped_get = live.http_get(base + "/big", 2000, max_bytes=100)
+            hopped = live.http_get(base + "/hop", 2000)
+            to_file = live.http_get(base + "/file", 2000)
+            to_ftp = live.http_get(base + "/ftp", 2000)
+            missing = live.http_get(base + "/nope", 2000)
+        finally:
+            web_server.shutdown()
+            web_server.server_close()
+            os.environ.pop("HTTP_PROXY", None)
+            os.environ.update({"HTTP_PROXY": real_proxy} if real_proxy
+                              else {})
+        check(fetched[0] and b"FindProxyForURL" in fetched[0]
+              and fetched[2] is None and fetched[1] >= 0,
+              "http_get fetches a page, and ignores a proxy set in the "
+              "environment: a PAC script is fetched from its own host  "
+              "<-- pinned defect")
+        check(len(capped_get[0] or b"") == 100,
+              "and reads no more than max_bytes")
+        check(hopped[0] and b"FindProxyForURL" in hopped[0],
+              "a redirect to another web address is followed")
+        check(to_file[0] is None and to_ftp[0] is None
+              and "non-web" in to_ftp[2],
+              "a redirect to a file: or an ftp: address is refused, though urllib "
+              "alone would follow the ftp one  <-- pinned defect")
+        check(missing[0] is None and "404" in missing[2],
+              "an HTTP error is a reason, not a body")
+        for bad in ("file:///C:/Windows/win.ini", "ftp://example.org/x", "",
+                    None):
+            check(live.http_get(bad, 1000)[0] is None
+                  and "only http and https" in live.http_get(bad, 1000)[2],
+                  "an address that is not http or https is refused: %r" % (bad,))
+        stalled = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stalled.bind(("127.0.0.1", 0))
+        stalled.listen(1)
+        try:
+            silent = live.http_get("http://127.0.0.1:%d/" % stalled.getsockname()[1],
+                                   300)
+        finally:
+            stalled.close()
+        check(silent[0] is None and silent[2] and silent[1] < 5000,
+              "a server that never answers is a reason inside the timeout")
+        check(live.http_get("http://127.0.0.1:1/\x00", 500)[0] is None,
+              "an address urllib rejects is a reason, not a traceback")
+
+        class Hangup(threading.Thread):
+            def __init__(self, listener):
+                threading.Thread.__init__(self)
+                self.daemon = True
+                self.listener = listener
+
+            def run(self):
+                conn, _addr = self.listener.accept()
+                conn.close()
+
+        hangup = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hangup.bind(("127.0.0.1", 0))
+        hangup.listen(1)
+        Hangup(hangup).start()
+        try:
+            no_tls = live.peer_cert("127.0.0.1", hangup.getsockname()[1], 2000)
+        finally:
+            hangup.close()
+        check(no_tls[0] is None and no_tls[1],
+              "a peer that does not speak TLS is a reason, not a certificate")
+        check(live.peer_cert("127.0.0.1", 1, 500)[0] is None
+              and live.peer_cert("a" * 70 + ".example", 443, 500)[0] is None,
+              "a refused connect and a name that cannot be looked up are reasons")
+
+        class StandInTLS(object):
+            def __init__(self, cert):
+                self.cert = cert
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def getpeercert(self):
+                return self.cert
+
+        class StandInContext(object):
+            cert = None
+
+            def wrap_socket(self, raw, server_hostname=None):
+                StandInContext.hostname = server_hostname
+                return StandInTLS(StandInContext.cert)
+
+        class StandInRaw(object):
+            closed = False
+
+            def close(self):
+                StandInRaw.closed = True
+
+        real_context, real_connect = ssl.create_default_context, \
+            socket.create_connection
+        ssl.create_default_context = lambda: StandInContext()
+        socket.create_connection = lambda address, timeout=None: StandInRaw()
+        try:
+            StandInContext.cert = {"OCSP": ("http://ocsp.example",)}
+            good = live.peer_cert("gis.example.org", 443, 1000)
+            StandInContext.cert = {}
+            blank = live.peer_cert("gis.example.org", 443, 1000)
+        finally:
+            ssl.create_default_context = real_context
+            socket.create_connection = real_connect
+        check(good == ({"OCSP": ("http://ocsp.example",)}, None)
+              and StandInContext.hostname == "gis.example.org"
+              and StandInRaw.closed,
+              "a verified certificate is returned, the server name is sent for "
+              "verification, and the socket is closed")
+        check(blank[0] is None and "no certificate" in blank[1],
+              "an empty certificate is a reason")
+
+    proxy_and_trust_reads()
 
     check(live.reg(PRO_REG_KEY, "Version") is None
           or isinstance(live.reg(PRO_REG_KEY, "Version"), str),
@@ -8318,6 +9056,365 @@ def self_test():
           and make_check(**decide_dns("db", (["10.0.0.1"], DNS_WARN_MS + 1,
                                              None)))["status"] == "Warn",
           "the lookup allowance is inclusive at its threshold")
+    def proxy_and_trust_decisions():
+        """PF-32, PF-35 and PF-40 decisions. A function, so its names stay local."""
+        # ------------------------------------------- PF-32: suffix list and 1014
+        def dns_check(host, lookup, **kwargs):
+            return make_check(**decide_dns(host, lookup, **kwargs))
+
+        resolved = (["10.0.0.1"], 5, None)
+        check(parse_search_list(" a.example , ,b.example,") == ["a.example",
+                                                                "b.example"]
+              and parse_search_list(None) == [],
+              "blanks and trailing commas are dropped from the suffix list before "
+              "it is counted")
+        check(dns_check(None, None, suffixes=[], dns_names=[])["status"]
+              == "Skipped",
+              "no host, no suffixes and no 1014 events stays Skipped")
+        check(dns_check(None, None, suffixes=["s%d.example" % n
+                                              for n in range(11)])["status"]
+              == "Info"
+              and dns_check(None, None, suffixes=["s%d.example" % n
+                                                  for n in range(10)])["status"]
+              == "Skipped",
+              "eleven DNS suffixes is Info and ten is not: the allowance is "
+              "inclusive")
+        fifty_one = dns_check(None, None, suffixes=["s%d.example" % n
+                                                   for n in range(51)])
+        check("first 50" in fifty_one["observed"]
+              and "lower bound" in fifty_one["observed"],
+              "a list of 51 says only the first 50 are used, and that the count "
+              "is a lower bound")
+        eleven = ["s%d.example" % n for n in range(11)]
+        check(dns_check("db", resolved, suffixes=eleven)["status"] == "Info"
+              and dns_check("db.corp.example", resolved, suffixes=eleven)["status"]
+              == "Pass",
+              "a long suffix list matters to a short host name and not to a "
+              "fully qualified one")
+        mine = ["db", "DB.corp.example.", "dbx", "other.example"]
+        other = dns_check("db", resolved, dns_names=["other.example"] * 40)
+        check(other["status"] == "Pass" and "0 for db" in other["observed"],
+              "1014 events for other names do not trigger when a host is named, "
+              "though a machine logs them for any public name  "
+              "<-- pinned defect")
+        hit = dns_check("db", resolved, dns_names=mine)
+        check(hit["status"] == "Info" and "2 timed-out lookups for db" in hit["result"]
+              and "2 for db" in hit["observed"],
+              "events for the host and for a name under it count, and a name that "
+              "only starts with the same letters does not")
+        check(dns_check(None, None, dns_names=["a.example"] * 11)["status"]
+              == "Info"
+              and dns_check(None, None, dns_names=["a.example"] * 10)["status"]
+              == "Skipped",
+              "with no host the 1014 count is Info above ten and Skipped at ten")
+        capped = dns_check(None, None, dns_names=["a.example"] * EVENT_MAX)
+        check("at least %d" % EVENT_MAX in capped["result"],
+              "a count at the event cap reads as 'at least', not as exact")
+        unread = dns_check("db", resolved, dns_names=None, event_error="denied")
+        check(unread["status"] == "Pass" and "unread (denied)" in unread["observed"]
+              and "0 for" not in unread["observed"],
+              "an unreadable System log is reported as unread and never as zero "
+              "events  <-- pinned defect")
+        check(dns_check("db", (["10.0.0.1"], DNS_WARN_MS + 1, None),
+                        dns_names=mine)["status"] == "Warn"
+              and "timed-out lookups" in dns_check(
+                  "db", (["10.0.0.1"], DNS_WARN_MS + 1, None),
+                  dns_names=mine)["result"],
+              "a slow lookup stays Warn and takes the 1014 sentence")
+        check(dns_check("db", (None, 5, "x"), dns_names=mine)["measured"] is False
+              and dns_check("db", resolved, suffixes=None, dns_names=None)
+              ["status"] == "Pass",
+              "a host that did not resolve stays unmeasured, and no extra data "
+              "leaves a plain lookup Pass as before")
+
+        def dns_xml(*names):
+            return ("<Events>%s</Events>" % "".join([
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/"
+                "event'><System><Provider Name='Microsoft-Windows-DNS-Client'/>"
+                "<EventID>1014</EventID><Level>3</Level><TimeCreated "
+                "SystemTime='2026-09-01T00:00:00.1Z'/></System><EventData>%s"
+                "</EventData></Event>"
+                % ("<Data Name='QueryName'>%s</Data>" % n if n else "")
+                for n in names]))
+
+        check(dns_query_names(dns_xml("a.example", "")) == ["a.example", ""]
+              and dns_query_names("not xml") is None,
+              "QueryName is read from the named data item, an event without one "
+              "still counts, and a reply that is not XML is None")
+        dns_env = fake_healthy()
+        dns_env._events = dict(QUIET_LOGS, System=(dns_xml("db", "x.example"),
+                                                   None))
+        dns_env._reg[_norm(TCPIP_PARAMETERS_KEY)] = {"SearchList": "a.example"}
+        dns_env._dns = {"db": resolved}
+        probed = make_check(**probe_dns(dns_env, {}, opts_with(sde_server="db")))
+        check(probed["status"] == "Info" and "1 for db" in probed["observed"]
+              and "1 entries" in probed["observed"],
+              "probe_dns reads the System log and the registry suffix list")
+        dns_env._reg[_norm(DNS_POLICY_KEY)] = {
+            "SearchList": ",".join(["p%d.example" % n for n in range(12)])}
+        check("12 entries" in make_check(**probe_dns(
+                  dns_env, {}, opts_with(sde_server="db")))["observed"],
+              "a policy suffix list wins over the Tcpip one")
+        dns_env._events = dict(QUIET_LOGS, System=("<Events", None))
+        check("unread (the reply was not XML)" in make_check(**probe_dns(
+                  dns_env, {}, opts_with(sde_server="db")))["observed"],
+              "a System reply that is not XML is unread, not zero")
+        dns_env._events = {}
+        denied = make_check(**probe_dns(dns_env, {},
+                                        opts_with(sde_server="db")))
+        check("unread (no such log" in denied["observed"]
+              and "0 for" not in denied["observed"],
+              "a System log that answers an error is unread in a whole probe, "
+              "never zero events  <-- pinned defect")
+        check("1014" not in "".join([q for _l, q in event_queries()])
+              and "EventID=1014" in dns_events_query()
+              and "Microsoft-Windows-DNS-Client" in dns_events_query(),
+              "event 1014 has its own query and stays out of the DL-13 timeline  "
+              "<-- pinned defect")
+
+        # ------------------------------------------------ PF-35: proxy settings
+        def conn_blob(flags, proxy="", bypass="", pac="", size=60, raw=None):
+            out = struct.pack("<III", size, 3, flags)
+            for text in (proxy, bypass, pac):
+                body = text.encode("utf-8")
+                out += struct.pack("<i", len(body)) + body
+            return out if raw is None else raw
+
+        conn_key = (r"HKCU\%s\Connections" % INTERNET_SETTINGS)
+
+        def proxy_env(blob, **regs):
+            env = FakeEnv(reg=dict({conn_key: {"DefaultConnectionSettings": blob}},
+                                   **regs))
+            return env
+
+        def proxy_check(env, **kw):
+            return make_check(**probe_proxy(env, {}, opts_with(**kw)))
+
+        this_machine = (bytes.fromhex("46000000030000000900000000000000")
+                        + bytes.fromhex("07000000") + b"*.local")
+        live = proxy_check(proxy_env(this_machine))
+        check(live["status"] == "Info" and "auto-detect on" in live["result"]
+              and "manual proxy off, PAC script off" in live["result"]
+              and "*.local" in live["observed"] and "0x09" in live["observed"],
+              "this workstation's real bytes read as auto-detect on, no PAC, no "
+              "proxy, with the bypass list *.local")
+        check(proxy_check(proxy_env(conn_blob(0x01)))["status"] == "Pass",
+              "flags 0x01, direct, pass: bit 0x01 is always set")
+        manual = proxy_check(proxy_env(conn_blob(0x03, "proxy:8080",
+                                                 "*.example.org;<local>")),
+                             portal="gis.example.org")
+        check(manual["status"] == "Info" and "Manual proxy: proxy:8080"
+              in manual["observed"] and "gis.example.org appears in the bypass "
+              "list" in manual["observed"],
+              "a manual proxy is Info, and the portal host is matched against the "
+              "bypass list")
+        check("does not appear in the bypass list" in proxy_check(
+                  proxy_env(conn_blob(0x03, "p:1", "*.other.org")),
+                  portal="gis.example.org")["observed"],
+              "and a portal host the list does not name says so")
+        check(proxy_check(proxy_env(conn_blob(0x0F, "p:1", "", "http://pac.example/x.pac")))
+              ["status"] == "Info"
+              and proxy_check(proxy_env(conn_blob(0x09)))["status"] == "Info",
+              "proxy plus PAC plus auto-detect, and auto-detect alone, are Info, "
+              "never Pass")
+        check(all([bypass_covers(*args) for args in (
+                       ("<local>", "intranet"), ("a.example;*.b.example", "x.b.example"),
+                       ("*.local", "PC.LOCAL"), ("10.*", "10.1.2.3"))])
+              and not any([bypass_covers(*args) for args in (
+                       ("<local>", "x.example"), ("*.b.example", "b.example"),
+                       ("", "x"), ("a.example", "xa.example"),
+                   ("a.example", "a.example.evil.org"))]),
+              "the bypass match handles <local>, a leading wildcard, case and "
+              "empty entries, and is anchored")
+
+        pac = "http://pac.example.org/proxy.pac"
+        pac_env = proxy_env(conn_blob(0x05, "", "", pac))
+        quiet = proxy_check(pac_env)
+        check(quiet["status"] == "Info" and pac_env.web_calls == []
+              and "not fetched" in quiet["observed"],
+              "a PAC script is not fetched without --portal: no packet leaves "
+              "the machine unasked")
+        pac_env._web = {pac: (b"x", PAC_WARN_MS + 500, None)}
+        slow = proxy_check(pac_env, portal="gis.example.org")
+        check(slow["status"] == "Warn" and pac_env.web_calls == [pac]
+              and "took %d ms" % (PAC_WARN_MS + 500) in slow["result"],
+              "with --portal a PAC script slower than %d ms warns" % PAC_WARN_MS)
+        pac_env._web = {pac: (b"x", PAC_WARN_MS, None)}
+        check(proxy_check(pac_env, portal="p")["status"] == "Info",
+              "and one at exactly the allowance does not")
+        pac_env._web = {pac: (None, 30, "timed out")}
+        check(proxy_check(pac_env, portal="p")["status"] == "Warn"
+              and "could not be fetched" in proxy_check(pac_env, portal="p")
+              ["result"],
+              "a PAC fetch that fails warns")
+        secret = "http://user:secret@pac.example.org/p.pac?token=abc"
+        leak = proxy_check(proxy_env(conn_blob(0x05, "", "", secret),
+                                     **{r"HKCU\%s" % INTERNET_SETTINGS:
+                                        {"AutoConfigURL": secret}}))
+        check("pac.example.org" in leak["observed"]
+              and "secret" not in leak["observed"]
+              and "token" not in leak["observed"],
+              "only the PAC host is printed: userinfo and the query never are  "
+              "<-- pinned defect")
+        unfetched = decide_proxy(parse_connection_settings(
+            conn_blob(0x05, "", "", pac)), "x", "p", None, {})
+        check(unfetched["status"] == "Info"
+              and not [l for l in unfetched["observed"]
+                       if "PAC script fetch" in l],
+              "a PAC address with a portal but no fetch result is Info and "
+              "claims no fetch")
+        file_env = proxy_env(conn_blob(0x05, "", "", "file:///C:/proxy.pac"))
+        refused = proxy_check(file_env, portal="p")
+        check(file_env.web_calls == [] and "Only http and https" in
+              refused["observed"] and refused["status"] == "Info",
+              "a file: PAC address is refused and never fetched")
+        check("no address is stored" in proxy_check(
+                  proxy_env(conn_blob(0x05)), portal="p")["observed"],
+              "the PAC flag with no address says so")
+        for label, blob in (("an 8-byte value", b"\x46\x00\x00\x00" * 2),
+                            ("a struct size under 60",
+                             conn_blob(0x01, size=40)),
+                            ("a value of the wrong type", "text"),
+                            ("an absent value", None)):
+            got = proxy_check(proxy_env(blob))
+            check(got["status"] == "Info" and got["measured"] is False,
+                  "%s is Info and unmeasured, never a Pass" % label)
+        per_machine = proxy_env(conn_blob(0x01), **{
+            PROXY_POLICY_KEY: {"ProxySettingsPerUser": 0},
+            r"HKLM\%s\Connections" % INTERNET_SETTINGS:
+                {"DefaultConnectionSettings": conn_blob(0x03, "m:1")}})
+        machine = proxy_check(per_machine)
+        check(machine["status"] == "Info" and "this machine" in machine["observed"]
+              and "m:1" in machine["observed"],
+              "ProxySettingsPerUser = 0 reads the machine's blob and not the "
+              "account's")
+        parsed = parse_connection_settings(
+            struct.pack("<IIIi", 60, 0, 7, -1) + struct.pack("<i", 0)
+            + struct.pack("<i", 9999) + b"http://x")
+        check(parsed == dict(flags=7, proxy="", bypass="", pac="http://x"),
+              "a null string uses only its length field and a length past the end "
+              "is clamped")
+        check(parse_connection_settings(struct.pack("<III", 60, 0, 1)
+                                        + struct.pack("<i", 2) + b"\xff\xfe")
+              ["proxy"] == "\ufffd\ufffd",
+              "bytes that are not UTF-8 decode with a replacement and do not "
+              "raise")
+        check(parse_connection_settings(struct.pack("<III", 60, 0, 1))
+              == dict(flags=1, proxy="", bypass="", pac=""),
+              "a blob that stops after the flags has three null strings")
+        check(url_host("http://[::1") == "<unreadable>"
+              and url_host("") == "<unreadable>",
+              "an address that cannot be parsed prints a placeholder")
+        legacy_only = proxy_check(proxy_env(conn_blob(0x01), **{
+            r"HKCU\%s" % INTERNET_SETTINGS: {"ProxyEnable": 1,
+                                             "ProxyServer": "old:3128"}}))
+        check("ProxyEnable=1 ProxyServer=old:3128" in legacy_only["observed"]
+              and "AutoConfigURL host=<absent>" in legacy_only["observed"],
+              "the legacy ProxyEnable and ProxyServer values are shown, and an "
+              "absent one reads <absent>")
+        check("does not use the proxy or PAC script" in probe_portal(
+                  FakeEnv(tcp_map={"p": (True, 5, None)}), {},
+                  opts_with(portal="p"))["expected"]
+              and "does not use the proxy or PAC script" in probe_portal(
+                  FakeEnv(tcp_map={"p": (False, 5, "x")}), {},
+                  opts_with(portal="p"))["expected"]
+              and "proxy" not in probe_sde_reach(
+                  FakeEnv(tcp_map={"d": (True, 5, None)}), {},
+                  opts_with(sde_server="d"))["expected"],
+              "PF-19 says its connect is direct and ignores the proxy, and DL-10 "
+              "does not carry that note")
+
+        # ----------------------------------------------- PF-40: revocation hosts
+        digicert = {"OCSP": ("http://ocsp.digicert.com",),
+                    "caIssuers": ("http://cacerts.digicert.com/ca.crt",),
+                    "crlDistributionPoints": ("http://crl3.digicert.com/a.crl",
+                                              "http://crl4.digicert.com/a.crl")}
+        all_up = dict([(h, (True, 12, None)) for h in (
+            "ocsp.digicert.com", "cacerts.digicert.com", "crl3.digicert.com",
+            "crl4.digicert.com")])
+
+        class CountingEnv(FakeEnv):
+            def __init__(self, **kw):
+                FakeEnv.__init__(self, **kw)
+                self.tcp_hosts = []
+
+            def tcp(self, host, port, timeout_ms):
+                self.tcp_hosts.append((host, port))
+                return FakeEnv.tcp(self, host, port, timeout_ms)
+
+        def revocation(cert=None, error=None, tcp_map=None, portal="gis.example.org"):
+            env = CountingEnv(certs={"gis.example.org": (cert, error)},
+                              tcp_map=tcp_map)
+            return env, make_check(**probe_revocation(env, {},
+                                                      opts_with(portal=portal)))
+
+        env40, up = revocation(digicert, None, all_up)
+        check(up["status"] == "Pass" and len(env40.tcp_hosts) == 4
+              and "not that revocation checks succeed" in up["result"],
+              "every revocation host reachable is Pass, and the text says "
+              "reachable and not 'revocation works'")
+        env40, down = revocation(digicert, None, dict(
+            all_up, **{"ocsp.digicert.com": (False, 4000, "no answer")}))
+        check(down["status"] == "Warn" and "ocsp.digicert.com" in down["result"]
+              and "ask IT whether CRL traffic goes through the proxy" in down["fix"],
+              "an unreachable OCSP host warns and names the host, with the proxy "
+              "caveat in the fix")
+        env40, dnsfail = revocation(digicert, None, dict(
+            all_up, **{"crl3.digicert.com": (None, 9, "the name did not resolve")}))
+        check(dnsfail["status"] == "Warn" and "did not resolve" in
+              dnsfail["observed"],
+              "a revocation host whose name does not resolve warns")
+        env40, handshake = revocation(None, "certificate verify failed")
+        check(handshake["status"] == "Info" and handshake["measured"] is False
+              and env40.tcp_hosts == [],
+              "a failed handshake is unmeasured and probes nothing: PF-19 owns "
+              "plain reachability")
+        dup = {"OCSP": ("http://pki.example/ocsp",),
+               "caIssuers": ("http://pki.example/ocsp",
+                             "ldap://dir.example/x", "https://secure.example/y"),
+               "crlDistributionPoints": "http://pki.example:8080/c.crl"}
+        check(revocation_targets(dup) == [("pki.example", 8080, ["CRL"]),
+                                          ("pki.example", 80, ["OCSP", "CA issuer"])],
+              "a host repeated across the lists is one target, the URL's own "
+              "port is used, and ldap and https addresses are skipped")
+        twice = {"crlDistributionPoints": ("http://pki.example/a.crl",
+                                           "http://pki.example/b.crl")}
+        check(revocation_targets(twice) == [("pki.example", 80, ["CRL"])],
+              "two addresses of one kind on one host list the kind once")
+        env40, once = revocation(dup, None, {"pki.example": (True, 3, None)})
+        check(env40.tcp_hosts == [("pki.example", 8080), ("pki.example", 80)],
+              "each distinct host and port is probed once")
+        env40, empty = revocation({}, None)
+        check(empty["status"] == "Info" and empty["measured"] is False,
+              "an empty certificate is unmeasured")
+        env40, none_listed = revocation({"subject": ()}, None)
+        check(none_listed["status"] == "Info" and none_listed["measured"] is True
+              and "no http:// revocation" in none_listed["result"]
+              and env40.tcp_hosts == [],
+              "a certificate with no revocation addresses is Info, measured, and "
+              "probes nothing")
+        check(revocation_targets({"OCSP": ("http://[::1/x", "http://",
+                                           "HTTP://UP.example/y")})
+              == [("up.example", 80, ["OCSP"])],
+              "an address that does not parse is skipped, and the scheme and host "
+              "are matched without case")
+        many = {"OCSP": tuple(["http://h%d.example" % n for n in range(8)])}
+        env40, capped40 = revocation(many, None, dict(
+            [("h%d.example" % n, (True, 1, None)) for n in range(8)]))
+        check(len(env40.tcp_hosts) == REVOCATION_HOSTS_MAX
+              and "2 more host(s) were not probed" in capped40["observed"],
+              "no more than %d hosts are probed, and the rest are counted"
+              % REVOCATION_HOSTS_MAX)
+        env40, skipped40 = revocation(digicert, None, all_up, portal=None)
+        check(skipped40["status"] == "Skipped" and env40.cert_calls == []
+              and env40.tcp_hosts == [],
+              "with no --portal the check is Skipped and makes no handshake and "
+              "no connect")
+        check(revocation(None, None)[1]["measured"] is False,
+              "a missing certificate with no reason is unmeasured too")
+
+    proxy_and_trust_decisions()
+
     addins = lambda folders, path=r"C:\a": make_check(
         **decide_addins(folders, path, 2))
     check(addins([])["status"] == "Pass", "no add-in folders passes")
@@ -8559,8 +9656,10 @@ def _parse(argv):
                     help="port for the geodatabase probe (default %d)"
                          % SDE_PORT)
     ap.add_argument("--portal", metavar="HOST", default=PORTAL,
-                    help="TCP-probe this portal host on 443. Without it the "
-                         "probe is skipped.")
+                    help="TCP-probe this portal host on 443, check the hosts "
+                         "its certificate names for revocation (PF-40), and "
+                         "fetch a PAC script if Windows has one (PF-35). "
+                         "Without it all three are skipped.")
     ap.add_argument("--timeout", type=int, default=TIMEOUT_MS, metavar="MS",
                     help="bound on each network probe in milliseconds "
                          "(default %d)" % TIMEOUT_MS)
