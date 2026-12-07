@@ -8466,6 +8466,31 @@ def self_test():
               "and it waits for a key, so the window does not vanish with the "
               "result")
 
+    # ---------------------------------------------- the README names the tool
+    readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "README.md")
+    if os.path.isfile(readme_path):
+        handle = open(readme_path, "rb")
+        try:
+            readme = handle.read().decode("utf-8")
+        finally:
+            handle.close()
+        help_text = run_main(["--help"])[1]
+        flags = [f for f in re.findall(r"(?m)^\s+(?:-h, )?(--[a-z][a-z-]*)",
+                                       help_text) if f != "--help"]
+        undocumented = [f for f in flags if "| `%s" % f not in readme]
+        undocumented += [cid for cid in list(check_ids()) + list(fix_ids())
+                         if "| %s |" % cid not in readme]
+        undocumented += [str(code) for code in (0, 1, 2, 3, USAGE_ERROR)
+                         if "| %d |" % code not in readme]
+        check(flags != [] and undocumented == [],
+              "the README has a row for every flag, check id, fix id and exit "
+              "code, so a new one cannot ship undocumented  "
+              "<-- pinned defect")
+        check(re.search(r"\b\d+ assertions", readme) is None,
+              "and it states no assertion count, which went stale twice and "
+              "contradicted the tool  <-- pinned defect")
+
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
     print("the harness records a failure as a failure")
