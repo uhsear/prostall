@@ -344,7 +344,7 @@ silent edit loss outranks every performance finding.
 | Id | What it measures |
 |---|---|
 | DL-00 | Whether the tool is running as the account that actually edits. If another profile carries the Pro data, every per-user result below is invalid. |
-| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. |
+| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's own list of recent projects and the Documents project folder. A listed project that is not on disk is shown as such and left out of the counts. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
@@ -665,9 +665,12 @@ or recycles Pro's files checks that Pro is closed first.
 - PF-03 was exercised against a real local folder and a stand-in machine's listing, never against a
   real file server. The clock it uses is the system clock, so a clock step during a listing gives a
   wrong elapsed time.
-- It finds recently opened projects by looking under the Documents project folder. A project kept
-  somewhere else is not in that list, and DL-05 says what it looked at rather than claiming
-  coverage.
+- It finds recently opened projects from the `RecentProjects` setting in Pro's `user.config` and from
+  the Documents project folder. Esri does not document `RecentProjects`, so it can change, and an
+  older Pro that does not write it gives an empty list. Each listed path is checked with one file
+  stat, at most 24 of them, and never opened. A project that Pro lists but that is gone is reported,
+  not counted. A project in neither place is not found, and DL-05 says what it looked at rather
+  than claiming coverage.
 - It does not diagnose a network. `DL-10` says the host answered in so many milliseconds, and PF-03
   says how long a share took to list a folder. Why it was slow is somebody else's tool.
 - Branch coverage of the self-test is 100% on Windows (Python 3.13, `coverage run --branch`). The

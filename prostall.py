@@ -580,6 +580,37 @@ def parse_user_config(text):
     return out
 
 
+def parse_recent_projects(text):
+    """The project paths in user.config's RecentProjects setting, newest first.
+
+    Pro keeps the list as <setting name="RecentProjects"> holding an
+    ArrayOfString, one <string> per project, each "<path>|<suffix>" (the last
+    one may carry no "|" at all). Esri does not document the setting, so it is
+    internal and may change: an absent or unparseable one is an empty list, and
+    older Pro releases never wrote one. parse_user_config cannot be reused: it
+    flattens a setting to its own text, and this value is all child elements.
+    Only .aprx paths are kept. Malformed XML is an empty list, not a traceback.
+    """
+    from xml.etree import ElementTree
+
+    if not text or not text.strip():
+        return []
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return []
+    out = []
+    for node in root.iter("setting"):
+        if node.get("name") != "RecentProjects":
+            continue
+        for item in node.findall("value/ArrayOfString/string"):
+            path = (item.text or "").split("|")[0].strip()
+            if path.lower().endswith(".aprx"):
+                out.append(path)
+        break
+    return out
+
+
 def cfg(settings, name):
     """One setting, or None. Kept separate so <absent> prints in one place."""
     if settings and name in settings:
@@ -723,16 +754,31 @@ def decide_backup(config_path, settings, home_class):
                "is overwritten the next time Pro saves settings.")
 
 
-def decide_storage(entries):
+def decide_storage(entries, missing=()):
     """DL-05. Where the recently opened projects actually live.
 
-    entries: (path, when, class) newest first.
+    entries: (path, when, class) in Pro's own order, then newest first.
+    missing: paths Pro lists that are not on disk. They are shown, and left
+    out of every count, because a project that is not there is not where the
+    editor works.
 
     One title per check, and the outcome in the result. A title that stated
     the problem made a healthy machine print "[PASS] Active projects live on
     network storage", which reads as the failure.
     """
     title = "Where projects are stored"
+    absent = ["%-8s %s" % ("MISSING", "listed by Pro, not on disk  " + path)
+              for path in missing]
+    if not entries and missing:
+        return dict(
+            cid="DL-05", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the %d recent project(s) listed by Pro "
+                   "are not on disk." % len(absent),
+            observed=absent,
+            expected="Projects used for active editing on a local disk.",
+            fix="Ask the editor to open their project, then look at Project "
+                "> Options > General > Current Settings > Home Folder.")
     if not entries:
         return dict(
             cid="DL-05", category="Storage", dataloss=True, status="Info",
@@ -749,6 +795,7 @@ def decide_storage(entries):
         lines.append("%-8s %s  %s" % (cls, when, path))
         if cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
+    lines.extend(absent)
     if remote:
         return dict(
             cid="DL-05", category="Storage", dataloss=True, status="Fail",
@@ -774,7 +821,10 @@ def decide_storage(entries):
     return dict(
         cid="DL-05", category="Storage", dataloss=True, status="Pass",
         title=title,
-        result="Every recent project is stored on this computer.",
+        result="Every recent project is stored on this computer."
+               if not absent else
+               "Every recent project on disk is stored on this computer. "
+               "%d more listed by Pro are not on disk." % len(absent),
         observed=lines,
         expected="Projects used for active editing on a local disk.")
 
@@ -2778,6 +2828,19 @@ class Env(object):
         except OSError:
             return False
 
+    def file_mtime(self, path):
+        """Modified time of a file, or None when it is not a file there.
+
+        One stat, never an open, so a OneDrive placeholder is not hydrated. A
+        dead share can still block the stat for many seconds: callers cap how
+        many paths they ask about.
+        """
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return None if (st.st_mode & 0o170000) == 0o040000 else st.st_mtime
+
     def subdirs(self, path):
         """Immediate subdirectory names, newest first is not promised."""
         if not self.isdir(path):
@@ -3208,28 +3271,62 @@ def documents_path(env):
     return None
 
 
-def recent_projects(env, limit=12):
-    """The most recently opened projects, newest first.
+# The most paths recent_projects will stat. Pro's list held 22 on the machine
+# this was written on. A dead share can stall one stat for many seconds, so the
+# budget bounds the worst case; paths past it are not looked at.
+RECENT_STAT_BUDGET = 24
 
-    Read from the project folders Pro leaves under the Documents tree plus the
-    shortcuts Windows keeps, because Pro keeps no machine-readable list of its
-    own. The shortcut target is not resolved: the shortcut name carries the
-    project name, and the folder it sits in is what the storage question is
-    actually about.
+
+def recent_projects(env, limit=12):
+    """The recently opened projects on disk, and the listed ones that are not.
+
+    Returns (found, missing). found is (path, when, class) in Pro's own order
+    first, then the rest of the project folders under Documents newest first,
+    at most limit of them. missing is the paths Pro lists that are not files.
+
+    Pro does keep a list: user.config holds RecentProjects (undocumented, so
+    internal and subject to change; older Pro releases hold none). That list
+    is read first, and each path is stat'ed, never opened. The scan of the
+    Documents tree adds projects Pro does not list, and a path in both is
+    counted once. The Windows shortcut list is not read, and a shortcut target
+    is not resolved.
     """
-    out = []
+    config = user_config_path(env)
+    listed = parse_recent_projects(env.read_text(config) if config else None)
+    seen = set()
+    unique = []
+    for path in listed:
+        key = ntpath.normcase(path).rstrip("\\/")
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    found = []
+    missing = []
+    for path in unique[:RECENT_STAT_BUDGET]:
+        if len(found) >= limit:
+            break
+        when = env.file_mtime(path)
+        if when is None:
+            missing.append(path)
+        else:
+            found.append((path, when))
     docs = documents_path(env)
     roots = [ntpath.join(docs, "ArcGIS", "Projects")] if docs else []
+    extra = []
     for root in roots:
         entries, _ = env.scan(root, depth=2, limit=2000)
         for e in entries:
-            if not e.isdir and e.name.lower().endswith(".aprx"):
-                out.append((e.path, e.mtime))
-    out.sort(key=lambda pair: pair[1], reverse=True)
+            key = ntpath.normcase(e.path).rstrip("\\/")
+            if (not e.isdir and e.name.lower().endswith(".aprx")
+                    and key not in seen):
+                seen.add(key)
+                extra.append((e.path, e.mtime))
+    extra.sort(key=lambda pair: pair[1], reverse=True)
+    found.extend(extra[:max(limit - len(found), 0)])
     onedrive = onedrive_roots(env)
     network = env.network_drives()
-    return [(path, stamp(when), path_class(path, onedrive, network))
-            for path, when in out[:limit]]
+    return ([(path, stamp(when), path_class(path, onedrive, network))
+             for path, when in found], missing)
 
 
 def probe_session(env, facts):
@@ -3256,8 +3353,8 @@ def probe_backup(env, facts):
 
 
 def probe_storage(env, facts):
-    facts["recent"] = recent_projects(env)
-    return decide_storage(facts["recent"])
+    facts["recent"], facts["recent_missing"] = recent_projects(env)
+    return decide_storage(facts["recent"], facts["recent_missing"])
 
 
 def probe_kfm(env, facts):
@@ -5282,6 +5379,7 @@ class FakeEnv(Env):
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
         self.zip_reads = []
+        self.stat_calls = []
         self.written = []
 
     def now(self):
@@ -5320,6 +5418,16 @@ class FakeEnv(Env):
             if name.lower() == leaf and not is_dir:
                 return True
         return False
+
+    def file_mtime(self, path):
+        parent = _norm(ntpath.dirname(path.replace("/", "\\")))
+        leaf = ntpath.basename(path.replace("/", "\\")).lower()
+        self.stat_calls.append(path)
+        for name, _size, age, _attrs, is_dir in self._tree.get(
+                parent, ("", []))[1]:
+            if name.lower() == leaf and not is_dir:
+                return self._clock - age * 86400.0
+        return None
 
     def subdirs(self, path):
         return sorted([name for name, _s, _a, _t, is_dir
@@ -6078,6 +6186,163 @@ def self_test():
                              (r"C:\GIS\b.aprx", "2026-01-01 00:00", "LOCAL")])
     check(remote["status"] == "Fail", "one project on a share fails the check")
     check("remote=1 of 2" in remote["detail"], "and the detail counts them")
+
+    # DL-05: Pro's own RecentProjects list, merged with the Documents scan.
+    config_xml = (
+        '<?xml version="1.0" encoding="utf-8"?><configuration><userSettings>'
+        '<ArcGIS.Desktop.Settings>'
+        '<setting name="RecentProjects" serializeAs="Xml"><value>'
+        '<ArrayOfString xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+        ' xmlns:xsd="http://www.w3.org/2001/XMLSchema">%s</ArrayOfString>'
+        '</value></setting></ArcGIS.Desktop.Settings></userSettings>'
+        '</configuration>')
+
+    def recent_env(strings, extra=()):
+        stand_in = fake_healthy()
+        stand_in._text[_norm(r"C:\Users\editor\user.config")] = (
+            config_xml % "".join("<string>%s</string>" % s for s in strings))
+        for folder, children in extra:
+            stand_in._tree[_norm(folder)] = (folder, children)
+        return stand_in
+
+    a_path = r"C:\GIS_Work\a.aprx"
+    b_path = r"C:\Users\editor\OneDrive - Contoso\P\b.aprx"
+    c_path = r"\\fs01\gis\c.aprx"
+    roads = r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx"
+    disk = [(r"C:\Users\editor\OneDrive - Contoso\P",
+             [("b.aprx", 1000, 5, 0, False)]),
+            (r"\\fs01\gis", [("c.aprx", 1000, 1, 0, False)])]
+    pro_env = recent_env([a_path + "|", b_path + "|", c_path + "|"], disk)
+    found, missing = recent_projects(pro_env)
+    check([p for p, _w, _c in found] == [b_path, c_path, roads]
+          and [c for _p, _w, c in found] == ["ONEDRIVE", "NETWORK", "LOCAL"],
+          "Pro's list comes first and in its own order, then the Documents "
+          "project it does not list, whatever the file times say  "
+          "<-- pinned defect")
+    check(missing == [a_path],
+          "a listed project that is not a file is returned as missing, "
+          "not dropped and not counted")
+    facts = {}
+    storage = probe_storage(pro_env, facts)
+    check(facts["recent"] == found and facts["recent_missing"] == [a_path],
+          "the probe keeps on-disk entries as three-part tuples, which the "
+          "other checks unpack, and the missing ones apart from them")
+    check(storage["status"] == "Fail" and "remote=2 of 3" in storage["detail"]
+          and storage["result"].startswith("2 of 3 recent project(s)")
+          and "listed by Pro, not on disk" in _join(storage["observed"])
+          and a_path in _join(storage["observed"]),
+          "DL-05 judges the share and the OneDrive project the Documents "
+          "scan never saw, counts only what is on disk, and lists the "
+          "missing one  <-- pinned defect")
+    pro_env.zip_reads[:] = []
+    probe_aprx(pro_env, {"recent": found, "pro_running": False})
+    check(a_path not in pro_env.zip_reads and len(pro_env.zip_reads) == 3,
+          "the project file of a missing entry is never opened")
+
+    dup_env = recent_env([roads.upper() + "|",
+                          roads.replace("\\", "/") + "|", roads + "|"])
+    dup_found, dup_missing = recent_projects(dup_env)
+    check(len(dup_found) == 1 and dup_missing == []
+          and dup_env.stat_calls == [roads.upper()],
+          "a project listed three times, in other case and with forward "
+          "slashes, and also found by the Documents scan, is counted once "
+          "and stat'ed once  <-- pinned defect")
+    bare_env = recent_env([c_path], disk)
+    check([p for p, _w, _c in recent_projects(bare_env)[0]][:1] == [c_path],
+          "a string with no '|' is still a project")
+    check(parse_recent_projects(config_xml % (
+              "<string>%s|2026</string><string>%s</string>"
+              "<string>C:\\notes.txt|</string><string></string>"
+              % (a_path, b_path))) == [a_path, b_path],
+          "the suffix after '|' is dropped, and an entry that is not an "
+          ".aprx or is empty is left out")
+    check(parse_recent_projects(None) == [] and parse_recent_projects("") == []
+          and parse_recent_projects(USER_CONFIG_XML % ("a", "b", "c", "d"))
+          == [],
+          "no text, or a user.config with no RecentProjects (an older Pro), "
+          "is an empty list")
+    check(parse_recent_projects(config_xml % "") == []
+          and parse_recent_projects(config_xml % "<string/>") == [],
+          "an empty array, or a string with no text, is an empty list")
+    check(parse_recent_projects('<?xml version="1.0"?><configuration>'
+                                '&undefined;</configuration>') == []
+          and parse_recent_projects("<configuration><setting") == [],
+          "an undefined entity or truncated XML is an empty list, not a "
+          "traceback  <-- pinned defect")
+    twice = (config_xml % ("<string>%s|</string>" % a_path)).replace(
+        "</ArcGIS.Desktop.Settings>",
+        '<setting name="RecentProjects"><value><ArrayOfString><string>%s|'
+        '</string></ArrayOfString></value></setting>'
+        '</ArcGIS.Desktop.Settings>' % b_path)
+    check(parse_recent_projects(twice) == [a_path],
+          "when the setting appears twice the first one wins")
+    entity_env = recent_env([a_path])
+    entity_env._text[_norm(r"C:\Users\editor\user.config")] = (
+        '<?xml version="1.0"?><configuration>&undefined;</configuration>')
+    check(recent_projects(entity_env)[1] == []
+          and [p for p, _w, _c in recent_projects(entity_env)[0]] == [roads],
+          "a user.config that does not parse leaves the Documents scan "
+          "alone")
+    older = fake_healthy()
+    check(recent_projects(older) == (recent_projects(fake_healthy())[0], [])
+          and [p for p, _w, _c in recent_projects(older)[0]] == [roads],
+          "a Pro with no RecentProjects setting behaves as before")
+    no_config = fake_healthy()
+    no_config._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")].pop(
+        "UserConfigLocationRoaming")
+    no_config._env.pop("APPDATA")
+    check([p for p, _w, _c in recent_projects(no_config)[0]] == [roads],
+          "with no user.config at all the Documents scan still answers")
+
+    only_missing_env = recent_env([a_path + "|"],
+                                  [(r"C:\Users\editor\Documents\ArcGIS"
+                                    r"\Projects", [])])
+    om_found, om_missing = recent_projects(only_missing_env)
+    only_missing = decide_storage(om_found, om_missing)
+    check(om_found == [] and om_missing == [a_path]
+          and only_missing["status"] == "Info"
+          and only_missing["measured"] is False
+          and "listed by Pro, not on disk" in _join(only_missing["observed"])
+          and "no recently opened project" not in only_missing["result"],
+          "when everything Pro lists is gone the check is Info and "
+          "unmeasured, and says so instead of 'none found'")
+    nothing = decide_storage([], [])
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "no recently opened project was found" in nothing["result"],
+          "'none found' only when both lists are empty")
+    mixed = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")],
+                           [a_path])
+    check(mixed["status"] == "Pass" and "not on disk" in mixed["result"]
+          and "listed by Pro, not on disk" in _join(mixed["observed"]),
+          "a local project plus a missing one is a Pass that mentions the "
+          "missing one")
+
+    many = ["C:\\GIS\\p%d.aprx|" % n for n in range(15)]
+    capped = recent_env(many, [("C:\\GIS", [("p%d.aprx" % n, 10, n, 0, False)
+                                            for n in range(15)])])
+    check(len(recent_projects(capped)[0]) == 12 and len(capped.stat_calls)
+          == 12,
+          "the list is cut at the limit of 12, and no path past it is "
+          "stat'ed")
+    ghosts = recent_env(["C:\\gone\\g%d.aprx|" % n for n in range(40)])
+    ghost_missing = recent_projects(ghosts)[1]
+    check(len(ghosts.stat_calls) == RECENT_STAT_BUDGET
+          and len(ghost_missing) == RECENT_STAT_BUDGET,
+          "a long list of dead paths costs at most RECENT_STAT_BUDGET stats, "
+          "because one dead share can stall a stat for many seconds")
+    folder_env = recent_env([r"C:\GIS\sub.aprx|"],
+                            [(r"C:\GIS", [("sub.aprx", 0, 1, 0, True)])])
+    check(recent_projects(folder_env)[1] == [r"C:\GIS\sub.aprx"],
+          "a listed path that is a folder is not a project on disk")
+
+    real = Env()
+    here = os.path.abspath(__file__)
+    check(isinstance(real.file_mtime(here), float)
+          and real.file_mtime(os.path.dirname(here)) is None
+          and real.file_mtime(here + ".nowhere") is None
+          and real.file_mtime("bad\0name") is None,
+          "the real stat answers a time for a file, and None for a folder, "
+          "a missing path and a path the OS refuses")
 
     check(decide_kfm(None, None, [])["status"] == "Info",
           "an unreadable Documents path leaves redirection undetermined")
