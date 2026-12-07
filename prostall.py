@@ -5248,8 +5248,10 @@ def _norm(path):
 class FakeEnv(Env):
     """A stand-in workstation. Every read the probes make is answered here.
 
-    This is why the self-test runs identically on Windows and on Linux: no
-    probe reaches a registry, a socket, a process table or a disk.
+    Every probe the self-test drives through this class reaches no registry,
+    socket, process table or disk, which is why those assertions run
+    identically on Windows and on Linux. The self-test also exercises the real
+    Env separately, and runs the whole tool once on the machine it is on.
     """
 
     windows = True
@@ -5686,8 +5688,39 @@ def summarize(passed, failed):
     return ["%d assertions, 0 failed" % total], 0
 
 
+# The run defaults a self-test clears while it runs. A value the operator set
+# in the configuration block would otherwise reach the live end-to-end run:
+# a host to probe, a folder to write to, a browser to open.
+_QUIET_DEFAULTS = (("SDE_SERVER", None), ("PORTAL", None),
+                   ("REPORT_DIR", None), ("HTML_FILE", None),
+                   ("OPEN_HTML", False))
+
+
 def self_test():
-    """Assertions over the whole diagnostic. No registry, no socket, no disk."""
+    """Run the assertions with the run defaults cleared, then put them back.
+
+    The finally clause restores the defaults whatever the body does, because
+    a later caller in the same process must still see the operator's values.
+    """
+    saved = dict([(name, globals()[name]) for name, _quiet in _QUIET_DEFAULTS])
+    for name, quiet in _QUIET_DEFAULTS:
+        globals()[name] = quiet
+    try:
+        return globals()["_self_test_body"]()
+    finally:
+        globals().update(saved)
+
+
+def _self_test_body():
+    """Assertions over the whole diagnostic.
+
+    Most of them read a stand-in workstation. The reading-layer section and
+    the end-to-end run at the end are live: they read the real registry of the
+    machine, bind loopback sockets, write temporary directories that they
+    remove, and start small child programs such as tasklist and wevtutil.
+    They send no packet to any host and write no report outside a temporary
+    directory.
+    """
     import io
     import shutil
     import tempfile
@@ -7183,6 +7216,79 @@ def self_test():
         finally:
             globals()["Env"] = real_env
 
+    # self_test clears the run defaults, so a configuration block that names a
+    # host, a report folder or the browser cannot reach the live runs.
+    knobs = [name for name, _quiet in _QUIET_DEFAULTS]
+    outer = dict([(name, globals()[name]) for name in knobs])
+    real_body = globals()["_self_test_body"]
+    defaults_dir = tempfile.mkdtemp(prefix="prostall-defaults-")
+    configured = {"SDE_SERVER": "gisdb01", "PORTAL": "gis.example.org",
+                  "REPORT_DIR": os.path.join(defaults_dir, "reports"),
+                  "HTML_FILE": os.path.join(defaults_dir, "page.html"),
+                  "OPEN_HTML": True}
+    probed = []
+    seen = {}
+
+    def plain_run_under_defaults():
+        env = fake_healthy()
+        real_tcp = env.tcp
+
+        def spy(host, port, timeout_ms):
+            probed.append(host)
+            return real_tcp(host, port, timeout_ms)
+
+        env.tcp = spy
+        FakeEnv.opened[:] = []
+        seen["code"] = with_env(lambda: env, [])[0]
+        seen["inside"] = dict([(n, globals()[n]) for n in knobs])
+        return 4243
+
+    try:
+        globals().update(configured)
+        plain_run_under_defaults()
+        check(probed == ["gisdb01", "gis.example.org"]
+              and os.path.isdir(configured["REPORT_DIR"])
+              and os.path.isfile(configured["HTML_FILE"])
+              and FakeEnv.opened != [],
+              "a plain run with the defaults set does probe both hosts, write "
+              "both reports and open the page, so the checks below can see "
+              "what they guard against")
+        shutil.rmtree(configured["REPORT_DIR"])
+        os.remove(configured["HTML_FILE"])
+        del probed[:]
+        seen.clear()
+        globals()["_self_test_body"] = plain_run_under_defaults
+        check(self_test() == 4243 and seen["code"] in (0, 1, 2, 3),
+              "self_test returns what its body returns")
+        check(probed == [],
+              "with PORTAL and SDE_SERVER set, the self-test's own run makes "
+              "no tcp call  <-- pinned defect")
+        check(not os.path.exists(configured["REPORT_DIR"])
+              and not os.path.exists(configured["HTML_FILE"])
+              and FakeEnv.opened == [],
+              "and writes no report and opens no page  <-- pinned defect")
+        check(seen["inside"] == {"SDE_SERVER": None, "PORTAL": None,
+                                 "REPORT_DIR": None, "HTML_FILE": None,
+                                 "OPEN_HTML": False},
+              "because every run default is cleared while the body runs  "
+              "<-- pinned defect")
+        check(dict([(n, globals()[n]) for n in knobs]) == configured,
+              "and put back afterwards, so the operator's values survive  "
+              "<-- pinned defect")
+
+        def body_that_dies():
+            raise RuntimeError("the body failed")
+
+        globals()["_self_test_body"] = body_that_dies
+        raises(self_test, "an exception in the body still escapes",
+               kind=RuntimeError)
+        check(dict([(n, globals()[n]) for n in knobs]) == configured,
+              "and the defaults are restored even then  <-- pinned defect")
+    finally:
+        globals()["_self_test_body"] = real_body
+        globals().update(outer)
+        shutil.rmtree(defaults_dir, ignore_errors=True)
+
     code, message = quiet_main(["--timeout", "0"])
     check(code == 64, "a zero timeout is a usage error")
     check("--timeout" in message,
@@ -7421,7 +7527,22 @@ def self_test():
     # --------------------------------------------- the whole tool, on this box
     print("-" * 70)
     print("the tool end to end on the machine running this, read-only")
-    code, printed = captured(lambda: main(["--json"]))
+    def captured_probes(fn):
+        """captured(fn), plus every host a tcp probe was attempted on."""
+        hosts = []
+        real_tcp = Env.tcp
+        Env.tcp = lambda self, host, port, timeout_ms: (
+            hosts.append(host), (None, 0, "not probed by the self-test"))[1]
+        try:
+            (result, printed) = captured(fn)
+        finally:
+            Env.tcp = real_tcp
+        return result, printed, hosts
+
+    code, printed, json_probes = captured_probes(lambda: main(["--json"]))
+    check(json_probes == [],
+          "the live run attempts no tcp probe: no host is named, so no "
+          "packet is sent  <-- pinned defect")
     check(code in (0, 1, 2, 3),
           "a real run exits 0, 1, 2 or 3, whatever this machine turns out to "
           "be")
@@ -7444,17 +7565,27 @@ def self_test():
 
     report_dir = tempfile.mkdtemp(prefix="prostall-live-report-")
     try:
-        code, printed = captured(
+        code, printed, report_probes = captured_probes(
             lambda: main(["--report", os.path.join(report_dir, "out"),
                           "--verbose", "--no-open"]))
+        check(report_probes == [],
+              "the live --report run probes no host either")
         written = sorted(os.listdir(os.path.join(report_dir, "out")))
         check(len(written) == 3,
               "--report writes exactly three files, and creates the directory")
         check("report :" in printed, "and names both of them on the console")
-        check("They can cause lost edits:" in printed
-              or "Overall: 0 problem(s), 0 warning(s)" in printed,
-              "a real run either lists what to act on first or reports nothing "
-              "failing")
+        json_name = [n for n in written if n.endswith(".json")][0]
+        handle = io.open(os.path.join(report_dir, "out", json_name),
+                         encoding="utf-8")
+        report_document = json.load(handle)
+        handle.close()
+        has_dataloss_step = [c["id"] for c in report_document["checks"]
+                             if c["status"] in ("Fail", "Warn") and c["fix"]
+                             and c["dataloss"]] != []
+        check(("They can cause lost edits:" in printed) is has_dataloss_step,
+              "the lost-edits heading is printed exactly when a data-loss step "
+              "exists, whatever this machine turns out to be  "
+              "<-- pinned defect")
     finally:
         shutil.rmtree(report_dir, ignore_errors=True)
 
@@ -8344,6 +8475,11 @@ def self_test():
                               applied=[])),
           "and a run that measured nothing does not claim to be healthy")
     html_dir = tempfile.mkdtemp(prefix="prostall-html-")
+    # self_test clears OPEN_HTML for the live runs. These runs go through
+    # FakeEnv.open_file, which opens nothing, and they assert the shipped
+    # default of opening the page.
+    quiet_open = globals()["OPEN_HTML"]
+    globals()["OPEN_HTML"] = True
     try:
         target = os.path.join(html_dir, "sub", "report.html")
         FakeEnv.opened[:] = []
@@ -8380,6 +8516,7 @@ def self_test():
               "with --json the page is still written and stdout stays one "
               "document")
     finally:
+        globals()["OPEN_HTML"] = quiet_open
         shutil.rmtree(html_dir, ignore_errors=True)
 
     # ------------------------------------------------- the one-click launcher
