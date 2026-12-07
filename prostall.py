@@ -92,6 +92,8 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-34": True,   # Remote, virtual and multi-session hosts
+    "PF-59": True,   # Graphics adapter, video memory and driver
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -137,6 +139,15 @@ CACHE_STALE_RATIO = 0.8
 CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
 INDEX_MANY_CONNECTIONS = 10
+
+# Graphics. Esri recommends 8 GB or more of video memory and sets no minimum.
+# A card sold as 8 GB reports a little under 8 GiB, so the floor sits below
+# it. The 4K pixel count and the 24-month driver age are this tool's
+# allowances, not Esri figures.
+GPU_VRAM_MIN_GB = 7.5
+GPU_4K_PIXELS = 3840 * 2160
+GPU_DRIVER_MAX_MONTHS = 24
+GIB = float(1024 ** 3)
 
 # The event timeline reads this many days back, and at most this many events
 # per log. A log that hits the cap is reported as capped, not as complete.
@@ -250,6 +261,11 @@ EMPTY_GDBTABLE_BYTES = 4096
 HIGH_PERFORMANCE_PLAN = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 GPU_PREFERENCE_KEY = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences"
 GPU_PREFERENCE_WANTED = "GpuPreference=2;"
+DISPLAY_CLASS_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control\Class"
+                     r"\{4d36e968-e325-11ce-bfc1-08002be10318}")
+NT_VERSION_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+SM_REMOTESESSION = 0x1000
+SM_REMOTECONTROL = 0x2001
 PRO_REG_KEY = r"HKLM\SOFTWARE\ESRI\ArcGISPro"
 PRO_USER_KEY = r"HKCU\Software\ESRI\ArcGISPro"
 
@@ -1942,6 +1958,290 @@ def decide_addins(folders, cache_path, cached):
                "an add-in is the usual cause even when its folder is local.")
 
 
+GPU_VENDORS = {"10de": "NVIDIA", "1002": "AMD", "8086": "Intel"}
+
+
+def adapter_record(desc, provider, version, date, device_id, vram, capped):
+    """One display adapter, classified from its ids and not from its name.
+
+    A name can be localized or supplied by the driver. The device id and the
+    provider are not. Real means a PCI or ACPI device: that excludes
+    root-enumerated virtual and indirect display drivers, software devices and
+    Hyper-V Video (a vmbus device). A Microsoft driver on a generic display
+    class id (basicdisplay, basicrender, pci\\cc_03..) is the fallback driver,
+    not a card. UNCONFIRMED: the exact basic-driver ids on every Windows
+    build, so a fallback driver on an unusual id can still count as real.
+
+    integrated is a heuristic, UNCONFIRMED for AMD: an Intel part is
+    integrated unless it is named like a discrete Arc model, and an AMD part is
+    integrated when its name ends in "Graphics".
+    """
+    low = (device_id or "").lower()
+    maker = (provider or "").lower()
+    found = re.search(r"ven_([0-9a-f]{4})", low)
+    vendor = GPU_VENDORS.get(found.group(1)) if found else None
+    name = (desc or "").lower().strip()
+    if not low.startswith(("pci\\", "acpi\\")):
+        real, reason = False, "a virtual or software device"
+    elif "microsoft" in maker and ("basicdisplay" in low or "basicrender" in low
+                                   or "\\cc_03" in low):
+        real, reason = False, "Microsoft basic display driver"
+    else:
+        real, reason = True, ""
+    integrated = ((vendor == "Intel"
+                   and not re.search(r"\barc\b\D*\b[ab]\d{2,3}", name))
+                  or (vendor == "AMD" and name.endswith("graphics")))
+    return {"desc": desc, "provider": provider, "version": version,
+            "date": date, "id": device_id, "vram": vram, "capped": capped,
+            "real": real, "reason": reason, "vendor": vendor,
+            "integrated": integrated and real}
+
+
+def parse_driver_date(text):
+    """(year, month, day) from the registry's M-D-YYYY, or None.
+
+    The format is confirmed on an English workstation only. Anything that is
+    not three integers forming a real date gives no date, and so no verdict.
+    """
+    try:
+        month, day, year = [int(part) for part in ("%s" % text).split("-")]
+    except ValueError:
+        return None
+    if 1 <= month <= 12 and 1 <= day <= 31 and 1990 <= year <= 2200:
+        return year, month, day
+    return None
+
+
+def _adapter_line(adapter):
+    if not adapter["real"]:
+        return "%s: not a real adapter (%s)%s" % (
+            adapter["desc"], adapter["reason"],
+            ", " + adapter["provider"] if adapter["provider"] else "")
+    date = parse_driver_date(adapter["date"])
+    if adapter["vram"] and adapter["capped"]:
+        memory = ("video memory reads %.1f GB, a 32-bit value capped at 4 GB"
+                  % (adapter["vram"] / GIB))
+    elif adapter["vram"]:
+        memory = "%.1f GB video memory" % (adapter["vram"] / GIB)
+    else:
+        memory = "video memory not reported"
+    return "%s: real adapter, %s, driver %s dated %s, %s" % (
+        adapter["desc"], adapter["provider"] or "unknown maker",
+        adapter["version"] or "unknown",
+        "%04d-%02d-%02d" % date if date else "an unrecognised date", memory)
+
+
+def decide_graphics(adapters, modes, client_console, now):
+    """PF-59. Graphics adapter, video memory and driver.
+
+    adapters: adapter_record dicts, or None when the display class key could
+    not be read. modes: [(width, height, adapter name)] for the outputs on
+    the desktop, or None. client_console: True only when the session is a
+    local console on a client edition of Windows. now: epoch seconds.
+
+    Win32_VideoController.AdapterRAM and HardwareInformation.MemorySize are
+    32-bit and saturate near 4 GB, so a 12 GB card reads as 4 GB. Video memory
+    is judged only from the 64-bit qwMemorySize.
+    """
+    title = "Graphics adapter, video memory and driver"
+    if adapters is None:
+        return dict(
+            cid="PF-59", category="Hardware", status="Info", measured=False,
+            title=title,
+            result="Could not check: the graphics adapters could not be read.",
+            observed="The display adapter list in the registry could not be "
+                     "read, so no graphics verdict is given.",
+            expected="At least one real graphics card.",
+            fix="Look under Settings > System > Display > Advanced display.")
+    real = [a for a in adapters if a["real"]]
+    fake_names = set([a["desc"].lower() for a in adapters if not a["real"]])
+    real_names = set([a["desc"].lower() for a in real])
+    shown = [(w, h) for w, h, name in (modes or [])
+             if name.lower() not in fake_names or name.lower() in real_names]
+    pixels = sum([w * h for w, h in shown]) if shown else None
+    observed = [_adapter_line(a) for a in adapters]
+    if shown:
+        observed.append("displays on real adapters: %s"
+                        % ", ".join(["%dx%d" % size for size in shown]))
+    if not real:
+        warn = bool(client_console)
+        return dict(
+            cid="PF-59", category="Hardware", title=title,
+            status="Warn" if warn else "Info",
+            result="No real graphics adapter was found, so Pro uses an "
+                   "emulated GPU." if warn else
+                   "No real graphics adapter was found. On a server or a "
+                   "remote session that can be normal.",
+            observed=observed,
+            expected="A real graphics card with 8 GB or more of video memory.",
+            impact="Without a GPU, Pro draws on the CPU. Maps and scenes draw "
+                   "slowly, and 3D may not draw at all. WARP is the usual "
+                   "name for this fallback (UNCONFIRMED on Esri's page).",
+            fix="Install the graphics driver from the card maker, not the "
+                "Microsoft Basic Display Adapter. On a remote or virtual "
+                "desktop, ask IT for a GPU-backed session.")
+    findings = []
+    discrete = [a for a in real if not a["integrated"]]
+    if not discrete:
+        findings.append((
+            "Info", "Only an integrated graphics adapter was found (%s)."
+            % ", ".join([a["desc"] for a in real]),
+            "Esri recommends a discrete graphics card."))
+    exact = [a["vram"] for a in discrete if a["vram"] and not a["capped"]]
+    capped = [a for a in discrete if a["vram"] and a["capped"]]
+    notes = ""
+    if exact and max(exact) / GIB < GPU_VRAM_MIN_GB:
+        gb = max(exact) / GIB
+        big = pixels is not None and pixels >= GPU_4K_PIXELS
+        findings.append((
+            "Warn" if big else "Info",
+            "The largest graphics card has %.1f GB of video memory; Esri "
+            "recommends 8 GB or more%s." % (
+                gb, ", and more for 4K, which is what these displays total"
+                if big else ""),
+            "Use a card with 8 GB or more of video memory."))
+    elif not exact and capped:
+        notes = (" Video memory is only available as a value capped at 4 GB, "
+                 "so it was not judged.")
+    clock = time.gmtime(now)
+    now_months = clock.tm_year * 12 + clock.tm_mon
+    stale = []
+    for a in real:
+        date = parse_driver_date(a["date"])
+        if date and now_months - (date[0] * 12 + date[1]) > GPU_DRIVER_MAX_MONTHS:
+            stale.append(a["desc"])
+    if stale:
+        findings.append((
+            "Info", "The driver for %s is more than %d months old."
+            % (", ".join(stale), GPU_DRIVER_MAX_MONTHS),
+            "Install the current driver from the card maker's website."))
+    windows_update = [a["desc"] for a in real if a["vendor"]
+                      and "microsoft" in (a["provider"] or "").lower()]
+    if windows_update:
+        findings.append((
+            "Info", "%s uses a driver supplied by Microsoft, usually an older "
+            "one than the maker's." % ", ".join(windows_update),
+            "Install the driver from the card maker's website. Esri warns "
+            "that Windows Update recommends a much older driver."))
+    if not findings:
+        return dict(
+            cid="PF-59", category="Hardware", status="Pass", title=title,
+            result="Pro has a real graphics card: %s%s.%s" % (
+                ", ".join([a["desc"] for a in real]),
+                " with %.1f GB of video memory" % (max(exact) / GIB)
+                if exact else "", notes),
+            observed=observed,
+            expected="A real graphics card with 8 GB or more of video memory.")
+    status = "Warn" if [f for f in findings if f[0] == "Warn"] else "Info"
+    return dict(
+        cid="PF-59", category="Hardware", status=status, title=title,
+        result=" ".join([f[1] for f in findings]) + notes,
+        observed=observed,
+        expected="A real, discrete graphics card with 8 GB or more of video "
+                 "memory and the maker's current driver.",
+        impact="A weak card or an old driver makes maps and scenes draw "
+               "slowly, and an unstable driver can freeze Pro. It does not "
+               "affect saved data.",
+        fix=" ".join([f[2] for f in findings]))
+
+
+def session_protocol(name):
+    """The remote protocol named by SESSIONNAME, which carries no more."""
+    low = (name or "").lower()
+    if low.startswith("rdp-"):
+        return "RDP"
+    if low.startswith("ica-"):
+        return "Citrix"
+    return "remote"
+
+
+def decide_remote_session(session, counts, real_gpus):
+    """PF-34. Remote, virtual and multi-session hosts.
+
+    session: {"remote", "shadowed", "name", "install", "edition"}. remote and
+    shadowed are GetSystemMetrics values, None when they could not be asked.
+    counts: (active, disconnected) sessions other than session 0, or None.
+    real_gpus: the PF-59 real adapter count, None when PF-59 did not measure.
+
+    SM_REMOTESESSION is 0 for a console and also when the call fails, so only a
+    failed load is unreadable. PCoIP and Blast may leave it at 0 (UNCONFIRMED).
+    """
+    title = "Remote, virtual and multi-session hosts"
+    if session["remote"] is None:
+        return dict(
+            cid="PF-34", category="System", status="Info", measured=False,
+            title=title,
+            result="Could not check: the session type could not be read.",
+            observed="GetSystemMetrics could not be called, so it is unknown "
+                     "whether this is a remote session.",
+            expected="A local console session on one user's computer.",
+            fix="Run prostall in the editor's own session.")
+    remote = session["remote"] != 0
+    install = (session["install"] or "").lower()
+    edition = (session["edition"] or "").lower()
+    server = install.startswith("server") or edition == "serverrdsh"
+    kind = session_protocol(session["name"])
+    observed = ["session metric: %s (%s)" % (
+        session["remote"], "remote session" if remote else "console"),
+        "session name: %s" % (session["name"] or "<not set>"),
+        "Windows: installation type %s, edition %s"
+        % (session["install"] or "<absent>", session["edition"] or "<absent>")]
+    if session["shadowed"]:
+        observed.append("session is being shadowed (remote control)")
+    if counts is None:
+        observed.append("sessions: not counted")
+    else:
+        observed.append("sessions: %d active, %d disconnected"
+                        % (counts[0], counts[1]))
+    observed.append("real graphics adapters: %s" % (
+        "not assessed" if real_gpus is None else real_gpus))
+    findings = []
+    if server and counts is not None and counts[0] > 1:
+        findings.append((
+            "Warn", "This Windows Server may be multi-session: %d sessions "
+            "are active. Esri does not support several concurrent Pro "
+            "sessions on one server. Server allows two administrator RDP "
+            "sessions, so check who is signed in." % counts[0],
+            "Ask IT how many people run Pro on this host."))
+    if remote and real_gpus is None:
+        findings.append((
+            "Info", "This is a %s session. The GPU was not assessed." % kind,
+            ""))
+    elif remote and real_gpus == 0:
+        findings.append((
+            "Warn", "This is a %s session with no real graphics adapter. "
+            "Esri recommends GPU acceleration for virtual desktops." % kind,
+            "Ask IT for a GPU-backed virtual desktop."))
+    elif remote:
+        findings.append((
+            "Info", "This is a %s session with a real graphics adapter."
+            % kind, ""))
+    if not findings and server and counts is None:
+        return dict(
+            cid="PF-34", category="System", status="Info", measured=False,
+            title=title,
+            result="Could not check: the sessions on this server were not "
+                   "counted.",
+            observed=observed,
+            expected="One Pro session per Windows Server.",
+            fix="Run prostall in the editor's own session.")
+    expected = ("A local console session, or one Pro session per host with "
+                "a GPU.")
+    if not findings:
+        return dict(
+            cid="PF-34", category="System", status="Pass", title=title,
+            result="This is a local console session.", observed=observed,
+            expected=expected)
+    status = ("Warn" if [f for f in findings if f[0] == "Warn"] else "Info")
+    return dict(
+        cid="PF-34", category="System", status=status, title=title,
+        result=" ".join([f[1] for f in findings]), observed=observed,
+        expected=expected,
+        impact="Without a GPU, a remote desktop draws maps on the CPU, and "
+               "several Pro sessions on one server compete for it.",
+        fix=" ".join([f[2] for f in findings if f[2]]))
+
+
 # ------------------------------------------------ the causes added in 1.6
 
 def as_list(value):
@@ -2918,6 +3218,137 @@ class Env(object):
         except Exception:
             return None, None
 
+    def system_metric(self, index):
+        """GetSystemMetrics(index), or None when it could not be called.
+
+        The call returns 0 on failure too, so a 0 cannot be told from "no".
+        None means only that user32 or ctypes was unavailable.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            return int(ctypes.WinDLL("user32").GetSystemMetrics(index))
+        except Exception:
+            return None
+
+    def wts_session_count(self):
+        """(active, disconnected) sessions other than session 0, or None.
+
+        Counts only, never names. Asks the local server, which a standard user
+        may do. Listener entries are not sessions and are skipped.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class SessionInfo(ctypes.Structure):
+                _fields_ = [("SessionId", wintypes.DWORD),
+                            ("WinStationName", wintypes.LPWSTR),
+                            ("State", ctypes.c_int)]
+
+            wtsapi = ctypes.WinDLL("wtsapi32")
+            enum = wtsapi.WTSEnumerateSessionsW
+            enum.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                             ctypes.POINTER(ctypes.POINTER(SessionInfo)),
+                             ctypes.POINTER(wintypes.DWORD)]
+            enum.restype = wintypes.BOOL
+            release = wtsapi.WTSFreeMemory
+            release.argtypes = [ctypes.c_void_p]
+            release.restype = None
+            found = ctypes.POINTER(SessionInfo)()
+            count = wintypes.DWORD(0)
+            if not enum(None, 0, 1, ctypes.byref(found), ctypes.byref(count)):
+                return None
+            try:
+                states = [found[n].State for n in range(count.value)
+                          if found[n].SessionId != 0]
+            finally:
+                release(found)
+            return states.count(0), states.count(4)   # WTSActive, WTSDisconnected
+        except Exception:
+            return None
+
+    def display_modes(self):
+        """[(width, height, adapter name)] for each output on the desktop.
+
+        Mirroring drivers are skipped. These are physical pixels whatever this
+        process's DPI awareness. None when it could not be read.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class DisplayDevice(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("DeviceName", wintypes.WCHAR * 32),
+                            ("DeviceString", wintypes.WCHAR * 128),
+                            ("StateFlags", wintypes.DWORD),
+                            ("DeviceID", wintypes.WCHAR * 128),
+                            ("DeviceKey", wintypes.WCHAR * 128)]
+
+            class DevMode(ctypes.Structure):
+                _fields_ = [("dmDeviceName", wintypes.WCHAR * 32),
+                            ("dmSpecVersion", wintypes.WORD),
+                            ("dmDriverVersion", wintypes.WORD),
+                            ("dmSize", wintypes.WORD),
+                            ("dmDriverExtra", wintypes.WORD),
+                            ("dmFields", wintypes.DWORD),
+                            ("dmPrinterOrDisplayUnion", ctypes.c_short * 8),
+                            ("dmColor", ctypes.c_short),
+                            ("dmDuplex", ctypes.c_short),
+                            ("dmYResolution", ctypes.c_short),
+                            ("dmTTOption", ctypes.c_short),
+                            ("dmCollate", ctypes.c_short),
+                            ("dmFormName", wintypes.WCHAR * 32),
+                            ("dmLogPixels", wintypes.WORD),
+                            ("dmBitsPerPel", wintypes.DWORD),
+                            ("dmPelsWidth", wintypes.DWORD),
+                            ("dmPelsHeight", wintypes.DWORD),
+                            ("dmDisplayFlags", wintypes.DWORD),
+                            ("dmDisplayFrequency", wintypes.DWORD),
+                            ("dmICMMethod", wintypes.DWORD),
+                            ("dmICMIntent", wintypes.DWORD),
+                            ("dmMediaType", wintypes.DWORD),
+                            ("dmDitherType", wintypes.DWORD),
+                            ("dmReserved1", wintypes.DWORD),
+                            ("dmReserved2", wintypes.DWORD),
+                            ("dmPanningWidth", wintypes.DWORD),
+                            ("dmPanningHeight", wintypes.DWORD)]
+
+            user32 = ctypes.WinDLL("user32")
+            user32.EnumDisplayDevicesW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.POINTER(DisplayDevice), wintypes.DWORD]
+            user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+            user32.EnumDisplaySettingsW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DevMode)]
+            user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+            modes = []
+            for index in range(64):
+                device = DisplayDevice()
+                device.cb = ctypes.sizeof(DisplayDevice)
+                if not user32.EnumDisplayDevicesW(None, index,
+                                                  ctypes.byref(device), 0):
+                    break
+                # 1 attached to the desktop, 8 a mirroring driver
+                if not device.StateFlags & 1 or device.StateFlags & 8:
+                    continue
+                mode = DevMode()
+                mode.dmSize = ctypes.sizeof(DevMode)
+                if user32.EnumDisplaySettingsW(device.DeviceName, 0xFFFFFFFF,
+                                               ctypes.byref(mode)):
+                    modes.append((int(mode.dmPelsWidth),
+                                  int(mode.dmPelsHeight),
+                                  device.DeviceString))
+            return modes
+        except Exception:
+            return None
+
     def disk(self, root):
         """(total_bytes, free_bytes) for a volume, or None."""
         try:
@@ -3476,6 +3907,73 @@ def probe_gpu_preference(env, facts):
                                 env.registry_readable())
 
 
+def display_adapters(env):
+    """Every display adapter in the class key, or None when none was read.
+
+    Subkeys without a DriverDesc (Configuration, Properties) are not adapters,
+    and 0000 is not assumed to be the primary one. An empty list is None: the
+    key being unreadable and the key holding no adapter look the same here,
+    and only the first is a failed read.
+    """
+    if not env.registry_readable():
+        return None
+    adapters = []
+    for sub in env.reg_subkeys(DISPLAY_CLASS_KEY):
+        path = DISPLAY_CLASS_KEY + "\\" + sub
+        desc = env.reg(path, "DriverDesc")
+        if not desc:
+            continue
+        # The 64-bit value is the real size. The 32-bit one saturates at 4 GB
+        # and is used only when the 64-bit one is missing.
+        wide = env.reg(path, "HardwareInformation.qwMemorySize")
+        narrow = env.reg(path, "HardwareInformation.MemorySize")
+        if isinstance(wide, int) and wide > 0:
+            vram, capped = wide, False
+        elif isinstance(narrow, int) and narrow > 0:
+            vram, capped = narrow, True
+        else:
+            vram, capped = None, False
+        adapters.append(adapter_record(
+            "%s" % desc, env.reg(path, "ProviderName"),
+            env.reg(path, "DriverVersion"), env.reg(path, "DriverDate"),
+            env.reg(path, "MatchingDeviceId"), vram, capped))
+    return adapters or None
+
+
+def real_gpu_adapters(env):
+    """The real graphics adapters, or None when the list could not be read."""
+    adapters = display_adapters(env)
+    return None if adapters is None else [a for a in adapters if a["real"]]
+
+
+def session_facts(env, facts):
+    """What the session is, asked once per run and shared by PF-59 and PF-34."""
+    if "session" not in facts:
+        facts["session"] = {
+            "remote": env.system_metric(SM_REMOTESESSION),
+            "shadowed": env.system_metric(SM_REMOTECONTROL),
+            "name": env.getenv("SESSIONNAME"),
+            "install": env.reg(NT_VERSION_KEY, "InstallationType"),
+            "edition": env.reg(NT_VERSION_KEY, "EditionID")}
+    return facts["session"]
+
+
+def probe_graphics(env, facts):
+    adapters = display_adapters(env)
+    facts["real_gpus"] = (None if adapters is None
+                          else len([a for a in adapters if a["real"]]))
+    session = session_facts(env, facts)
+    console = (session["remote"] == 0
+               and (session["install"] or "").lower() == "client")
+    return decide_graphics(adapters, env.display_modes(), console, env.now())
+
+
+def probe_remote_session(env, facts):
+    session = session_facts(env, facts)
+    return decide_remote_session(session, env.wts_session_count(),
+                                 facts.get("real_gpus"))
+
+
 def probe_memory(env, facts):
     total, free = env.memory()
     return decide_memory(total, free)
@@ -3808,6 +4306,10 @@ def registrations(env, facts, opts):
          lambda: probe_dns(env, facts, opts)),
         ("PF-33", "ArcGISPro", "Add-ins loaded at start-up", False,
          lambda: probe_addins(env, facts)),
+        ("PF-59", "Hardware", "Graphics adapter, video memory and driver",
+         False, lambda: probe_graphics(env, facts)),
+        ("PF-34", "System", "Remote, virtual and multi-session hosts", False,
+         lambda: probe_remote_session(env, facts)),
     ]
 
 
@@ -5259,7 +5761,7 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None):
+                 dns=None, metrics=None, sessions=None, modes=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -5281,6 +5783,9 @@ class FakeEnv(Env):
         self._zips = dict([(_norm(k), v) for k, v in (zips or {}).items()])
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
+        self._metrics = dict(metrics or {})
+        self._sessions = sessions
+        self._modes = modes
         self.zip_reads = []
         self.written = []
 
@@ -5382,6 +5887,15 @@ class FakeEnv(Env):
     def power_plan(self):
         return self._power
 
+    def system_metric(self, index):
+        return self._metrics.get(index)
+
+    def wts_session_count(self):
+        return self._sessions
+
+    def display_modes(self):
+        return self._modes
+
     def tcp(self, host, port, timeout_ms):
         return self._tcp.get(host, (False, timeout_ms,
                                     "no answer within %d ms" % timeout_ms))
@@ -5474,7 +5988,56 @@ def aprx_texts(home, gdb, rate):
             ("Index/thumbnail.json", "not json at all")]
 
 
-def fake_healthy():
+def display_class(*cards):
+    """Registry fixtures for the display class key.
+
+    cards: (description, provider, device id, driver date, qwMemorySize or
+    None, MemorySize or None). Two subkeys that are not adapters come with
+    them, as on a real machine.
+    """
+    reg = {}
+    names = []
+    for number, (desc, provider, device_id, date, wide, narrow) in enumerate(
+            cards):
+        name = "%04d" % number
+        names.append(name)
+        values = {"DriverDesc": desc, "ProviderName": provider,
+                  "DriverVersion": "1.0.0.1", "DriverDate": date,
+                  "MatchingDeviceId": device_id}
+        if wide is not None:
+            values["HardwareInformation.qwMemorySize"] = wide
+        if narrow is not None:
+            values["HardwareInformation.MemorySize"] = narrow
+        reg[DISPLAY_CLASS_KEY + "\\" + name] = values
+    reg[DISPLAY_CLASS_KEY + r"\Configuration"] = {}
+    reg[DISPLAY_CLASS_KEY + r"\Properties"] = {}
+    return reg, names + ["Configuration", "Properties"]
+
+
+RTX_4070 = ("NVIDIA GeForce RTX 4070", "NVIDIA",
+            r"PCI\VEN_10DE&DEV_2786&SUBSYS_513B17AA", "5-5-2023",
+            12878610432, 4293918720)
+VIRTUAL_DISPLAY = ("Virtual Display Driver", "MikeTheTech", r"Root\MttVDD",
+                   "1-1-2023", None, None)
+
+
+def with_gpu(env, cards, modes, remote=0, name="Console", install="Client",
+             edition="Professional", sessions=(1, 0)):
+    """Give a stand-in machine its graphics adapters and its session."""
+    reg, names = display_class(*cards)
+    for path, values in reg.items():
+        env._reg[_norm(path)] = values
+    env._subkeys[_norm(DISPLAY_CLASS_KEY)] = names
+    env._reg[_norm(NT_VERSION_KEY)] = {"InstallationType": install,
+                                       "EditionID": edition}
+    env._env["SESSIONNAME"] = name
+    env._metrics = {SM_REMOTESESSION: remote, SM_REMOTECONTROL: 0}
+    env._sessions = sessions
+    env._modes = modes
+    return env
+
+
+def _healthy_machine():
     """A workstation with nothing wrong with it."""
     home = r"C:\Users\editor"
     docs = home + r"\Documents"
@@ -5543,7 +6106,7 @@ def fake_healthy():
                                           False)})
 
 
-def fake_sick():
+def _sick_machine():
     """The workstation from the story. Everything that can be wrong, is."""
     home = r"C:\Users\editor"
     docs = home + r"\OneDrive - Example\Documents"
@@ -5660,6 +6223,21 @@ def fake_sick():
                      "2026-09-02T14:29:55", [r"\\files\gis"], 3)), None)},
         zips={projects + r"\Addresses.aprx":
                   (aprx_texts(".", "Addresses.gdb", 30), False)})
+
+
+def fake_healthy():
+    """A workstation with nothing wrong with it, graphics and session included."""
+    return with_gpu(_healthy_machine(), [RTX_4070], [(2560, 1440, RTX_4070[0])])
+
+
+def fake_sick():
+    """The sick workstation, with a small card on a 4K display, over RDP."""
+    cards = [("Intel(R) UHD Graphics 630", "Intel",
+              r"PCI\VEN_8086&DEV_9BC4", "3-1-2019", None, 1073741824),
+             ("NVIDIA T600", "NVIDIA", r"PCI\VEN_10DE&DEV_1FB1", "5-5-2023",
+              4 * 1024 ** 3, 4293918720)]
+    return with_gpu(_sick_machine(), cards, [(3840, 2160, "NVIDIA T600")],
+                    remote=1, name="RDP-Tcp#3")
 
 
 def fake_bare():
@@ -6686,6 +7264,7 @@ def self_test():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
+        "PF-34": "Info", "PF-59": "Warn",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -8381,6 +8960,344 @@ def self_test():
               "document")
     finally:
         shutil.rmtree(html_dir, ignore_errors=True)
+
+    # ------------------------------------------ graphics and remote sessions
+    print("-" * 70)
+    print("graphics adapter, video memory, driver and remote sessions")
+    def graphics_and_sessions():
+        gb = float(1024 ** 3)
+
+        def card(desc, device_id, vram=None, capped=False, provider="NVIDIA",
+                 date="5-5-2023"):
+            return adapter_record(desc, provider, "1.0", date, device_id, vram,
+                                  capped)
+
+        nv = r"PCI\VEN_10DE&DEV_2786"
+        gfx = lambda adapters, modes=None, console=True: make_check(
+            **decide_graphics(adapters, modes, console, 1700000000.0))
+        stand_in = with_gpu(FakeEnv(), [RTX_4070, VIRTUAL_DISPLAY],
+                            [(2560, 1440, RTX_4070[0])])
+        found_adapters = display_adapters(stand_in)
+        check(len(found_adapters) == 2,
+              "the Configuration and Properties subkeys have no DriverDesc, so "
+              "they are not adapters")
+        check(len(real_gpu_adapters(stand_in)) == 1
+              and real_gpu_adapters(stand_in)[0]["desc"] == RTX_4070[0],
+              "of the card and the virtual display driver, only the card is real")
+        found = gfx(found_adapters, stand_in.display_modes())
+        check(found["status"] == "Pass" and "12.0 GB" in found["result"],
+              "a 12 GB card whose 32-bit memory value reads 4 GB passes and "
+              "reports 12 GB: the 64-bit value is the size, the 32-bit one "
+              "saturates at 4 GB  <-- pinned defect")
+        check("Virtual Display Driver: not a real adapter" in found["observed"],
+              "and the virtual display driver is listed as not real")
+        check(display_adapters(FakeEnv()) is None
+              and display_adapters(with_gpu(FakeEnv(), [], None)) is None,
+              "no adapter in the key is an unread list, not a machine without a "
+              "card")
+        check(gfx(None)["status"] == "Info" and gfx(None)["measured"] is False,
+              "an unreadable adapter list is unmeasured")
+
+        check(not card("a", r"Root\MttVDD")["real"]
+              and not card("a", r"VMBUS\{5620e0c7}")["real"]
+              and not card("a", r"SWD\BASICDISPLAY")["real"],
+              "root, vmbus and software devices are not real adapters")
+        check(card("a", r"ACPI\QCOM0E04")["real"] and card("a", nv)["real"],
+              "an ACPI device (Snapdragon) and a PCI device are real")
+        check(not card("a", r"PCI\CC_030000", provider="Microsoft")["real"]
+              and card("a", nv, provider="Microsoft")["real"],
+              "a Microsoft driver on a generic display class id is the fallback "
+              "driver, but one on a named NVIDIA device is a real card")
+        check(not card("Microsoft Basic Display Adapter", r"Root\BasicDisplay",
+                       provider="Microsoft")["real"],
+              "the basic display driver is not a real adapter")
+
+        basic = card("Microsoft Basic Display Adapter", r"PCI\CC_030000",
+                     provider="Microsoft")
+        check(gfx([basic])["status"] == "Warn"
+              and "emulated" in gfx([basic])["result"],
+              "only the basic display driver on a client console warns that Pro "
+              "uses an emulated GPU")
+        check(gfx([basic], console=False)["status"] == "Info"
+              and gfx([basic], console=None)["status"] == "Info",
+              "the same on a server or a remote session, or when the session is "
+              "unknown, is Info")
+        check(gfx([card("a", nv, 4 * 1024 ** 3)],
+                  [(3840, 2160, "a")])["status"] == "Warn",
+              "4 GB of video memory on a 4K display warns")
+        check(gfx([card("a", nv, 6 * 1024 ** 3)],
+                  [(1920, 1080, "a")])["status"] == "Info",
+              "6 GB on a smaller display is Info: Esri recommends 8 GB")
+        check(gfx([card("a", nv, 4 * 1024 ** 3)], [(1920, 1080, "a")])["status"]
+              == "Info" and gfx([card("a", nv, 4 * 1024 ** 3)])["status"] == "Info",
+              "and so is a small card when the displays are small or unknown")
+        check(gfx([card("a", nv, 8573157376)])["status"] == "Pass"
+              and gfx([card("a", nv, int(7.49 * gb))])["status"] == "Info"
+              and gfx([card("a", nv, int(7.5 * gb))])["status"] == "Pass",
+              "an 8 GB card reports a little under 8 GiB and passes: the floor is "
+              "7.5 GB, inclusive")
+        capped = gfx([card("a", nv, 4293918720, capped=True)],
+                     [(3840, 2160, "a")])
+        check(capped["status"] == "Pass" and "capped" in capped["result"],
+              "when only the 32-bit value exists, video memory is not judged, even "
+              "on a 4K display, and the text says it is capped")
+        check(gfx([card("a", nv)])["status"] == "Pass",
+              "a card that reports no video memory is not judged either")
+        mixed = [card("a", nv, 4 * 1024 ** 3), card("Virtual Display Driver",
+                                                     r"Root\MttVDD")]
+        check(gfx(mixed, [(1920, 1080, "a"), (3840, 2160,
+                                              "Virtual Display Driver")]
+                  )["status"] == "Info",
+              "an output on a virtual display driver adds no pixels, so it cannot "
+              "turn a small card on one monitor into a 4K warning")
+        check(gfx([card("a", nv, 4 * 1024 ** 3)],
+                  [(1920, 1080, "a"), (1920, 1080, "a"), (1920, 1080, "a"),
+                   (1920, 1080, "a")])["status"] == "Warn",
+              "four 1080p displays total at least one 4K display")
+
+        old = lambda date: gfx([card("a", nv, 12 * 1024 ** 3, date=date)])
+        check(old("9-1-2021")["status"] == "Info"
+              and old("10-1-2021")["status"] == "Info"
+              and old("11-1-2021")["status"] == "Pass",
+              "a driver more than 24 months old is Info, and exactly 24 months "
+              "is not")
+        check(old("2023/05/05")["status"] == "Pass"
+              and old("13-1-2023")["status"] == "Pass"
+              and old(None)["status"] == "Pass" and old("a-b-c")["status"]
+              == "Pass",
+              "a driver date that is not M-D-YYYY gives no date verdict")
+        check(parse_driver_date("5-5-2026") == (2026, 5, 5)
+              and parse_driver_date("5-5") is None,
+              "the registry date is month, day, year")
+        check(gfx([card("NVIDIA GeForce", nv, 12 * 1024 ** 3,
+                        provider="Microsoft")])["status"] == "Info"
+              and "Microsoft" in gfx([card("NVIDIA GeForce", nv, 12 * 1024 ** 3,
+                                           provider="Microsoft")])["result"],
+              "a Microsoft driver on an NVIDIA card is Info: Windows Update "
+              "supplies an older driver than the maker's")
+        check(gfx([card("Virtual", r"Root\X", 12 * 1024 ** 3,
+                        provider="Microsoft")])["status"] == "Warn",
+              "a Microsoft driver on a device that is not real is not judged as "
+              "a card")
+
+        uhd = card("Intel(R) UHD Graphics 630", r"PCI\VEN_8086&DEV_9BC4",
+                   provider="Intel")
+        check(uhd["integrated"] is True
+              and card("Intel(R) Arc(TM) Graphics", r"PCI\VEN_8086&DEV_7D55",
+                       provider="Intel")["integrated"] is True
+              and card("AMD Radeon(TM) Graphics", r"PCI\VEN_1002&DEV_1638",
+                       provider="AMD")["integrated"] is True,
+              "Intel and AMD integrated graphics are told by name")
+        check(card("Intel(R) Arc(TM) A770 Graphics", r"PCI\VEN_8086&DEV_56A0",
+                   provider="Intel")["integrated"] is False
+              and card("AMD Radeon RX 7800 XT", r"PCI\VEN_1002&DEV_747E",
+                       provider="AMD")["integrated"] is False
+              and card("a", nv)["integrated"] is False,
+              "a discrete Arc, a Radeon RX and an NVIDIA card are not integrated")
+        check(gfx([uhd])["status"] == "Info"
+              and "integrated" in gfx([uhd])["result"],
+              "integrated graphics alone is Info: Esri recommends a discrete card")
+        hybrid = gfx([uhd, card("a", nv, 12 * 1024 ** 3)])
+        check(hybrid["status"] == "Pass",
+              "an integrated adapter beside a discrete one is the normal laptop "
+              "and passes, judged on the discrete card")
+        check(gfx([uhd, card("a", nv, 4 * 1024 ** 3)],
+                  [(3840, 2160, "a")])["status"] == "Warn",
+              "and a small discrete card beside it still warns on 4K")
+
+        quiet = FakeEnv()
+        check(probe_graphics(quiet, {})["measured"] is False,
+              "a machine whose adapters cannot be read is unmeasured")
+        probe_facts = {}
+        probe_graphics(with_gpu(FakeEnv(), [RTX_4070, VIRTUAL_DISPLAY], None),
+                       probe_facts)
+        check(probe_facts["real_gpus"] == 1 and "session" in probe_facts,
+              "the probe leaves the real adapter count and the session for PF-34")
+
+        # ---------------------------------------------------- PF-34, the session
+
+        def sess(remote=0, name="Console", install="Client",
+                 edition="Professional", shadowed=0):
+            return {"remote": remote, "shadowed": shadowed, "name": name,
+                    "install": install, "edition": edition}
+
+        ses = lambda session, counts=(1, 0), gpus=1: make_check(
+            **decide_remote_session(session, counts, gpus))
+        check(ses(sess())["status"] == "Pass",
+              "a console session on a client edition passes")
+        rdp = sess(remote=1, name="RDP-Tcp#3")
+        check(ses(rdp, gpus=0)["status"] == "Warn"
+              and "Esri recommends GPU acceleration" in ses(rdp, gpus=0)["result"],
+              "a remote session with no real graphics adapter warns")
+        check(ses(rdp, gpus=1)["status"] == "Info"
+              and "RDP" in ses(rdp, gpus=1)["result"],
+              "with a real adapter it is Info, and names the protocol")
+        check(ses(rdp, gpus=None)["status"] == "Info"
+              and "not assessed" in ses(rdp, gpus=None)["result"],
+              "without the adapter facts it is Info and says the GPU was not "
+              "assessed, never a Warn")
+        check("Citrix" in ses(sess(remote=1, name="ICA-tcp#7"))["result"]
+              and "remote session" in ses(sess(remote=1, name="PCoIP-1"))
+              ["result"] and session_protocol(None) == "remote",
+              "an ICA session is Citrix, and an unknown name is a remote session")
+        check(ses(sess(remote=None))["status"] == "Info"
+              and ses(sess(remote=None))["measured"] is False,
+              "a session metric that could not be called is unmeasured")
+        server = sess(install="Server", edition="ServerStandard")
+        check(ses(server, (4, 0))["status"] == "Warn"
+              and "multi-session" in ses(server, (4, 0))["result"],
+              "a server with four active sessions may be multi-session and warns")
+        check(ses(sess(install="Client", edition="ServerRdsh"), (2, 0))["status"]
+              == "Warn",
+              "a multi-session edition with two sessions warns")
+        check(ses(server, (1, 0))["status"] == "Pass"
+              and ses(server, (1, 3))["status"] == "Pass"
+              and "3 disconnected" in ses(server, (1, 3))["observed"],
+              "one active session on a server does not warn, and disconnected "
+              "sessions are shown and not counted")
+        check(ses(sess(), (3, 0))["status"] == "Pass"
+              and ses(sess(install="Server Core"), (2, 0))["status"] == "Warn",
+              "several sessions on a client edition do not warn, and Server Core "
+              "counts as a server")
+        check(ses(server, None)["status"] == "Info"
+              and ses(server, None)["measured"] is False
+              and ses(sess(), None)["status"] == "Pass",
+              "a server whose sessions could not be counted is unmeasured, and "
+              "a client does not need the count")
+        check(ses(sess(shadowed=1))["observed"].count("shadowed") == 1,
+              "a session that is being shadowed says so")
+        check(ses(server, (2, 0), gpus=0)["status"] == "Warn"
+              and ses(sess(remote=1, name="RDP-Tcp#1", install="Server"),
+                      (2, 0), gpus=0)["result"].count("Esri") == 2,
+              "a multi-session warning and a no-GPU warning both reach the text")
+        remote_env = with_gpu(FakeEnv(), [RTX_4070], None, remote=1,
+                              name="RDP-Tcp#3")
+        remote_facts = {"real_gpus": 0}
+        check(probe_remote_session(remote_env, remote_facts)["status"] == "Warn"
+              and remote_facts["session"]["name"] == "RDP-Tcp#3",
+              "the probe reads the session from the stand-in machine")
+        check(probe_remote_session(FakeEnv(), {})["measured"] is False,
+              "and a machine that answers nothing is unmeasured")
+        check(CHECKS_ENABLED["PF-59"] and CHECKS_ENABLED["PF-34"]
+              and check_ids().index("PF-59") < check_ids().index("PF-34"),
+              "PF-59 runs before PF-34, so the adapter facts exist when it runs")
+
+        real_modes = Env().display_modes()
+        real_count = Env().wts_session_count()
+        real_metric = Env().system_metric(SM_REMOTESESSION)
+        check(real_modes is None
+              or all([len(m) == 3 and m[0] > 0 and m[1] > 0
+                      for m in real_modes]),
+              "the displays of the machine running this come back as sizes "
+              "with a positive width and height, or not at all")
+        check(not Env.windows or (real_count is not None
+                                  and real_metric in (0, 1)),
+              "and on Windows the session count and the remote metric are "
+              "readable")
+
+        class OffWindows(Env):
+            windows = False
+
+        off = OffWindows()
+        check(off.display_modes() is None and off.wts_session_count() is None
+              and off.system_metric(SM_REMOTESESSION) is None,
+              "off Windows none of the three reads answers")
+
+        class OnWindows(Env):
+            windows = True
+
+        class Function(object):
+            def __init__(self, impl):
+                self.impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self.impl(*args)
+
+        keep = []
+
+        class StandInDll(object):
+            """user32 and wtsapi32, answering from tables, so the readers'
+            own counting is tested on every platform."""
+
+            sessions = [(0, 0), (1, 0), (2, 0), (3, 4), (4, 6)]
+            outputs = [(1, 800, 600), (9, 1, 1), (0, 1, 1), (1, 640, 480)]
+            endless = False
+
+            def __init__(self, name):
+                self.name = name
+
+            def __getattr__(self, attr):
+                return Function(getattr(self, "_" + attr))
+
+            def _GetSystemMetrics(self, index):
+                return 1 if index == SM_REMOTESESSION else 0
+
+            def _WTSEnumerateSessionsW(self, server, reserved, version, found,
+                                       count):
+                kind = found._obj._type_
+                array = (kind * len(self.sessions))(
+                    *[kind(sid, "s%d" % sid, state)
+                      for sid, state in self.sessions])
+                keep.append(array)
+                found._obj.contents = array[0]
+                count._obj.value = len(self.sessions)
+                return 1
+
+            def _WTSFreeMemory(self, pointer):
+                keep.append("released")
+
+            def _EnumDisplayDevicesW(self, name, index, ref, flags):
+                if self.endless:
+                    return 1
+                if index >= len(self.outputs):
+                    return 0
+                ref._obj.StateFlags = self.outputs[index][0]
+                ref._obj.DeviceName = "DISPLAY%d" % index
+                ref._obj.DeviceString = "Stand-in %d" % index
+                return 1
+
+            def _EnumDisplaySettingsW(self, name, mode, ref):
+                index = int(name[len("DISPLAY"):])
+                ref._obj.dmPelsWidth = self.outputs[index][1]
+                ref._obj.dmPelsHeight = self.outputs[index][2]
+                return index != 3
+
+        class Unavailable(object):
+            def __init__(self, name):
+                raise OSError("no such library")
+
+        from unittest import mock
+        with mock.patch.object(ctypes, "WinDLL", StandInDll, create=True):
+            on = OnWindows()
+            check(on.system_metric(SM_REMOTESESSION) == 1
+                  and on.system_metric(SM_REMOTECONTROL) == 0,
+                  "the metric is whatever user32 answers for that index")
+            check(on.wts_session_count() == (2, 1) and "released" in keep,
+                  "sessions are counted by state, session 0 and the listener "
+                  "are not sessions, and the list is released  "
+                  "<-- pinned defect")
+            check(on.display_modes() == [(800, 600, "Stand-in 0")],
+                  "an output counts only when it is attached to the desktop "
+                  "and is not a mirroring driver, and one whose settings "
+                  "cannot be read is skipped")
+            StandInDll.sessions = []
+            StandInDll._WTSEnumerateSessionsW = (
+                lambda self, server, reserved, version, found, count: 0)
+            check(on.wts_session_count() is None,
+                  "a failed enumeration is unread, not zero sessions")
+            StandInDll.endless = True
+            check(on.display_modes() == [],
+                  "an enumeration that never ends is cut off at 64 outputs")
+        with mock.patch.object(ctypes, "WinDLL", Unavailable, create=True):
+            check(on.system_metric(SM_REMOTESESSION) is None
+                  and on.wts_session_count() is None
+                  and on.display_modes() is None,
+                  "a library that cannot be loaded leaves all three unread, "
+                  "never a verdict")
+
+    graphics_and_sessions()
 
     # ------------------------------------------------- the one-click launcher
     launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)),
