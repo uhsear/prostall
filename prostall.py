@@ -593,6 +593,101 @@ def cfg_line(settings, name):
     return "%s = %s" % (name, "<absent>" if value is None else value)
 
 
+PRO_SETTINGS_NS = "{http://schemas.esri.com/ProSettings}"
+ADMIN_SETTINGS_FILE = "Pro.settingsConfig"
+
+# Where an administrator's Pro.settingsConfig keeps each setting this tool
+# reads (Esri's application-setting-management page). A name with no entry is
+# read from user.config only.
+SETTING_SECTIONS = {
+    "RenderingMode": "Display", "ClearCacheWhenAppClosing": "Display",
+    "LocalCacheFolderPath": "Display", "StereoscopicMode": "Display",
+    "ManageFeatureCaching": "MapAndScene",
+    "IndexNetworkConnections": "Catalog"}
+
+# Esri's documented default for the settings that carry one.
+SETTING_DEFAULTS = {"ManageFeatureCaching": "false",
+                    "IndexNetworkConnections": "false"}
+
+
+def parse_settings_config(text):
+    """Read an administrator's Pro.settingsConfig. Returns (settings, unreadable).
+
+    settings maps (section, name) to (text, is_locked). Element names are
+    matched with Esri's namespace and the schemaLocation attribute is never
+    read. The vocabulary of a value is not checked: the admin file's example
+    is "DirectX" where user.config holds "DirectX12", and Vulkan is valid on
+    Pro 3.7 and later. Same safe parser as parse_user_config. A file that does
+    not parse, or whose root is not ArcGISProSettings, is unreadable, which is
+    not the same answer as an empty file.
+    """
+    from xml.etree import ElementTree
+
+    out = {}
+    if not text or not text.strip():
+        return out, False
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return {}, True
+    if root.tag != PRO_SETTINGS_NS + "ArcGISProSettings":
+        return {}, True
+    for section in root:
+        if not section.tag.startswith(PRO_SETTINGS_NS):
+            continue
+        for node in section:
+            if not node.tag.startswith(PRO_SETTINGS_NS):
+                continue
+            key = (section.tag[len(PRO_SETTINGS_NS):],
+                   node.tag[len(PRO_SETTINGS_NS):])
+            if key not in out:
+                out[key] = ((node.text or "").strip(),
+                            node.get("isLocked", "").strip().lower() == "true")
+    return out, False
+
+
+def effective_setting(name, settings, admin):
+    """(value, how) for one setting, or (None, None) when no source has it.
+
+    An administrator's value takes precedence over user.config. When the
+    admin value is locked the user's value is overridden. Values stay raw
+    strings: this never compares one with a fixed list.
+    """
+    entry = (admin or {}).get((SETTING_SECTIONS.get(name), name))
+    user = cfg(settings, name)
+    if entry is None:
+        return (user, "user.config") if user is not None else (None, None)
+    how = "set by administrator" + (", locked" if entry[1] else "")
+    if user is not None and user != entry[0]:
+        how += " (user.config holds %s%s)" % (
+            user, ", overridden" if entry[1] else "")
+    return entry[0], how
+
+
+def setting_line(name, settings, admin, config_path, admin_state):
+    """(value, printable line). Names each source that was read and lacked it.
+
+    "<absent>" is printed only when neither source could be read, because a
+    setting a readable file does not hold is "not stored", not unknown.
+    """
+    value, how = effective_setting(name, settings, admin)
+    if value is not None:
+        return value, "%s = %s  (%s)" % (name, value, how)
+    parts = []
+    if config_path:
+        parts.append("not stored in user.config")
+    if admin_state == "unreadable":
+        parts.append("the administrator file is unreadable")
+    elif admin_state == "ok":
+        parts.append("not set by administrator")
+    if not parts:
+        return None, "%s = <absent>" % name
+    default = SETTING_DEFAULTS.get(name)
+    return None, "%s: %s%s" % (name, ", ".join(parts),
+                               " (Esri default %s)" % default if default
+                               else "")
+
+
 def cache_triggers(total_bytes, files, oldest_age_days, stale_files):
     """Size and staleness are separate triggers. Returns (big, stale).
 
@@ -1242,15 +1337,30 @@ def decide_pro_version(version, real, build, install_dir, exe_version):
             "has released a patch for it before changing settings.")
 
 
-def decide_rendering(config_path, settings):
+def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
     """PF-05. The display settings, read only.
 
     None of these cause edit loss. They are the draw-performance levers, and
     they are here so the report can be diffed against a workstation that is
     known to be fast.
+
+    Pro 3.8's user.config holds none of the display settings, so a file with
+    none of them gives no verdict: "nothing unusual" would describe data that
+    was never there.
     """
     title = "Pro display settings"
-    if not config_path:
+    display = ("RenderingMode", "RenderingEngine", "RenderingQuality",
+               "EnableRenderingAntialiasing", "AntialiasingMode",
+               "TextAntialiasingMode", "EnableVSync", "StereoscopicMode")
+    names = display + ("ManageFeatureCaching", "ClearCacheWhenAppClosing")
+    values = {}
+    lines = []
+    for name in names:
+        values[name], line = setting_line(name, settings, admin, config_path,
+                                          admin_state)
+        lines.append(line)
+    present = [n for n in display if values[n] is not None]
+    if not config_path and not present:
         return dict(
             cid="PF-05", category="Display", status="Info", measured=False,
             title=title,
@@ -1260,11 +1370,23 @@ def decide_rendering(config_path, settings):
                      "could not be read.",
             expected="A readable user.config.",
             fix="In Pro, open Project > Options > Display to see them.")
-    names = ("RenderingEngine", "RenderingQuality", "EnableRenderingAntialiasing",
-             "AntialiasingMode", "TextAntialiasingMode", "EnableVSync",
-             "StereoscopicMode", "ManageFeatureCaching",
-             "ClearCacheWhenAppClosing")
-    stereo = cfg(settings, "StereoscopicMode")
+    if config_path:
+        lines.insert(0, "user.config read from version folder %s"
+                     % (ntpath.basename(ntpath.dirname(config_path)) or "?"))
+    if not present:
+        return dict(
+            cid="PF-05", category="Display", status="Info", measured=False,
+            title=title,
+            result="Could not check: this Pro version keeps display "
+                   "settings outside user.config; check Project > Options > "
+                   "Display (labels follow Pro's display language).",
+            observed=lines,
+            expected="Display settings stored in user.config or in an "
+                     "administrator's Pro.settingsConfig.",
+            fix="In Pro, open Project > Options > Display to see the "
+                "rendering engine and stereoscopic mode.",
+            detail="Source: %s" % (config_path or "administrator settings"))
+    stereo = values["StereoscopicMode"]
     status = "Info"
     if stereo and stereo.upper() != "OFF":
         status = "Warn"
@@ -1274,16 +1396,16 @@ def decide_rendering(config_path, settings):
         result=("Stereoscopic (3D) display mode is on (%s), which slows "
                 "drawing." % stereo if status == "Warn" else
                 "Display settings were read; nothing unusual found."),
-        observed=[cfg_line(settings, n) for n in names],
-        expected="A rendering engine matching a stable driver path for this "
-                 "graphics adapter, stereoscopic mode off, feature caching on. "
-                 "None of these cause edit loss.",
+        observed=lines,
+        expected="Stereoscopic mode off and feature caching on. The "
+                 "rendering engine is a per-machine choice that is listed "
+                 "and not graded. None of these cause edit loss.",
         impact="Makes maps draw more slowly. It does not affect saved data.",
         fix=("In Pro, open Project > Options > Display and turn off "
              "stereoscopic mode. Change display settings only there: Pro "
              "overwrites any hand edit to user.config."
              if status == "Warn" else ""),
-        detail="Source: %s" % config_path)
+        detail="Source: %s" % (config_path or "administrator settings"))
 
 
 def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
@@ -1338,44 +1460,57 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
-                 settings):
+                 settings, admin=None, admin_state="absent", config_path=None):
     """PF-08. The catalog search index.
 
-    Indexing a network connection walks the share at startup and again on every
-    incremental pass, which is one of the two ways a five-minute open happens
-    on a machine that is otherwise healthy.
+    Esri says indexing network locations "can be time-consuming" and that it
+    is off by default. That is a cost to know about, not damage, so the
+    setting alone is Info. Only a pile of cached connection copies warns.
+    Pro 3.8's user.config does not hold the setting, so a missing value is
+    "not stored", never "normal".
     """
     lines = ["ResourceIndex: %s in %d files" % (format_bytes(res_bytes),
                                                 res_files),
              "Cached connection files indexed: %d" % connection_copies,
              "Index status last written: %s" % status_stamp]
-    lines.extend([cfg_line(settings, n) for n in
-                  ("IndexLocalContent", "IndexNetworkConnections",
-                   "SkipServerConnections", "RunEvenLoggedOut")])
-    network = cfg(settings, "IndexNetworkConnections")
-    status = "Info"
-    if connection_copies >= INDEX_MANY_CONNECTIONS or network == "True":
-        status = "Warn"
+    values = {}
+    for name in ("IndexLocalContent", "IndexNetworkConnections",
+                 "SkipServerConnections", "RunEvenLoggedOut"):
+        values[name], line = setting_line(name, settings, admin, config_path,
+                                          admin_state)
+        lines.append(line)
+    network = (values["IndexNetworkConnections"] or "").lower() == "true"
+    many = connection_copies >= INDEX_MANY_CONNECTIONS
     why = []
-    if network == "True":
-        why.append("indexes network folders")
-    if connection_copies >= INDEX_MANY_CONNECTIONS:
+    if network:
+        why.append("is set to index network folders, which Esri says can be "
+                   "time-consuming")
+    if many:
         why.append("holds %d cached connection files" % connection_copies)
+    if why:
+        result = "Pro's search index %s." % " and ".join(why)
+    elif values["IndexNetworkConnections"] is None:
+        result = ("Whether Pro indexes network folders could not be "
+                  "confirmed: IndexNetworkConnections is not stored in this "
+                  "Pro version's user.config or in an administrator file "
+                  "(Esri's default is off).")
+    else:
+        result = "The search index settings look normal."
     return dict(
-        cid="PF-08", category="ArcGISPro", status=status,
+        cid="PF-08", category="ArcGISPro", status="Warn" if many else "Info",
         title="Pro search index",
-        result=("Pro's search index %s, which slows start-up."
-                % " and ".join(why) if why else
-                "The search index settings look normal."),
+        result=result,
         observed=lines,
         expected="Network-connection indexing off on a machine whose data is "
                  "on a share, and a handful of connection copies, not dozens.",
-        impact="Indexing network folders means Pro scans the share at every "
-               "start-up and again in the background.",
-        fix=("In Pro, open Project > Options > General > Search Index and "
-             "turn off indexing of network connections. To rebuild the index "
-             "from scratch, close Pro and empty the ESRI ResourceIndex folder."
-             if status == "Warn" else ""))
+        impact="Indexing network folders means Pro scans the share while it "
+               "builds the index, which Esri says can be time-consuming.",
+        fix=("In Pro, open Project > Options > Indexing (labels follow Pro's "
+             "display language) and turn off indexing of network "
+             "connections. EnableIndexing is a separate administrator "
+             "setting that turns indexing off altogether. To rebuild the "
+             "index from scratch, close Pro and empty the ESRI ResourceIndex "
+             "folder." if why else ""))
 
 
 def decide_gpu_preference(exe, value, readable=True):
@@ -1608,23 +1743,29 @@ def decide_roaming(roaming_configured, esri_bytes, esri_files):
             "AppData\\Local) from the roaming profile.")
 
 
-def decide_symbology(feature_caching):
+def decide_symbology(settings, admin=None, admin_state="absent",
+                    config_path=None):
     """PF-27. Symbology that does not refresh after a field calculation.
 
     Always Info, and deliberately. No client setting was found that governs
     symbology invalidation after an attribute edit made outside the map, and
     none is invented here. Saying "probably the feature cache" in a verdict
     field would be exactly the guess this tool refuses to make.
+
+    ManageFeatureCaching is an administrator setting (Pro.settingsConfig) that
+    no user.config holds, so the value is read from either source and says
+    which one it came from.
     """
+    _value, line = setting_line("ManageFeatureCaching", settings, admin,
+                                config_path, admin_state)
     return dict(
         cid="PF-27", category="Display", status="Info",
         title="Map not redrawing after a field calculation",
         result="No setting controls this, so there is nothing to check. "
                "It is a known Pro display issue.",
-        observed="ManageFeatureCaching = %s. No client setting was found that "
-                 "governs symbology invalidation after an attribute edit made "
-                 "outside the map, and none is invented here."
-                 % ("<absent>" if feature_caching is None else feature_caching),
+        observed="%s. No client setting was found that governs symbology "
+                 "invalidation after an attribute edit made outside the map, "
+                 "and none is invented here." % line,
         expected="A redraw after a field calculation. The renderer draws from "
                  "the in-memory feature cache, and closing and reopening the "
                  "map pane discards that cache, which is why that workaround "
@@ -1663,7 +1804,7 @@ def arcpy_version(meta_names):
 
 
 def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
-                         active_env, clones, history):
+                         active_env, clones, history, cache_source=None):
     """PF-30. Why Pro sits at "Creating geoprocessing cache".
 
     Esri builds that cache once per release, and a first build takes seconds
@@ -1678,7 +1819,8 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     when the cache folder could not be read. python_vars: [(scope, name,
     value)]. active_env: the environment Pro is set to use, or None when that
     could not be read. clones: [(name, arcpy release or None)]. history:
-    (path, files, bytes) or None when the folder is absent.
+    (path, files, bytes) or None when the folder is absent. cache_source:
+    "set by administrator" when the cache folder came from Pro.settingsConfig.
     """
     title = "Geoprocessing cache and Python setup"
     if not pro_version and gp_files is None:
@@ -1716,13 +1858,16 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         observed.append("%s  <could not list the geoprocessing cache files>"
                         % (cache_path or "<no cache folder>"))
     elif not gp_files:
-        observed.append("%s  no geoprocessing cache file yet (g*.cache)"
-                        % cache_path)
+        observed.append("none found in %s%s  (looked for g<N>.<hash>.cache)"
+                        % (cache_path,
+                           " (%s)" % cache_source if cache_source else ""))
     else:
         newest = min([age for _n, _s, age in gp_files])
-        observed.append("%s  %d geoprocessing cache file(s), %s, newest "
+        observed.append("%s%s  %d geoprocessing cache file(s), %s, newest "
                         "written %.1f day(s) ago"
-                        % (cache_path, len(gp_files),
+                        % (cache_path,
+                           " (%s)" % cache_source if cache_source else "",
+                           len(gp_files),
                            format_bytes(sum([s for _n, s, _a in gp_files])),
                            newest))
     for scope, name, value in python_vars:
@@ -3182,7 +3327,37 @@ def user_config_path(env):
     if not candidates:
         return None
     candidates.sort(key=lambda e: e.mtime, reverse=True)
-    return candidates[0].path
+    # An upgrade leaves every earlier release's folder behind, and a settings
+    # file written last may belong to a release other than the installed one.
+    release = major_minor(env.reg(PRO_REG_KEY, "RealVersion")
+                          or env.reg(PRO_REG_KEY, "Version"))
+    matching = [e for e in candidates
+                if release and major_minor(
+                    ntpath.basename(ntpath.dirname(e.path))) == release]
+    return (matching or candidates)[0].path
+
+
+def admin_settings(env):
+    """The administrator's Pro.settingsConfig, as (settings, state).
+
+    state is "absent" when no administrator file is set up (Server and VDI
+    installs often have none, and that is not a finding), "ok", or
+    "unreadable". The folder comes from HKLM AdminSettingsPath, which needs no
+    admin rights to read. The sample in the XmlSamples folder under Pro's
+    Resources is Esri's, not the deployed file, and is never read.
+    """
+    folder = env.reg(PRO_REG_KEY + r"\Settings", "AdminSettingsPath")
+    if not folder:
+        return {}, "absent"
+    path = ntpath.join(expand_vars(env, folder).rstrip("\\/"),
+                       ADMIN_SETTINGS_FILE)
+    if not env.isfile(path):
+        return {}, "absent"
+    text = env.read_text(path)
+    if text is None:
+        return {}, "unreadable"
+    settings, unreadable = parse_settings_config(text)
+    return settings, "unreadable" if unreadable else "ok"
 
 
 def read_settings(env, path):
@@ -3250,6 +3425,7 @@ def probe_backup(env, facts):
     facts["user_config"] = path
     settings = read_settings(env, path)
     facts["settings"] = settings
+    facts["admin"], facts["admin_state"] = admin_settings(env)
     recent = facts.get("recent") or []
     home = recent[0][2] if recent else "unknown"
     return decide_backup(path, settings, home)
@@ -3425,7 +3601,9 @@ def probe_pro_version(env, facts):
 
 
 def probe_rendering(env, facts):
-    return decide_rendering(facts.get("user_config"), facts.get("settings"))
+    return decide_rendering(facts.get("user_config"), facts.get("settings"),
+                            facts.get("admin"),
+                            facts.get("admin_state", "absent"))
 
 
 def probe_caches(env, facts):
@@ -3465,7 +3643,9 @@ def probe_index(env, facts):
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
     return decide_index(sum([e.size for e in files]), len(files), connections,
-                        status_stamp, facts.get("settings"))
+                        status_stamp, facts.get("settings"), facts.get("admin"),
+                        facts.get("admin_state", "absent"),
+                        facts.get("user_config"))
 
 
 def probe_gpu_preference(env, facts):
@@ -3534,13 +3714,21 @@ def probe_roaming(env, facts):
 
 
 def probe_symbology(env, facts):
-    return decide_symbology(cfg(facts.get("settings"), "ManageFeatureCaching"))
+    return decide_symbology(facts.get("settings"), facts.get("admin"),
+                            facts.get("admin_state", "absent"),
+                            facts.get("user_config"))
 
 
 def probe_geoprocessing(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     appdata = env.getenv("APPDATA") or ""
     cache = facts.get("cache_path")
+    cache_source = None
+    admin_cache = (facts.get("admin") or {}).get(
+        (SETTING_SECTIONS["LocalCacheFolderPath"], "LocalCacheFolderPath"))
+    if admin_cache and admin_cache[0]:
+        cache = expand_vars(env, admin_cache[0])
+        cache_source = "set by administrator"
     gp_files = None
     if cache and env.isdir(cache):
         entries, unreadable = env.scan(cache, depth=1, limit=30000)
@@ -3548,7 +3736,8 @@ def probe_geoprocessing(env, facts):
             now = env.now()
             gp_files = [(e.name, e.size, (now - e.mtime) / 86400.0)
                         for e in entries if not e.isdir
-                        and re.match(r"^g\d*\.cache$", e.name, re.IGNORECASE)]
+                        and re.match(r"^g\d+\..+\.cache$", e.name,
+                                     re.IGNORECASE)]
     python_vars = []
     for scope, key in ENVIRONMENT_KEYS:
         values = dict([(k.upper(), v) for k, v in env.reg_values(key).items()])
@@ -3571,7 +3760,8 @@ def probe_geoprocessing(env, facts):
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
     return decide_geoprocessing(env.reg(PRO_REG_KEY, "Version"), cache,
-                                gp_files, python_vars, active, clones, history)
+                                gp_files, python_vars, active, clones, history,
+                                cache_source)
 
 
 def probe_odbc(env, facts, opts):
@@ -4348,7 +4538,7 @@ _CACHE_PATH = (
 _GP_FILES = (
     "    $files = @(Get-ChildItem -LiteralPath $cache -File -Filter 'g*.cache' "
     "-ErrorAction SilentlyContinue |\n"
-    "               Where-Object { $_.Name -match '^g\\d*\\.cache$' })\n"
+    "               Where-Object { $_.Name -match '^g\\d+\\..+\\.cache$' })\n"
     "    if (-not $files) {\n"
     "        Write-Host \"No geoprocessing cache files in $cache.\"\n"
     "    } else {\n"
@@ -5438,6 +5628,56 @@ USER_CONFIG_XML = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
+# The shapes Pro writes on this machine's 3.6 and 3.8, trimmed. 3.6 names the
+# rendering engine RenderingMode; 3.8 stores no display, index or cache
+# setting at all, and wraps long setting names over two lines.
+USER_CONFIG_36_XML = """<?xml version="1.0" encoding="utf-8"?>
+<configuration><userSettings><ArcGIS.Desktop.Settings>
+  <setting name="RenderingMode" serializeAs="String">
+    <value>DirectX12</value>
+  </setting>
+  <setting name="ClearCacheWhenAppClosing" serializeAs="String">
+    <value>True</value>
+  </setting>
+  <setting name="IndexNetworkConnections" serializeAs="String">
+    <value>False</value>
+  </setting>
+</ArcGIS.Desktop.Settings></userSettings></configuration>
+"""
+
+USER_CONFIG_38_XML = """<?xml version="1.0" encoding="utf-8"?>
+<configuration><userSettings><ArcGIS.Desktop.Settings>
+  <setting
+    name="PortalProjectOfflineLocationClearCacheOnClose"
+    serializeAs="String">
+    <value>True</value>
+  </setting>
+  <setting name="CreateProjectBackups" serializeAs="String">
+    <value>True</value>
+  </setting>
+</ArcGIS.Desktop.Settings></userSettings></configuration>
+"""
+
+ADMIN_SETTINGS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<ArcGISProSettings
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://schemas.esri.com/ProSettings ProSettings.xsd"
+    xmlns="http://schemas.esri.com/ProSettings">
+  <Display>
+    <RenderingMode isLocked="true">DirectX</RenderingMode>
+    <StereoscopicMode>Off</StereoscopicMode>
+    <LocalCacheFolderPath>%LOCALAPPDATA%\\AdminCache</LocalCacheFolderPath>
+  </Display>
+  <MapAndScene>
+    <ManageFeatureCaching isLocked="false">true</ManageFeatureCaching>
+  </MapAndScene>
+  <Catalog>
+    <IndexNetworkConnections>true</IndexNetworkConnections>
+  </Catalog>
+</ArcGISProSettings>
+"""
+
+
 def event_xml(*events):
     """A synthetic wevtutil reply. events: (provider, id, when, data, level)."""
     body = []
@@ -5515,8 +5755,8 @@ def fake_healthy():
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
               projects: [("Roads.aprx", 240000, 2, 0, False)],
               r"C:\Program Files\ArcGIS\Pro\bin": [("ArcGISPro.exe", 900000, 30, 0, False)],
-              cache: [("g1.cache", 1024, 2, 0, False),
-                      ("g2.cache", 2048, 3, 0, False)],
+              cache: [("g0.5D0326377D0E08B5.cache", 1024, 2, 0, False),
+                      ("g1.5D0326377D0E08B5.cache", 2048, 3, 0, False)],
               index: [("ResourceIndex", 0, 0, 0, True)],
               index + r"\ResourceIndex": [("seg0", 40960, 2, 0, False)],
               home + r"\AppData\Local\Temp": [],
@@ -5590,7 +5830,8 @@ def fake_sick():
               projects: [("Addresses.aprx", 240000, 1, 0, False),
                          ("Addresses.gdb", 0,
                           1, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, True)],
-              cache: [("g%d.cache" % n, 4096, 700, 0, False) for n in range(14)],
+              cache: [("g%d.5D0326377D0E08B5.cache" % n, 4096, 700, 0, False)
+                      for n in range(14)],
               index: [("ResourceIndex", 0, 0, 0, True),
                       ("Connections", 0, 0, 0, True)],
               index + r"\ResourceIndex": [("seg0", 400000, 400, 0, False)],
@@ -6205,11 +6446,13 @@ def self_test():
 
     check(decide_rendering(None, {})["status"] == "Info",
           "no settings file: the display settings are undetermined")
-    check(decide_rendering("c", {})["status"] == "Info",
+    check(decide_rendering("c", {"RenderingMode": "DirectX12"})["status"]
+          == "Info",
           "settings read, nothing alarming in them")
     check(decide_rendering("c", {"StereoscopicMode": "FULL"})["status"] == "Warn",
           "stereoscopic mode left on warns")
-    check("<absent>" in "\n".join(decide_rendering("c", {})["observed"]),
+    check(all([n in "\n".join(decide_rendering("c", {})["observed"])
+               for n in ("RenderingMode", "StereoscopicMode", "EnableVSync")]),
           "and every setting it looked for is listed, present or not, so the "
           "report can be diffed against a workstation that is known to be fast")
 
@@ -6230,9 +6473,10 @@ def self_test():
     check(decide_index(0, 0, 12, "s", {})["status"] == "Warn",
           "a dozen cached connections warn")
     check(decide_index(0, 0, 0, "s",
-                       {"IndexNetworkConnections": "True"})["status"] == "Warn",
-          "indexing network connections warns on its own, because it walks the "
-          "share at every startup")
+                       {"IndexNetworkConnections": "True"})["status"] == "Info",
+          "indexing network connections alone is Info: Esri calls it "
+          "time-consuming and does not call it harmful, and the old Warn "
+          "claimed a start-up scan Esri does not state")
 
     nogpu = decide_gpu_preference("e", None)
     check(nogpu["status"] == "Warn",
@@ -8250,6 +8494,312 @@ def self_test():
           "a step for a new check carries its own scripts, and only on the "
           "machine that needs them")
 
+    # ------------------------------ Pro 3.8 settings: names and sources
+    print("-" * 70)
+    print("settings sources: user.config names, the administrator file")
+    admin, admin_bad = parse_settings_config(ADMIN_SETTINGS_XML)
+    check(not admin_bad and admin == {
+        ("Display", "RenderingMode"): ("DirectX", True),
+        ("Display", "StereoscopicMode"): ("Off", False),
+        ("Display", "LocalCacheFolderPath"):
+            (r"%LOCALAPPDATA%\AdminCache", False),
+        ("MapAndScene", "ManageFeatureCaching"): ("true", False),
+        ("Catalog", "IndexNetworkConnections"): ("true", False)},
+          "the administrator file is read with Esri's namespace: section, "
+          "name, raw value and whether it is locked")
+    check(parse_settings_config("") == ({}, False)
+          and parse_settings_config("  \n") == ({}, False),
+          "an empty administrator file is empty, not unreadable")
+    check(parse_settings_config("<ArcGISProSettings")
+          == ({}, True),
+          "a malformed administrator file is unreadable, not empty")
+    check(parse_settings_config(
+              "<ArcGISProSettings><Display><RenderingMode>X</RenderingMode>"
+              "</Display></ArcGISProSettings>") == ({}, True),
+          "a file with no Esri namespace is unreadable: the names are matched "
+          "with the namespace, so none of them would be found")
+    check(parse_settings_config(
+              "<ArcGISProSettings xmlns='http://schemas.esri.com/ProSettings'>"
+              "<Other xmlns='urn:x'><A>1</A></Other>"
+              "<Display><RenderingMode>A</RenderingMode>"
+              "<RenderingMode isLocked='TRUE'>B</RenderingMode>"
+              "<x:Foo xmlns:x='urn:x'>2</x:Foo></Display>"
+              "</ArcGISProSettings>")
+          == ({("Display", "RenderingMode"): ("A", False)}, False),
+          "elements outside Esri's namespace are ignored and the first of a "
+          "duplicate wins")
+    check(parse_settings_config(
+              "<ArcGISProSettings xmlns='http://schemas.esri.com/ProSettings'>"
+              "<Display><RenderingMode isLocked=' True '/></Display>"
+              "</ArcGISProSettings>")
+          == ({("Display", "RenderingMode"): ("", True)}, False),
+          "an empty element is an empty value, and a lock flag is read "
+          "without regard to case or spaces")
+    check(parse_user_config(USER_CONFIG_38_XML)
+          == {"PortalProjectOfflineLocationClearCacheOnClose": "True",
+              "CreateProjectBackups": "True"},
+          "a setting whose tag wraps over two lines is read the same as one "
+          "on a single line")
+
+    locked = {("Display", "StereoscopicMode"): ("Full", True)}
+    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Off"},
+                            locked)
+          == ("Full", "set by administrator, locked (user.config holds Off, "
+              "overridden)"),
+          "a locked administrator value overrides the user's and says so")
+    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Off"},
+                            {("Display", "StereoscopicMode"): ("Full", False)})
+          == ("Full", "set by administrator (user.config holds Off)"),
+          "an unlocked administrator value still takes precedence, and the "
+          "user's value is shown beside it")
+    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Full"},
+                            locked) == ("Full", "set by administrator, locked"),
+          "an administrator value equal to the user's adds no note")
+    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Off"},
+                            None) == ("Off", "user.config")
+          and effective_setting("StereoscopicMode", {}, None) == (None, None),
+          "with no administrator file the user's value is used, and with "
+          "neither the answer is none")
+    check(effective_setting("EnableVSync", {"EnableVSync": "True"}, locked)
+          == ("True", "user.config"),
+          "a setting with no administrator section is read from user.config "
+          "only")
+    check(setting_line("ManageFeatureCaching", {}, {}, None, "absent")
+          == (None, "ManageFeatureCaching = <absent>"),
+          "<absent> is printed only when neither source could be read")
+    check(setting_line("ManageFeatureCaching", {}, {}, "c", "ok")
+          == (None, "ManageFeatureCaching: not stored in user.config, not "
+              "set by administrator (Esri default false)"),
+          "a setting both readable sources lack is not stored, not absent  "
+          "<-- pinned defect")
+    check(setting_line("RenderingMode", {}, {}, "c", "unreadable")[1]
+          == "RenderingMode: not stored in user.config, the administrator "
+             "file is unreadable",
+          "an administrator file that could not be parsed is named, and no "
+          "default is claimed for a setting that has none")
+    check(setting_line("ManageFeatureCaching", {}, {}, None, "ok")[1]
+          == "ManageFeatureCaching: not set by administrator (Esri default "
+             "false)",
+          "with no user.config the administrator file alone is named")
+
+    # PF-05
+    view = lambda d: make_check(**d)
+    r36 = view(decide_rendering(r"C:\u\3.6.0.0\user.config",
+                                parse_user_config(USER_CONFIG_36_XML)))
+    check(r36["measured"] and r36["status"] == "Info"
+          and "RenderingMode = DirectX12  (user.config)" in r36["observed"],
+          "a 3.6 user.config shows RenderingMode, the name Pro 3.5 and later "
+          "write  <-- pinned defect")
+    check("version folder 3.6.0.0" in r36["observed"],
+          "and the report says which version folder it read")
+    r38 = view(decide_rendering(r"C:\u\3.8.0.0\user.config",
+                                parse_user_config(USER_CONFIG_38_XML)))
+    check(r38["status"] == "Info" and r38["measured"] is False
+          and "nothing unusual" not in r38["result"]
+          and "outside user.config" in r38["result"]
+          and "Project > Options > Display" in r38["result"]
+          and "RenderingMode: not stored in user.config" in r38["observed"],
+          "a 3.8 user.config holds no display setting, so PF-05 is Info and "
+          "unmeasured and never says nothing unusual  <-- pinned defect")
+    check("stable driver" not in r36["expected"],
+          "the expected text no longer promises a stable driver path")
+    check(view(decide_rendering(r"C:\u\user.config",
+                                {"RenderingEngine": "DirectX11"}))["measured"],
+          "the older RenderingEngine name still counts as a display setting")
+    stereo = view(decide_rendering(None, {}, locked, "ok"))
+    check(stereo["status"] == "Warn" and "administrator" in stereo["detail"]
+          and "(Full)" in stereo["result"],
+          "stereoscopic mode set by the administrator warns even with no "
+          "user.config")
+    over = view(decide_rendering(r"C:\u\user.config",
+                                 {"StereoscopicMode": "Off"}, locked, "ok"))
+    check(over["status"] == "Warn" and "overridden" in over["observed"],
+          "a locked administrator value overrides the user's Off")
+    check(view(decide_rendering(r"C:\u\user.config", {},
+                                {("Display", "RenderingMode"): ("DirectX",
+                                                                False)},
+                                "ok"))["measured"],
+          "an administrator RenderingMode of DirectX is shown as it is, not "
+          "compared with a list: Vulkan and DirectX are both valid")
+    check(view(decide_rendering(None, {}, {}, "ok"))["measured"] is False,
+          "no user.config and an administrator file with no display setting "
+          "is unmeasured")
+
+    # PF-08
+    net = view(decide_index(0, 0, 0, "s", {}, admin, "ok", "c"))
+    check(net["status"] == "Info" and "time-consuming" in net["result"]
+          and "Project > Options > Indexing" in net["fix"]
+          and "EnableIndexing" in net["fix"]
+          and "IndexNetworkConnections = true  (set by administrator)"
+          in net["observed"],
+          "the administrator's lower-case true is read, and network indexing "
+          "is Info with the current menu path")
+    both = view(decide_index(0, 0, 12, "s", {"IndexNetworkConnections": "True"}))
+    check(both["status"] == "Warn" and "network folders" in both["result"]
+          and "12 cached connection files" in both["result"],
+          "many connection copies still warn, and the result names both causes")
+    off = view(decide_index(0, 0, 0, "s", {"IndexNetworkConnections": "False"},
+                            config_path="c"))
+    check(off["status"] == "Info" and "look normal" in off["result"],
+          "an index setting that was read as off looks normal")
+    gone = view(decide_index(0, 0, 0, "s", {}, config_path="c"))
+    check(gone["status"] == "Info" and "look normal" not in gone["result"]
+          and "could not be confirmed" in gone["result"]
+          and "not stored in user.config" in gone["observed"]
+          and "Esri default false" in gone["observed"],
+          "an index setting that no source holds is not stored, never normal  "
+          "<-- pinned defect")
+
+    # PF-27
+    sym = lambda *a, **kw: view(decide_symbology(*a, **kw))
+    check("ManageFeatureCaching = true  (set by administrator)"
+          in sym({}, admin, "ok", "c")["observed"],
+          "PF-27 reads ManageFeatureCaching from the administrator file and "
+          "names it as the source")
+    check("ManageFeatureCaching = True  (user.config)"
+          in sym({"ManageFeatureCaching": "True"}, None, "absent",
+                 "c")["observed"],
+          "and from user.config when an older file holds it")
+    check("not set by administrator (Esri default false)"
+          in sym({}, {}, "ok", "c")["observed"],
+          "an administrator file that lacks it says so, with Esri's default  "
+          "<-- pinned defect")
+    check("ManageFeatureCaching = <absent>" in sym({})["observed"],
+          "with neither source readable the value is <absent>")
+    check(sym({}, {}, "ok", "c")["status"] == "Info",
+          "and PF-27 stays Info whatever the value")
+
+    # PF-30
+    gpc = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
+        pro_version="3.8", cache_path=r"C:\c", gp_files=[], python_vars=[],
+        active_env="arcgispro-py3", clones=[], history=None), **kw)))
+    nofile = gpc()
+    check(nofile["status"] == "Pass"
+          and r"none found in C:\c" in nofile["observed"]
+          and "no geoprocessing cache file yet" not in nofile["observed"],
+          "no geoprocessing cache file is reported as none found in the "
+          "folder and is never a cause for a Warn  <-- pinned defect")
+    check(r"none found in C:\c (set by administrator)"
+          in gpc(cache_source="set by administrator")["observed"],
+          "and an administrator-set cache folder is labelled")
+    check(r"C:\c (set by administrator)  1 geoprocessing cache file"
+          in gpc(cache_source="set by administrator",
+                 gp_files=[("g0.A.cache", 9, 1.0)])["observed"],
+          "including when the folder holds cache files")
+
+    def admin_env(xml, user_xml=USER_CONFIG_38_XML):
+        env = fake_healthy()
+        env._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+            "AdminSettingsPath": r"C:\Admin"}
+        env._tree[_norm(r"C:\Admin")] = (
+            r"C:\Admin", [("Pro.settingsConfig", 900, 1, 0, False)])
+        env._text[_norm(r"C:\Admin\Pro.settingsConfig")] = xml
+        env._text[_norm(r"C:\Users\editor\user.config")] = user_xml
+        return env
+
+    def gp_of(env):
+        return by_id(run(env, opts_with())["checks"], "PF-30")
+
+    check(r"'^g\d+\..+\.cache$'" in _GP_FILES
+          and r"'^g\d*\.cache$'" not in _GP_FILES,
+          "the cleanup script moves the same g<N>.<hash>.cache files the "
+          "check counts, not a name no Pro writes  <-- pinned defect")
+    cache_dir = r"C:\Users\editor\AppData\Local\ESRI\Local Caches"
+    named = fake_healthy()
+    named._tree[_norm(cache_dir)] = (cache_dir, [
+        ("g0.5D0326377D0E.cache", 100, 1, 0, False),
+        ("g2.36A62F0D.cache", 100, 1, 0, False),
+        ("g1.cache", 100, 1, 0, False), ("other.cache", 100, 1, 0, False),
+        ("gx.1.cache", 100, 1, 0, False)])
+    check("2 geoprocessing cache file(s)" in gp_of(named)["observed"],
+          "the real g<N>.<hash>.cache names are matched, and names that do "
+          "not follow that shape are not  <-- pinned defect")
+    empty = fake_healthy()
+    empty._tree[_norm(cache_dir)] = (cache_dir, [("notes.txt", 5, 1, 0, False)])
+    check(gp_of(empty)["status"] == "Pass"
+          and "none found in" in gp_of(empty)["observed"],
+          "a cache folder with no geoprocessing cache file does not warn")
+    aenv = admin_env(ADMIN_SETTINGS_XML)
+    admin_cache = r"C:\Users\editor\AppData\Local\AdminCache"
+    aenv._tree[_norm(admin_cache)] = (admin_cache,
+                                      [("g0.ABC123.cache", 10, 1, 0, False)])
+    found = gp_of(aenv)
+    check(admin_cache + " (set by administrator)  1 geoprocessing cache"
+          in found["observed"],
+          "the administrator's LocalCacheFolderPath, with its variables "
+          "expanded, is the folder searched")
+    blank = admin_env(ADMIN_SETTINGS_XML.replace(
+        r"%LOCALAPPDATA%\AdminCache", ""))
+    check("(set by administrator)" not in gp_of(blank)["observed"],
+          "an empty administrator cache path falls back to the cache folder "
+          "from the registry")
+
+    # the full run, per version of Pro
+    e38 = admin_env("<not xml", USER_CONFIG_38_XML)
+    e38._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "RenderingEngine"] = "DirectX12"
+    rec = run(e38, opts_with())["checks"]
+    pf05, pf08, pf27 = by_id(rec, "PF-05"), by_id(rec, "PF-08"), \
+        by_id(rec, "PF-27")
+    check(pf05["status"] == "Info" and pf05["measured"] is False
+          and "DirectX12" not in pf05["observed"],
+          "a 3.8 profile gives PF-05 Info unmeasured, and the undocumented "
+          "HKCU RenderingEngine value is never read")
+    check("administrator file is unreadable" in pf27["observed"]
+          and "not stored in user.config" in pf27["observed"]
+          and "could not be confirmed" in pf08["result"],
+          "PF-08 and PF-27 report the settings as not stored, and name an "
+          "administrator file that did not parse")
+    e36 = admin_env(ADMIN_SETTINGS_XML, USER_CONFIG_36_XML)
+    rec = run(e36, opts_with())["checks"]
+    check("RenderingMode = DirectX  (set by administrator, locked (user.config "
+          "holds DirectX12, overridden))" in by_id(rec, "PF-05")["observed"]
+          and "ManageFeatureCaching = true  (set by administrator)"
+          in by_id(rec, "PF-27")["observed"]
+          and by_id(rec, "PF-08")["status"] == "Info",
+          "a locked administrator RenderingMode overrides the 3.6 user.config "
+          "in a whole run, and PF-27 reads ManageFeatureCaching from the file")
+
+    # the administrator file and the version folder
+    check(admin_settings(fake_healthy()) == ({}, "absent"),
+          "no AdminSettingsPath means no administrator file, which is not a "
+          "finding")
+    nofile_env = fake_healthy()
+    nofile_env._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+        "AdminSettingsPath": r"C:\Nowhere"}
+    check(admin_settings(nofile_env) == ({}, "absent"),
+          "a folder with no Pro.settingsConfig in it is absent too")
+    ok_env = admin_env(ADMIN_SETTINGS_XML)
+    ok_env._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+        "AdminSettingsPath": "%SystemDrive%\\Admin\\"}
+    ok_env._env["SystemDrive"] = "C:"
+    check(admin_settings(ok_env) == (admin, "ok"),
+          "the folder is expanded and a trailing backslash does not matter")
+    locked_env = admin_env(ADMIN_SETTINGS_XML)
+    del locked_env._text[_norm(r"C:\Admin\Pro.settingsConfig")]
+    check(admin_settings(locked_env) == ({}, "unreadable"),
+          "a file that is there but cannot be read is unreadable, not absent")
+
+    versions = FakeEnv(
+        envvars={"APPDATA": r"C:\A"},
+        reg={PRO_REG_KEY: {"Version": "3.8.0.4371", "RealVersion": "3.8.0"}},
+        tree={r"C:\A\Esri": [("ArcGISPro_StrongName_abc", 0, 0, 0, True)],
+              r"C:\A\Esri\ArcGISPro_StrongName_abc": [
+                  ("3.8.0.0", 0, 0, 0, True), ("3.6.0.0", 0, 0, 0, True)],
+              r"C:\A\Esri\ArcGISPro_StrongName_abc\3.8.0.0":
+                  [("user.config", 900, 5, 0, False)],
+              r"C:\A\Esri\ArcGISPro_StrongName_abc\3.6.0.0":
+                  [("user.config", 900, 1, 0, False)]})
+    check("3.8.0.0" in user_config_path(versions),
+          "the folder for the installed Pro release is read even when an "
+          "older release's file was written more recently  <-- pinned defect")
+    versions._reg[_norm(PRO_REG_KEY)] = {"Version": "3.9.0.1"}
+    check("3.6.0.0" in user_config_path(versions),
+          "and with no folder for the installed release the newest is used")
+    del versions._reg[_norm(PRO_REG_KEY)]
+    check("3.6.0.0" in user_config_path(versions),
+          "as it is when the installed release is unknown")
+
     # --------------------------------- geoprocessing and database start-up
     print("-" * 70)
     print("geoprocessing and database start-up")
@@ -8259,7 +8809,7 @@ def self_test():
           "an environment's release is read from its conda-meta record names, "
           "without starting its Python")
     gp = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
-        pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.cache", 9, 1.0)],
+        pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.5D0326377D0E.cache", 9, 1.0)],
         python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
         **kw)))
     check(gp()["status"] == "Pass", "a clean setup passes")
