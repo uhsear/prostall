@@ -406,7 +406,7 @@ opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--self-test` | off | Run the offline assertions and exit. Wins over every other flag. An exception inside the self-test stops the sections after it; the footer still counts what ran, with the crash as a failure, and the exit is 70. |
+| `--self-test` | off | Run the offline assertions and exit. Wins over every other flag. An exception inside one section of the self-test is one failure that names the section, and the sections after it still run. An exception outside the sections stops the self-test; the footer still counts what ran, with the crash as a failure, and the exit is 70. |
 | `--verbose` | off | Print the evidence, expected values and details for every check, not only the ones that need action. |
 | `--json` | off | Print the report as JSON on stdout instead of the console form. Stdout is that one document and nothing else, also with `--report`. |
 | `--report DIR` | none | Write the text, JSON and HTML reports into this directory, creating it, and open the HTML report in your browser unless `--no-open` is given. Without it or `--html`, nothing is written. |
