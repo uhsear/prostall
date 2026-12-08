@@ -25157,20 +25157,28 @@ def _self_test_body():
     # --------------------------------------------- the whole tool, on this box
     print("-" * 70)
     print("the tool end to end on the machine running this, read-only")
+    elevations = []
+
     def captured_probes(fn):
-        """captured(fn), plus every host a tcp probe was attempted on."""
+        """captured(fn), plus every host a tcp probe was attempted on. The
+        admin helper is replaced too, so a self-test never raises a UAC
+        prompt, even if a run below loses --no-elevate."""
         hosts = []
         real_tcp = Env.tcp
+        real_elevated = Env.read_defender_elevated
         Env.tcp = lambda self, host, port, timeout_ms: (
             hosts.append(host), (None, 0, "not probed by the self-test"))[1]
+        Env.read_defender_elevated = lambda self: (
+            elevations.append(1), (None, "not asked by the self-test"))[1]
         try:
             (result, printed) = captured(fn)
         finally:
             Env.tcp = real_tcp
+            Env.read_defender_elevated = real_elevated
         return result, printed, hosts
 
     code, printed, json_probes = captured_probes(
-        lambda: main(["--json", "--offline"]))
+        lambda: main(["--json", "--offline", "--no-elevate"]))
     check(json_probes == [],
           "--offline sends no packet: the live run attempts no tcp probe  "
           "<-- pinned defect")
@@ -25198,9 +25206,14 @@ def _self_test_body():
     try:
         code, printed, report_probes = captured_probes(
             lambda: main(["--report", os.path.join(report_dir, "out"),
-                          "--verbose", "--no-open", "--offline"]))
+                          "--verbose", "--no-open", "--offline",
+                          "--no-elevate"]))
         check(report_probes == [],
               "the live --report run with --offline probes no host either")
+        check(elevations == [],
+              "neither live run asks for an admin prompt: each self-test "
+              "run raised two UAC prompts on a machine with hidden "
+              "Defender exclusions  <-- pinned defect")
         written = sorted(os.listdir(os.path.join(report_dir, "out")))
         check(len(written) == 3,
               "--report writes exactly three files, and creates the directory")
