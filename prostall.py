@@ -99,7 +99,10 @@ CHECKS_ENABLED = {
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
     "PF-35": True,   # Proxy, PAC and auto-detect settings
+    "PF-37": True,   # Remembered network drives that are not connected
     "PF-40": True,   # Certificate revocation servers for the portal
+    "PF-42": True,   # Windows 11 24H2/25H2 slowdown on network shares
+    "PF-57": True,   # Wi-Fi or VPN between this PC and the server
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -2753,6 +2756,416 @@ def decide_revocation(portal, cert_error, targets, probes, hidden):
         observed=lines, expected=expected)
 
 
+# -- PF-37, PF-42 and PF-57 --------------------------------------------------
+
+# WNetGetConnectionW answers. The numbers are Win32 error codes, so they read
+# the same on every Windows language. 1203 and 1222 say the network itself is
+# down, which is not a broken drive.
+WNET_CONNECTED = 0
+WNET_UNAVAILABLE = 1201     # ERROR_CONNECTION_UNAVAIL: remembered, not connected
+WNET_NOT_CONNECTED = 2250   # ERROR_NOT_CONNECTED
+WNET_NO_NETWORK = (1203, 1222)
+
+# Windows 11 24H2 (build 26100) and 25H2 (26200) are slow against a NAS, Samba
+# or a Windows server older than 2019. A mitigation first shipped in the
+# 2026-01-29 preview, build 26x00.7705 (KB5074105), and is on by default from
+# the 2026-02-24 updates (KB5075109). The 2026-02-24 revision number is
+# UNCONFIRMED, so 7705 is the only boundary this tool draws.
+BFS_FIRST_BUILD = 26100
+BFS_LAST_BUILD = 26200
+BFS_MITIGATION_REVISION = 7705
+
+# IANA interface types GetAdaptersAddresses reports, for PF-57.
+IFTYPE_ETHERNET = 6
+IFTYPE_PPP = 23
+IFTYPE_LOOPBACK = 24
+IFTYPE_WIFI = 71
+IFTYPE_TUNNEL = 131
+IFTYPE_WWAN = (243, 244)
+IFTYPE_NAMES = {6: "wired Ethernet", 23: "PPP", 24: "loopback", 71: "Wi-Fi",
+                131: "tunnel", 243: "mobile broadband", 244: "mobile broadband"}
+
+# A heuristic, UNCONFIRMED against any vendor list: many VPN clients present
+# as wired Ethernet, so the adapter's driver description (not its localized
+# name) is searched for these words, lower case.
+VPN_DESCRIPTION_HINTS = ("vpn", "anyconnect", "globalprotect", "wireguard",
+                         "openvpn", "tap-windows", "wintun", "fortinet",
+                         "zscaler", "tailscale", "pulse secure", "netextender")
+
+
+def uses_drive_letter(path, letter):
+    """True when path starts with the drive letter, then a separator or nothing."""
+    text = (path or "").replace("/", "\\")
+    return text[:2].upper() == "%s:" % letter.upper() and text[2:3] in ("", "\\")
+
+
+def decide_mapped_drives(drives, elevated, pro_paths, error=None):
+    """PF-37. Remembered network drives that are not connected.
+
+    drives: [(letter, remote_path, code, drive_type)] for each single-letter
+    subkey of HKCU\\Network. code is the WNetGetConnectionW answer. drive_type
+    is GetDriveTypeW, recorded and never judged: a disconnected letter may
+    answer "no root" instead of "remote" (UNCONFIRMED). pro_paths: the recent
+    project and .sde paths. error: why the API could not be called, or None.
+
+    1201 on its own proves little. Windows reconnects a remembered drive when
+    it is first used, and an elevated session, or any other logon session,
+    answers 1201 or 2250 for a healthy drive. So it warns only for a drive a
+    Pro path sits on, and never when this run is elevated.
+    """
+    title = "Remembered network drives"
+    if error is not None:
+        return dict(
+            cid="PF-37", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: Windows did not answer the drive query.",
+            observed="The remembered drives were not read this run: %s"
+                     % error,
+            expected="A readable list of remembered drives.",
+            fix="Open File Explorer and look for a drive marked with a red "
+                "cross under This PC.")
+    if not drives:
+        if elevated:
+            return dict(
+                cid="PF-37", category="Network", status="Info", measured=False,
+                title=title,
+                result="No remembered drives were found, but this run is "
+                       "elevated.",
+                observed="HKCU\\Network holds no drive letter. An elevated "
+                         "run is a different logon session and cannot see "
+                         "drives mapped in the normal one, so none was "
+                         "checked.",
+                expected="A run from the editor's normal session.",
+                fix="Run prostall again from a normal, not elevated, window.")
+        return dict(
+            cid="PF-37", category="Network", status="Pass", title=title,
+            result="No network drive is remembered for this account.",
+            observed="HKCU\\Network holds no drive letter.",
+            expected="No remembered drive that is not connected.")
+    lines = []
+    dead_used = []      # 1201 and a Pro path on it: the only Warn
+    used = []           # 1201 or 2250 and a Pro path on it
+    states = []
+    for letter, remote, code, dtype in drives:
+        if code == WNET_CONNECTED:
+            state = "connected"
+        elif code == WNET_UNAVAILABLE:
+            state = "remembered but not connected (code 1201)"
+        elif code == WNET_NOT_CONNECTED:
+            state = ("not connected in this logon session, or a stale "
+                     "mapping (code 2250)")
+        elif code in WNET_NO_NETWORK:
+            state = "network unavailable (code %d)" % code
+        else:
+            state = "unknown (code %s)" % code
+        states.append(code)
+        lines.append("%s: %s  %s  [drive type %s]"
+                     % (letter, remote or "<no remote path>", state, dtype))
+        if code in (WNET_UNAVAILABLE, WNET_NOT_CONNECTED) and [
+                p for p in pro_paths if uses_drive_letter(p, letter)]:
+            used.append(letter)
+            if code == WNET_UNAVAILABLE:
+                dead_used.append(letter)
+    if dead_used and not elevated:
+        return dict(
+            cid="PF-37", category="Network", status="Warn", title=title,
+            result="Drive %s: is remembered but not connected, and a recent "
+                   "project or connection uses it." % ", ".join(dead_used),
+            observed=lines,
+            expected="Every remembered drive connected, or not used by Pro.",
+            impact="Pro waits on a drive that does not answer when it lists "
+                   "folders or opens the project, so the project opens "
+                   "slowly. Reported by editors in the Esri community, not "
+                   "measured here.",
+            fix="Open the drive in File Explorer to reconnect it. If it "
+                "cannot be reached, remove the drive and open the project "
+                "from its full network path.")
+    measured = bool([c for c in states
+                     if c in (WNET_CONNECTED, WNET_UNAVAILABLE,
+                              WNET_NOT_CONNECTED)])
+    if not measured or [c for c in states if c != WNET_CONNECTED]:
+        if dead_used:
+            note = ("Drive %s: is not connected and Pro uses it, but this "
+                    "run is elevated, so it may be a different logon session."
+                    % ", ".join(used))
+        elif used:
+            note = ("Pro uses drive %s:, which is not connected in this "
+                    "logon session. It may be mapped in another session."
+                    % ", ".join(used))
+        elif WNET_UNAVAILABLE in states or WNET_NOT_CONNECTED in states:
+            note = ("A remembered drive is not connected, and no recent "
+                    "project or connection file uses it. Slow folder browsing "
+                    "from such a drive is community-reported, not measured "
+                    "here.")
+        else:
+            note = ("The drive query did not give a connected or not "
+                    "connected answer for any drive.")
+        return dict(
+            cid="PF-37", category="Network", status="Info",
+            measured=measured, title=title, result=note, observed=lines,
+            expected="Every remembered drive connected.",
+            fix="If the drive is needed, open it in File Explorer from a "
+                "normal, not elevated, window.")
+    return dict(
+        cid="PF-37", category="Network", status="Pass", title=title,
+        result="Every remembered network drive is connected (%d)."
+               % len(drives),
+        observed=lines, expected="Every remembered drive connected.")
+
+
+def decide_bfs(build, share_projects, signing=None, connections=None,
+               bfs_start=None):
+    """PF-42. The Windows 11 24H2/25H2 slowdown on network shares.
+
+    build: the dict Env.windows_build() answers, with build, revision,
+    installation_type and edition (None for each one that was not readable).
+    share_projects: recent projects on a share. signing: RequireSecuritySignature
+    from PF-02, or None. connections: [(server, dialect, signed)] when the run
+    is elevated, else None. bfs_start: the bfs service Start value, context
+    only, never a gate.
+
+    The slowdown needs a share host that is not Windows, or is older than
+    Server 2019. The client cannot see the host's type, so a Warn is
+    conditional and says so.
+    """
+    title = "Windows slowdown on network shares"
+    number = build.get("build")
+    revision = build.get("revision")
+    kind = build.get("installation_type") or ""
+    lines = ["Windows build %s, revision %s, installation type %s"
+             % (number if number is not None else "<absent>",
+                revision if revision is not None else "<absent>",
+                kind or "<absent>"),
+             "recent projects on a share: %d" % share_projects,
+             "bfs driver Start value (context only): %s"
+             % ("<absent>" if bfs_start is None else bfs_start)]
+    if number is None:
+        return dict(
+            cid="PF-42", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Windows build number was not "
+                   "readable.",
+            observed=lines, expected="A readable Windows build number.",
+            fix="Run winver to see the build, and compare it with the Esri "
+                "article on slow Pro projects on Windows 11 24H2.")
+    if number < BFS_FIRST_BUILD or not share_projects:
+        return dict(
+            cid="PF-42", category="Network", status="Pass", title=title,
+            result=("This Windows build is older than 24H2, which does not "
+                    "have the slowdown." if number < BFS_FIRST_BUILD else
+                    "No recent project is on a network share."),
+            observed=lines,
+            expected="Windows older than 24H2, or projects on a local disk.")
+    if connections:
+        lines.extend(["open connection %s: dialect %s, signed %s"
+                      % (s, d, g) for s, d, g in connections])
+    if signing:
+        lines.append("SMB signing is required on this client. Third-party "
+                     "servers that do not support signing may be slower or "
+                     "refuse the connection. Signing is not the cause of "
+                     "this slowdown.")
+    if kind.lower().startswith("server"):
+        return dict(
+            cid="PF-42", category="Network", status="Info", title=title,
+            result="This is Windows Server 2025 and a recent project is on "
+                   "a share. Its fix came in the 2026-05-12 update, and this "
+                   "check does not know that update's revision.",
+            observed=lines,
+            expected="A server build with the SMB fix installed.",
+            fix="Install the latest Windows update (KB5087539 or later).")
+    if not kind or revision is None or number > BFS_LAST_BUILD:
+        return dict(
+            cid="PF-42", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not judge this Windows build against the SMB "
+                   "slowdown.",
+            observed=lines,
+            expected="Build 26100 or 26200 with a readable revision and "
+                     "installation type.",
+            fix="Run winver, and install the latest Windows update.")
+    if revision >= BFS_MITIGATION_REVISION:
+        return dict(
+            cid="PF-42", category="Network", status="Info", title=title,
+            result="Windows has the mitigation for the 24H2/25H2 share "
+                   "slowdown in this build; it is on by default from the "
+                   "2026-02-24 update; shares may still be slower than on "
+                   "Windows 10.",
+            observed=lines,
+            expected="A build with the SMB mitigation.",
+            fix="Install the latest Windows update. If projects on the share "
+                "are still slow, give these results to the network team.")
+    return dict(
+        cid="PF-42", category="Network", status="Warn", title=title,
+        result="This Windows build (%d.%d) is before the fix for a known "
+               "slowdown, and a recent project is on a share. If the share "
+               "is on a NAS, Samba, NetApp or Windows older than Server "
+               "2019, expect a much slower project open. This check does "
+               "not measure the type of the server." % (number, revision),
+        observed=lines,
+        expected="Build %d.%d or later (KB5074105), when the share host is "
+                 "not a recent Windows server."
+                 % (number, BFS_MITIGATION_REVISION),
+        impact="Esri measured a run that took 6 hours on Windows 10 taking "
+               "up to 12 hours on Windows 11 24H2 against network storage, "
+               "so a project on such a share opens and saves slowly.",
+        fix="Install the latest Windows update (KB5074105 or later), then "
+            "test again. Ask the network team what kind of server holds the "
+            "share.")
+
+
+def classify_interface(iftype, description):
+    """PF-57. (status, sentence) for the interface Windows routes through."""
+    named = IFTYPE_NAMES.get(iftype, "type %d" % iftype)
+    low = (description or "").lower()
+    if iftype == IFTYPE_LOOPBACK:
+        return "Pass", "local, nothing to check"
+    if [hint for hint in VPN_DESCRIPTION_HINTS if hint in low]:
+        return "Info", "a VPN adapter (%s)" % description
+    if iftype == IFTYPE_WIFI or iftype in IFTYPE_WWAN or iftype == IFTYPE_PPP:
+        return "Info", "%s" % named
+    if iftype == IFTYPE_TUNNEL:
+        return "Info", "a tunnel interface"
+    if iftype == IFTYPE_ETHERNET:
+        return "Pass", "wired Ethernet"
+    return "Info", "an interface of %s, which this check does not grade" % named
+
+
+def decide_route(rows):
+    """PF-57. Which kind of network link carries the way to the server.
+
+    rows: [(label, host, address, iftype, description, error)]. error is the
+    reason the link could not be read, else None. Version 1 covers only the
+    hosts given with --sde-server and --portal. The check never times the link:
+    it names the interface Windows uses, so a split-tunnel VPN reads as the
+    adapter that really carries this host.
+    """
+    title = "Network link to the server"
+    if not rows:
+        return dict(
+            cid="PF-57", category="Network", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: no server name was given.",
+            observed="No host was given, so nothing was measured this run. "
+                     "Network probes are opt-in.",
+            expected="A wired link to the server.",
+            fix="To test it, run prostall again with --sde-server <server "
+                "name> or --portal <host>.")
+    lines = []
+    findings = []
+    measured = False
+    for label, host, address, iftype, description, error in rows:
+        if error is not None:
+            lines.append("%s %s: the link could not be read (%s)"
+                         % (label, host, error))
+            findings.append(("Info", None))
+            continue
+        status, what = classify_interface(iftype, description)
+        measured = True
+        findings.append((status, what))
+        lines.append("%s %s -> %s: interface type %d, \"%s\": %s"
+                     % (label, host, address, iftype, description, what))
+    if measured:
+        lines.append("The first address of each name is used. This is the "
+                     "interface Windows uses to reach this host.")
+    if [1 for status, _w in findings if status != "Pass"]:
+        named = [w for s, w in findings if w and s != "Pass"]
+        failed = [r[1] for r in rows if r[5] is not None]
+        parts = []
+        if named:
+            parts.append("Link to the server: %s. This is the "
+                         "interface Windows uses to reach this host."
+                         % "; ".join(named))
+        if failed:
+            parts.append("Could not check the link to %s." % ", ".join(failed))
+        return dict(
+            cid="PF-57", category="Network", status="Info",
+            measured=measured, title=title, result=" ".join(parts),
+            observed=lines,
+            expected="A wired link, which Esri recommends for VPN and "
+                     "enterprise geodatabase work.",
+            impact="Wi-Fi and VPN links add latency: in one Esri test a VPN "
+                   "added up to about 70 ms. This check does not time the "
+                   "link.",
+            fix="If Pro is slow against this server, test again from a wired "
+                "connection. Esri's advice for slow VPN work is a LAN cable.")
+    return dict(
+        cid="PF-57", category="Network", status="Pass", title=title,
+        result="Link to the server: %s."
+               % "; ".join(sorted(set([w for _s, w in findings]))),
+        observed=lines, expected="A wired link.")
+
+
+def sockaddr_bytes(address):
+    """(SOCKADDR_IN or SOCKADDR_IN6 bytes, is_ipv6) for an address string.
+
+    Built by hand because the layout is fixed by Windows, whatever platform
+    runs this: the family is 2 or 23 there, not socket.AF_INET6. A numeric
+    scope after "%" is kept for link-local addresses. A name scope becomes 0.
+    Raises OSError or ValueError for text that is not an address.
+    """
+    host, _sep, scope = address.partition("%")
+    if ":" in host:
+        packed = socket.inet_pton(socket.AF_INET6, host)
+        scope_id = int(scope) if scope.isdigit() else 0
+        return ((23).to_bytes(2, "little") + bytes(6) + packed
+                + scope_id.to_bytes(4, "little")), True
+    return ((2).to_bytes(2, "little") + bytes(2)
+            + socket.inet_pton(socket.AF_INET, host) + bytes(8)), False
+
+
+_ADAPTER_TYPE = []
+
+
+def adapter_type():
+    """The head of IP_ADAPTER_ADDRESSES, up to Ipv6IfIndex, as a ctypes type.
+
+    Fixed-width fields, so the layout is the same on any platform. Built on
+    first use, so a run that never reaches PF-57 never loads ctypes for it.
+    """
+    if not _ADAPTER_TYPE:
+        import ctypes
+
+        class IpAdapterAddresses(ctypes.Structure):
+            _fields_ = [("Length", ctypes.c_uint32),
+                        ("IfIndex", ctypes.c_uint32),
+                        ("Next", ctypes.c_void_p),
+                        ("AdapterName", ctypes.c_void_p),
+                        ("FirstUnicastAddress", ctypes.c_void_p),
+                        ("FirstAnycastAddress", ctypes.c_void_p),
+                        ("FirstMulticastAddress", ctypes.c_void_p),
+                        ("FirstDnsServerAddress", ctypes.c_void_p),
+                        ("DnsSuffix", ctypes.c_void_p),
+                        ("Description", ctypes.c_wchar_p),
+                        ("FriendlyName", ctypes.c_void_p),
+                        ("PhysicalAddress", ctypes.c_ubyte * 8),
+                        ("PhysicalAddressLength", ctypes.c_uint32),
+                        ("Flags", ctypes.c_uint32),
+                        ("Mtu", ctypes.c_uint32),
+                        ("IfType", ctypes.c_uint32),
+                        ("OperStatus", ctypes.c_uint32),
+                        ("Ipv6IfIndex", ctypes.c_uint32)]
+        _ADAPTER_TYPE.append(IpAdapterAddresses)
+    return _ADAPTER_TYPE[0]
+
+
+def find_adapter(address, index, ipv6):
+    """(IfType, Description) of the adapter with this index, or None.
+
+    address: where the GetAdaptersAddresses list starts. The index is IfIndex
+    for IPv4 and Ipv6IfIndex for IPv6, because the two can differ. The walk is
+    bounded, so a damaged list cannot loop for ever.
+    """
+    kind = adapter_type()
+    for _step in range(512):
+        if not address:
+            return None
+        item = kind.from_address(address)
+        if (item.Ipv6IfIndex if ipv6 else item.IfIndex) == index:
+            return int(item.IfType), item.Description or ""
+        address = item.Next
+    return None
+
+
 def decide_addins(folders, cache_path, cached):
     """PF-33. Add-ins Pro loads at every start.
 
@@ -4038,8 +4451,16 @@ class Env(object):
         """(addresses, elapsed_ms, None) or (None, elapsed_ms, reason).
 
         The name lookup on its own, which tcp() folds into its connect time.
-        Nothing is sent to the host itself.
+        Nothing is sent to the host itself. One lookup per host and run: PF-32
+        and PF-57 both ask, and the second must not ask the DNS server again
+        or report a different time.
         """
+        cache = self.__dict__.setdefault("_resolved", {})
+        if host not in cache:
+            cache[host] = self._lookup(host)
+        return cache[host]
+
+    def _lookup(self, host):
         started = time.time()
         try:
             infos = socket.getaddrinfo(host, None, 0, socket.SOCK_STREAM)
@@ -4110,6 +4531,106 @@ class Env(object):
         if not cert:
             return None, "the server sent no certificate that verified"
         return cert, None
+
+    def wnet_connection(self, letter):
+        """(code, remote_path) of one drive letter, or (None, reason).
+
+        WNetGetConnectionW only. Never exists, listdir or GetFileAttributes on
+        the letter: against a dead link each can block for tens of seconds.
+        The code is a Win32 error number, so it does not depend on the
+        Windows language.
+        """
+        if not self.windows:
+            return None, "network drives are read on Windows only"
+        try:
+            import ctypes
+            from ctypes import wintypes
+            call = ctypes.windll.mpr.WNetGetConnectionW
+            call.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR,
+                             wintypes.LPDWORD]
+            call.restype = wintypes.DWORD
+            size = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            code = call(u"%s:" % letter, buffer, ctypes.byref(size))
+            if code == 234:   # ERROR_MORE_DATA: size holds the length needed
+                buffer = ctypes.create_unicode_buffer(size.value)
+                code = call(u"%s:" % letter, buffer, ctypes.byref(size))
+            return int(code), (buffer.value if code == 0 else None)
+        except Exception as exc:
+            return None, "%s: %s" % (type(exc).__name__, exc)
+
+    def drive_type(self, letter):
+        """GetDriveTypeW of "X:\\" as a number, or None. Information only."""
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            return int(ctypes.windll.kernel32.GetDriveTypeW(
+                u"%s:\\" % letter))
+        except Exception:
+            return None
+
+    def windows_build(self):
+        """{build, revision, installation_type, edition}, None where unread.
+
+        From CurrentVersion in the registry, which names no localized text.
+        ProductName is never used: it still reads Windows 10 on Windows 11.
+        """
+        key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
+        def number(name):
+            try:
+                return int(self.reg(key, name))
+            except (TypeError, ValueError):
+                return None
+        return {"build": number("CurrentBuild"), "revision": number("UBR"),
+                "installation_type": self.reg(key, "InstallationType"),
+                "edition": self.reg(key, "EditionID")}
+
+    def route_interface(self, address):
+        """(iftype, description) of the interface that carries address, or
+        (None, reason).
+
+        GetBestInterfaceEx names the interface index Windows would send a
+        packet to the address through. GetAdaptersAddresses then gives the
+        interface type and the driver description for that index. Nothing is
+        sent to the address, and neither call needs administrator rights.
+        """
+        if not self.windows:
+            return None, "the route is read on Windows only"
+        try:
+            import ctypes
+            sockaddr, ipv6 = sockaddr_bytes(address)
+            api = ctypes.windll.iphlpapi
+            api.GetBestInterfaceEx.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            api.GetBestInterfaceEx.restype = ctypes.c_uint32
+            api.GetAdaptersAddresses.argtypes = [
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            api.GetAdaptersAddresses.restype = ctypes.c_uint32
+            index = ctypes.c_uint32(0)
+            code = api.GetBestInterfaceEx(
+                ctypes.create_string_buffer(sockaddr, len(sockaddr)),
+                ctypes.pointer(index))
+            if code != 0:
+                return None, "GetBestInterfaceEx answered %d" % code
+            size = ctypes.c_uint32(15000)
+            for _attempt in range(4):
+                buffer = ctypes.create_string_buffer(size.value)
+                # skip anycast (2), multicast (4) and DNS server (8) lists
+                code = api.GetAdaptersAddresses(0, 14, None, buffer,
+                                                ctypes.pointer(size))
+                if code != 111:   # ERROR_BUFFER_OVERFLOW: size is updated
+                    break
+            if code != 0:
+                return None, "GetAdaptersAddresses answered %d" % code
+            found = find_adapter(ctypes.addressof(buffer), index.value, ipv6)
+            if found is None:
+                return None, "no adapter has interface index %d" % index.value
+            return found
+        except Exception as exc:
+            return None, "%s: %s" % (type(exc).__name__, exc)
 
     # -- read-only PowerShell, event log, share and project reads (1.6) ------
 
@@ -4200,6 +4721,19 @@ class Env(object):
             "DirectoryCacheLifetime = $c.DirectoryCacheLifetime; "
             "FileInfoCacheLifetime = $c.FileInfoCacheLifetime; "
             "SessionTimeout = $c.SessionTimeout}")
+
+    def smb_connections(self):
+        """[{server, share, dialect, signed}] of open SMB connections.
+
+        Get-SmbConnection answers "Access is denied" to a user who is not
+        elevated, so only an elevated run calls it. Its Signed property is
+        UNCONFIRMED here: it could not be read without administrator rights.
+        """
+        return self._powershell_json(
+            "$r = @(Get-SmbConnection | ForEach-Object { [pscustomobject]@{"
+            "server = $_.ServerName; share = $_.ShareName; dialect = "
+            "[string]$_.Dialect; signed = $_.Signed} }); ConvertTo-Json "
+            "-Compress -InputObject $r")
 
     def events(self, log, query, count):
         """(XML text, None) or (None, reason) for one bounded event query.
@@ -4706,6 +5240,7 @@ def probe_sde_files(env, facts):
             if "\\index\\connections\\" in e.path.lower().replace("/", "\\"):
                 index_copies += 1
     found.sort()
+    facts["sde_paths"] = [path for path, _cls in found]
     return decide_sde_files(found, index_copies)
 
 
@@ -5066,10 +5601,70 @@ def probe_smb(env, facts):
     config, error = env.smb_client()
     shares = len([1 for _p, _w, cls in (facts.get("recent") or [])
                   if cls == "NETWORK"])
+    facts["smb"] = config if isinstance(config, dict) else None
     if not isinstance(config, dict):
         return decide_smb(None, error or "the answer was not a settings "
                                          "object", shares)
     return decide_smb(config, None, shares)
+
+
+def probe_mapped_drives(env, facts):
+    drives = []
+    error = None
+    if not env.reg_subkeys(r"HKCU\Software"):
+        # An absent HKCU\Network is the normal answer for a profile that never
+        # mapped a drive, so it only means "none" while the hive itself reads.
+        return decide_mapped_drives([], False, [], "the current-user "
+                                    "registry hive answered nothing")
+    for name in sorted(env.reg_subkeys(r"HKCU\Network")):
+        if not (len(name) == 1 and "A" <= name <= "Z"):
+            continue
+        remote = env.reg(r"HKCU\Network\%s" % name, "RemotePath")
+        code, detail = env.wnet_connection(name)
+        if code is None:
+            error = detail
+            break
+        drives.append((name, "%s" % remote if remote else None, code,
+                       env.drive_type(name)))
+    pro_paths = [path for path, _when, _cls in (facts.get("recent") or [])]
+    pro_paths.extend(facts.get("sde_paths") or [])
+    return decide_mapped_drives(drives, env.elevated(), pro_paths, error)
+
+
+def probe_bfs(env, facts):
+    recent = facts.get("recent") or []
+    shares = len([1 for _p, _w, cls in recent if cls == "NETWORK"])
+    smb = facts.get("smb")
+    connections = None
+    if shares and env.elevated():
+        data, error = env.smb_connections()
+        if error is None:
+            connections = [(r.get("server"), r.get("dialect"), r.get("signed"))
+                           for r in as_list(data) if isinstance(r, dict)]
+    return decide_bfs(env.windows_build(), shares,
+                      smb.get("RequireSecuritySignature") if smb else None,
+                      connections,
+                      env.reg(r"HKLM\SYSTEM\CurrentControlSet\Services\bfs",
+                              "Start"))
+
+
+def probe_route(env, facts, opts):
+    rows = []
+    for label, host in (("database server", opts.get("sde_server")),
+                        ("portal", opts.get("portal"))):
+        if not host:
+            continue
+        addresses, _ms, error = env.resolve(host)
+        if not addresses:
+            rows.append((label, host, None, None, None,
+                         "the name did not resolve: %s" % error))
+            continue
+        iftype, detail = env.route_interface(addresses[0])
+        if iftype is None:
+            rows.append((label, host, addresses[0], None, None, detail))
+        else:
+            rows.append((label, host, addresses[0], iftype, detail, None))
+    return decide_route(rows)
 
 
 def probe_share_latency(env, facts):
@@ -5236,8 +5831,14 @@ def registrations(env, facts, opts):
          lambda: probe_addins(env, facts)),
         ("PF-35", "Network", "Proxy settings", False,
          lambda: probe_proxy(env, facts, opts)),
+        ("PF-37", "Network", "Remembered network drives", False,
+         lambda: probe_mapped_drives(env, facts)),
         ("PF-40", "Network", "Certificate revocation servers for the portal",
          False, lambda: probe_revocation(env, facts, opts)),
+        ("PF-42", "Network", "Windows slowdown on network shares", False,
+         lambda: probe_bfs(env, facts)),
+        ("PF-57", "Network", "Network link to the server", False,
+         lambda: probe_route(env, facts, opts)),
     ]
 
 
@@ -7012,7 +7613,8 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None, blobs=None, stalled=(), web=None, certs=None):
+                 dns=None, blobs=None, stalled=(), web=None, certs=None,
+                 wnet=None, routes=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -7042,6 +7644,9 @@ class FakeEnv(Env):
         self._certs = dict(certs or {})
         self.web_calls = []
         self.cert_calls = []
+        self._wnet = dict(wnet or {})
+        self._routes = dict(routes or {})
+        self.lookups = []
         self.zip_reads = []
         self.written = []
 
@@ -7184,9 +7789,21 @@ class FakeEnv(Env):
                              "stand-in machine")
         return (False, timeout_ms, "no answer within %d ms" % timeout_ms)
 
-    def resolve(self, host):
+    def _lookup(self, host):
+        self.lookups.append(host)
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
-                                              "machine"))
+                                             "machine"))
+
+    def wnet_connection(self, letter):
+        return self._wnet.get(letter, (None, "no such drive on the stand-in "
+                                             "machine"))
+
+    def drive_type(self, letter):
+        return 4 if letter in self._wnet else None
+
+    def route_interface(self, address):
+        return self._routes.get(address, (None, "no route on the stand-in "
+                                                "machine"))
 
     def http_get(self, url, timeout_ms, max_bytes=PAC_MAX_BYTES):
         self.web_calls.append(url)
@@ -7209,6 +7826,9 @@ class FakeEnv(Env):
 
     def smb_client(self):
         return self._answer("smb")
+
+    def smb_connections(self):
+        return self._answer("smb_conn")
 
     def events(self, log, query, count):
         return self._events.get(log, (None, "no such log on the stand-in "
@@ -7403,9 +8023,13 @@ def fake_healthy():
                  {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "GpuPreference=2;"},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
-                 {"ProfileImagePath": home}},
+                 {"ProfileImagePath": home},
+             r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion":
+                 {"CurrentBuild": "26100", "UBR": 9711,
+                  "InstallationType": "Client", "EditionID": "Professional"}},
         subkeys={r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
                      ["S-1-5-21-1"],
+                 r"HKCU\Software": ["Microsoft"],
                  ODBC_DRIVERS_KEY: ["ODBC Drivers", "SQL Server",
                                     "ODBC Driver 18 for SQL Server"]},
         tree={r"C:\Users": [("editor", 0, 0, 0, True),
@@ -7486,6 +8110,7 @@ def fake_sick():
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"}},
         subkeys={r"HKCU\SOFTWARE\Microsoft\OneDrive\Accounts": ["Business1"],
+                 r"HKCU\Software": ["Microsoft"],
                  ODBC_DRIVERS_KEY: ["SQL Server", "SQL Server Native Client 11.0",
                                     "ODBC Driver 17 for SQL Server"],
                  r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
@@ -7541,6 +8166,7 @@ def fake_sick():
         # a portal certificate whose OCSP host nothing answers
         certs={"portal.example.org": ({"OCSP": ("http://ocsp.example.org",)},
                                       None)},
+        routes={"10.20.0.15": (IFTYPE_WIFI, "Example wireless adapter")},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
         ps={"defender": ({"DisableRealtimeMonitoring": False,
@@ -9262,7 +9888,8 @@ def _self_test_body():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
-        "PF-35": "Info", "PF-40": "Warn",
+        "PF-35": "Info", "PF-37": "Pass", "PF-40": "Warn", "PF-42": "Info",
+        "PF-57": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -11649,6 +12276,496 @@ def _self_test_body():
     check("900 ms" in by_id(mapped_run["checks"], "PF-03")["observed"],
           "and PF-03 times its listing")
 
+    # ---------------------------------------------- PF-37, PF-42 and PF-57
+    def share_connectivity_tests():
+        print("-" * 70)
+        print("share connectivity: dead drives, the 24H2 slowdown, the link type")
+        check(all([cid in CHECKS_ENABLED and cid in check_ids()
+                   for cid in ("PF-37", "PF-42", "PF-57")]),
+              "the three share-connectivity checks are registered and listed in "
+              "CHECKS_ENABLED")
+
+        # PF-37: decisions.
+        drives = lambda code, letter="Z": [(letter, r"\\srv\gis", code, 1)]
+        mapped_check = lambda rows, elevated=False, paths=(), error=None: \
+            make_check(**decide_mapped_drives(rows, elevated, list(paths), error))
+        check(mapped_check([])["status"] == "Pass",
+              "no remembered drive passes")
+        dead = mapped_check(drives(1201), paths=[r"Z:\proj\a.aprx"])
+        check(dead["status"] == "Warn" and "Z:" in dead["result"]
+              and "community" in dead["impact"],
+              "a remembered drive that is not connected, with a project on it, "
+              "warns, and says the slow open is community-reported  "
+              "<-- pinned defect")
+        check(mapped_check(drives(1201), paths=["z:/proj/a.aprx"])["status"]
+              == "Warn" and mapped_check(drives(1201), paths=["Z:"])["status"]
+              == "Warn",
+              "the project path is matched without regard to case or slash "
+              "direction")
+        check(mapped_check(drives(1201), paths=[r"Zebra\a.aprx",
+                                                r"Z:data\a.aprx"])["status"]
+              == "Info",
+              "a path that only begins with the letter does not use the drive  "
+              "<-- pinned defect")
+        unused = mapped_check(drives(1201), paths=[r"C:\a.aprx"])
+        check(unused["status"] == "Info" and "not measured here" in unused["result"],
+              "a dead drive no Pro path uses is Info and says the effect is not "
+              "measured here")
+        check(mapped_check(drives(0))["status"] == "Pass"
+              and mapped_check(drives(0), paths=[r"Z:\a.aprx"])["status"]
+              == "Pass",
+              "a connected drive passes")
+        check(mapped_check(drives(2250))["status"] == "Info"
+              and "logon session" in mapped_check(drives(2250))["observed"],
+              "code 2250 is Info, a stale mapping or another logon session")
+        elevated_dead = mapped_check(drives(1201), elevated=True,
+                                     paths=[r"Z:\a.aprx"])
+        check(elevated_dead["status"] == "Info"
+              and "different logon session" in elevated_dead["result"],
+              "an elevated run never warns about a dead drive: the drive may be "
+              "mapped in another logon session  <-- pinned defect")
+        other_session = mapped_check(drives(2250), paths=[r"Z:\a.aprx"])
+        check(other_session["status"] == "Info"
+              and "Pro uses drive Z:" in other_session["result"]
+              and "no recent project" not in other_session["result"],
+              "a 2250 drive that a Pro path uses is Info and does not say "
+              "that nothing uses it  <-- pinned defect")
+        unused_2250 = mapped_check(drives(2250), paths=[r"C:\a.aprx"])
+        check(unused_2250["status"] == "Info"
+              and "no recent project or connection file uses it"
+              in unused_2250["result"],
+              "a 2250 drive no Pro path uses says that no project or "
+              "connection file uses it")
+        check(mapped_check(drives(2250), elevated=True,
+                           paths=[r"Z:\a.aprx"])["status"] == "Info"
+              and mapped_check(drives(0) + drives(2250, "Y"),
+                               paths=[r"Y:\a.aprx"])["status"] == "Info",
+              "a 2250 drive never warns, elevated or not")
+        admin_none = mapped_check([], elevated=True)
+        check(admin_none["status"] == "Info" and admin_none["measured"] is False,
+              "an elevated run that finds no drive is Info and unmeasured")
+        no_net = mapped_check(drives(1222))
+        check(no_net["status"] == "Info" and no_net["measured"] is False
+              and "network unavailable" in no_net["observed"]
+              and mapped_check(drives(1203))["status"] == "Info",
+              "1222 and 1203 mean the network is down, not that the drive is "
+              "broken, and decide nothing")
+        unknown = mapped_check(drives(1200))
+        check(unknown["status"] == "Info" and "code 1200" in unknown["observed"],
+              "any other answer is unknown, with its number")
+        check(mapped_check(drives(0) + drives(1201, "Y"),
+                           paths=[r"Y:\a.aprx"])["status"] == "Warn",
+              "one dead drive in use warns even beside a connected one")
+        api_down = mapped_check([], error="no mpr")
+        check(api_down["status"] == "Info" and api_down["measured"] is False,
+              "an API that cannot be called is unmeasured")
+        check(uses_drive_letter(r"Z:\a", "z") and not uses_drive_letter(None, "Z"),
+              "the letter test ignores case and tolerates no path")
+
+        # PF-37: the probe, with remembered drives in the registry.
+        net_key = r"HKCU\Network"
+        net_env = FakeEnv(
+            subkeys={r"HKCU\Software": ["Microsoft"],
+                     net_key: ["Z", "z", "ZZ", "1", "Y"]},
+            reg={net_key + r"\Z": {"RemotePath": r"\\srv\gis"}},
+            wnet={"Z": (1201, None), "Y": (0, r"\\srv\y")})
+        check(probe_mapped_drives(net_env, {"recent": [(r"Z:\a.aprx", "", "NETWORK")]})
+              ["status"] == "Warn",
+              "the probe reads the drive letters from HKCU\\Network and asks "
+              "Windows about each")
+        check(probe_mapped_drives(net_env, {"sde_paths": [r"Z:\c.sde"]})["status"]
+              == "Warn" and probe_mapped_drives(net_env, {})["status"] == "Info",
+              "a connection file on the drive counts as a Pro path, and with no "
+              "path the dead drive is Info")
+        check(probe_mapped_drives(FakeEnv(subkeys={r"HKCU\Software": ["x"]}),
+                                  {})["status"] == "Pass",
+              "an absent HKCU\\Network key passes")
+        check(probe_mapped_drives(FakeEnv(
+                  subkeys={r"HKCU\Software": ["x"], net_key: []}), {})["status"]
+              == "Pass",
+              "so does a key with no drive under it")
+        bare_drives = probe_mapped_drives(FakeEnv(), {})
+        check(bare_drives["status"] == "Info" and bare_drives["measured"] is False,
+              "a registry hive that answers nothing is unmeasured, not a Pass  "
+              "<-- pinned defect")
+        no_wnet = probe_mapped_drives(FakeEnv(
+            subkeys={r"HKCU\Software": ["x"], net_key: ["Q"]}), {})
+        check(no_wnet["status"] == "Info" and no_wnet["measured"] is False,
+              "an unavailable WNet API is Info and unmeasured")
+
+        # PF-37: the real WNet call, against a stand-in mpr.dll.
+        wnet_calls = []
+
+        def fake_mpr(answers):
+            def call(name, buffer, size):
+                code, text, need = answers.pop(0)
+                wnet_calls.append((name, size._obj.value))
+                if need:
+                    size._obj.value = need
+                elif text:
+                    buffer.value = text
+                return code
+            return types.SimpleNamespace(mpr=types.SimpleNamespace(
+                WNetGetConnectionW=call))
+
+        check(with_windll(fake_mpr([(0, r"\\srv\gis", 0)]),
+                          lambda: winenv.wnet_connection("Z"))
+              == (0, r"\\srv\gis") and wnet_calls[-1] == (u"Z:", 1024),
+              "a connected drive answers 0 with its remote path, from a "
+              "1024-character buffer")
+        check(with_windll(fake_mpr([(234, "", 3000), (0, r"\\srv\long", 0)]),
+                          lambda: winenv.wnet_connection("Z"))
+              == (0, r"\\srv\long") and wnet_calls[-1][1] == 3000,
+              "a more-data answer (234) retries once with the length Windows asked for  "
+              "<-- pinned defect")
+        check(with_windll(fake_mpr([(1201, "", 0)]),
+                          lambda: winenv.wnet_connection("Z")) == (1201, None),
+              "a remembered drive that is not connected answers 1201 and no path")
+        check(with_windll(_BrokenWindll(),
+                          lambda: winenv.wnet_connection("Z"))[0] is None,
+              "a WNet call that fails is unavailable, not a verdict")
+        offline = Env()
+        offline.windows = False
+        check(offline.wnet_connection("Z")[0] is None
+              and offline.drive_type("Z") is None
+              and offline.route_interface("10.0.0.1")[0] is None,
+              "off Windows the three network reads answer unavailable")
+        check(with_windll(types.SimpleNamespace(kernel32=_MappedKernel()),
+                          lambda: (winenv.drive_type("Z"), winenv.drive_type("C")))
+              == (4, 3)
+              and with_windll(_BrokenWindll(),
+                              lambda: winenv.drive_type("Z")) is None,
+              "the drive type is read from GetDriveTypeW, and None when that "
+              "fails")
+
+        # PF-42: decisions.
+        def bfs_check(number, revision, kind="Client", shares=1, **kwargs):
+            return make_check(**decide_bfs(
+                {"build": number, "revision": revision,
+                 "installation_type": kind, "edition": "Professional"},
+                shares, **kwargs))
+        old_win11 = bfs_check(26100, 7000)
+        check(old_win11["status"] == "Warn"
+              and "If the share is on a NAS" in old_win11["result"]
+              and "does not measure the type of the server" in old_win11["result"],
+              "build 26100.7000 with a share project warns, and the warning is "
+              "conditional on a server this tool cannot see")
+        check(bfs_check(26100, 7704)["status"] == "Warn"
+              and bfs_check(26100, 7705)["status"] == "Info"
+              and bfs_check(26200, 7704)["status"] == "Warn"
+              and bfs_check(26200, 9000)["status"] == "Info",
+              "revision 7705 is the boundary: below it warns, at it is Info, on "
+              "both 26100 and 26200  <-- pinned defect")
+        mitigated = bfs_check(26200, 9000)
+        check("mitigation" in mitigated["result"]
+              and "fixed" not in mitigated["result"].lower(),
+              "a mitigated build says mitigation, never fixed")
+        check(bfs_check(26100, 7000, shares=0)["status"] == "Pass"
+              and bfs_check(22631, 100)["status"] == "Pass"
+              and bfs_check(22631, 100, shares=0)["status"] == "Pass",
+              "no share project, or a build before 24H2, passes")
+        check(bfs_check(26100, 4000, kind="Server")["status"] == "Info"
+              and bfs_check(26100, 4000, kind="Server Core")["status"] == "Info",
+              "a Server 2025 build, 26100, is Info for both Server and Server Core "
+              " <-- pinned defect")
+        signed = bfs_check(26100, 9000, signing=True)
+        check(signed["status"] == "Info"
+              and "Third-party servers that do not support signing"
+              in signed["observed"],
+              "required signing is explained as a third-party server limit")
+        check("not the cause" in bfs_check(26100, 7000, signing=True)["observed"]
+              and "SMB signing" not in bfs_check(26100, 7000, signing=False)
+              ["observed"],
+              "signing is never named as the cause, and is left out when off")
+        check("dialect 3.1.1" in bfs_check(
+                  26100, 7000, connections=[("srv", "3.1.1", True)])["observed"],
+              "an elevated run shows the dialect of each open connection")
+        for label, args in (("an unreadable build", (None, None)),
+                            ("a missing revision", (26100, None)),
+                            ("a build newer than 25H2", (26300, 100))):
+            unread = bfs_check(*args)
+            check(unread["status"] == "Info" and unread["measured"] is False,
+                  "%s is Info and unmeasured" % label)
+        missing_kind = make_check(**decide_bfs(
+            {"build": 26100, "revision": 100, "installation_type": None}, 1))
+        check(missing_kind["status"] == "Info" and missing_kind["measured"] is False,
+              "an unreadable installation type cannot tell Windows 11 from "
+              "Server 2025, so it is unmeasured")
+        check(bfs_check(26100, 9711, bfs_start=None)["status"] == "Info"
+              and bfs_check(26100, 7000, bfs_start=2)["status"] == "Warn"
+              and "<absent>" in bfs_check(26100, 7000)["observed"],
+              "the bfs driver key is context only: it never causes or lifts a "
+              "Warn")
+
+        # PF-42: the registry read and the probe.
+        version_key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        check(FakeEnv(reg={version_key: {
+                  "CurrentBuild": "26100", "UBR": 9711,
+                  "InstallationType": "Client", "EditionID": "Professional"}})
+              .windows_build() == {"build": 26100, "revision": 9711,
+                                   "installation_type": "Client",
+                                   "edition": "Professional"},
+              "the build is read as numbers from CurrentBuild and UBR")
+        check(FakeEnv(reg={version_key: {"CurrentBuild": "abc"}}).windows_build()
+              ["build"] is None
+              and FakeEnv().windows_build()["revision"] is None,
+              "text that is not a number, and an absent key, read as None")
+        share_facts = {"recent": [(r"\\srv\gis\a.aprx", "", "NETWORK")],
+                       "smb": {"RequireSecuritySignature": True}}
+        bfs_env = FakeEnv(
+            reg={version_key: {"CurrentBuild": "26100", "UBR": 7000,
+                               "InstallationType": "Client"}},
+            admin=True,
+            ps={"smb_conn": ([{"server": "srv", "share": "gis",
+                               "dialect": "3.1.1", "signed": True}], None)})
+        bfs_probe = probe_bfs(bfs_env, share_facts)
+        check(bfs_probe["status"] == "Warn"
+              and "dialect 3.1.1" in _join(bfs_probe["observed"])
+              and "SMB signing is required" in _join(bfs_probe["observed"]),
+              "the probe joins the build, the share projects, the PF-02 signing "
+              "setting and, when elevated, the open connections")
+        bfs_env._admin = False
+        check("dialect" not in _join(probe_bfs(bfs_env, share_facts)["observed"]),
+              "a run that is not elevated never asks for the connections")
+        bfs_env._ps["smb_conn"] = (None, "denied")
+        bfs_env._admin = True
+        check(probe_bfs(bfs_env, share_facts)["status"] == "Warn",
+              "connections that cannot be read leave the verdict alone")
+        check(probe_bfs(bfs_env, {})["status"] == "Pass",
+              "with no PF-02 and no recent project the probe passes")
+
+        # PF-57: decisions.
+        link = lambda iftype, desc="Example adapter": decide_route(
+            [("portal", "p", "10.0.0.1", iftype, desc, None)])
+        check(make_check(**decide_route([]))["status"] == "Skipped"
+              and make_check(**decide_route([]))["measured"] is False,
+              "with no host named the link check is skipped")
+        check(link(6)["status"] == "Pass" and "wired" in link(6)["result"]
+              and link(71)["status"] == "Info" and link(243)["status"] == "Info"
+              and link(244)["status"] == "Info" and link(23)["status"] == "Info",
+              "wired Ethernet passes, and Wi-Fi, mobile broadband and PPP are "
+              "Info")
+        check(link(24)["status"] == "Pass" and "local" in link(24)["result"],
+              "loopback is local, nothing to check")
+        tunnel = link(131, "Teredo Tunneling Pseudo-Interface")
+        check(tunnel["status"] == "Info" and "tunnel interface" in tunnel["result"]
+              and "VPN" not in tunnel["result"],
+              "a tunnel type is a tunnel interface, and never called a VPN from "
+              "the type alone")
+        check(link(131, "Contoso VPN")["status"] == "Info"
+              and link(6, "Cisco AnyConnect Virtual Miniport Adapter")["status"]
+              == "Info" and link(6, "GlobalProtect Virtual Ethernet")["status"]
+              == "Info",
+              "a VPN client that presents as wired Ethernet is Info, not a "
+              "wired Pass  <-- pinned defect")
+        check(link(9999)["status"] == "Info"
+              and "type 9999" in _join(link(9999)["observed"]),
+              "an interface type this check does not know is Info")
+        wifi = link(71)
+        check("interface Windows uses to reach this host" in wifi["result"]
+              and "UNCONFIRMED" not in wifi["result"] and "70 ms" in wifi["impact"],
+              "the text says it is the interface Windows uses, and quotes the "
+              "Esri figure as a test result")
+        lost = decide_route([("portal", "p", None, None, None, "no route")])
+        check(lost["status"] == "Info" and lost["measured"] is False
+              and "no route" in _join(lost["observed"]),
+              "a link that could not be read is Info and unmeasured")
+        mixed = decide_route([("database server", "d", "10.0.0.2", 6, "NIC", None),
+                              ("portal", "p", None, None, None, "no route")])
+        check(mixed["status"] == "Info" and mixed["measured"] is True
+              and "Could not check the link to p" in mixed["result"],
+              "one readable link beside one that failed is never a Pass")
+        check(decide_route([("database server", "d", "10.0.0.2", 6, "NIC", None),
+                            ("portal", "p", "10.0.0.3", 24, "Loopback", None)]
+                           )["status"] == "Pass",
+              "two good links pass")
+
+        # PF-57: the probe and the resolver cache.
+        route_env = FakeEnv(
+            dns={"gisdb": (["10.20.0.15", "10.20.0.16"], 5, None),
+                 "portal.example.org": (["52.1.1.1"], 5, None)},
+            routes={"10.20.0.15": (71, "Example wireless"),
+                    "52.1.1.1": (6, "Example NIC")})
+        route_run = probe_route(route_env, {}, opts_with(
+            sde_server="gisdb", portal="portal.example.org"))
+        check(route_run["status"] == "Info"
+              and "10.20.0.15" in _join(route_run["observed"])
+              and "10.20.0.16" not in _join(route_run["observed"]),
+              "the probe checks both named hosts and uses the first address of "
+              "each")
+        check(probe_route(route_env, {}, opts_with())["status"] == "Skipped",
+              "with no host the probe is skipped and resolves nothing")
+        unresolved = probe_route(FakeEnv(), {}, opts_with(portal="nowhere"))
+        check(unresolved["status"] == "Info" and unresolved["measured"] is False
+              and "did not resolve" in _join(unresolved["observed"]),
+              "a name that does not resolve is Info and unmeasured")
+        shared = FakeEnv(dns={"gisdb": (["10.20.0.15"], 5, None)},
+                         routes={"10.20.0.15": (6, "NIC")})
+        run(shared, opts_with(sde_server="gisdb"))
+        check(shared.lookups.count("gisdb") == 1,
+              "the two checks PF-32 and PF-57 together look a host up once per run  "
+              "<-- pinned defect")
+        lookups = []
+
+        def counted_getaddrinfo(host, port, family=0, kind=0):
+            lookups.append(host)
+            one = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.1.1", 0))
+            return [one, one]   # a name often answers the same address twice
+
+        caching = Env()
+        socket.getaddrinfo = counted_getaddrinfo
+        try:
+            first = caching.resolve("gisdb")
+            second = caching.resolve("gisdb")
+            caching.resolve("other")
+        finally:
+            socket.getaddrinfo = real_getaddrinfo
+        check(first == second and first[0] == ["10.1.1.1"]
+              and lookups == ["gisdb", "other"],
+              "the real resolver answers a repeated host from its cache and a "
+              "new host with a new lookup  <-- pinned defect")
+
+        # PF-57: sockaddr bytes and the adapter list.
+        v4, v4_flag = sockaddr_bytes("10.1.2.3")
+        v6, v6_flag = sockaddr_bytes("::1")
+        scoped, _flag = sockaddr_bytes("fe80::1%12")
+        named_scope, _flag = sockaddr_bytes("fe80::1%Ethernet")
+        check(len(v4) == 16 and v4[:2] == b"\x02\x00" and v4[4:8] == b"\x0a\x01"
+              b"\x02\x03" and v4_flag is False,
+              "an IPv4 address becomes a 16-byte SOCKADDR_IN, family 2")
+        check(len(v6) == 28 and v6[:2] == b"\x17\x00" and v6[23:24] == b"\x01"
+              and v6_flag is True and scoped[24:] == b"\x0c\x00\x00\x00"
+              and named_scope[24:] == b"\x00\x00\x00\x00",
+              "an IPv6 address becomes a 28-byte SOCKADDR_IN6, family 23, with "
+              "a numeric scope kept and a named one zero")
+        raises(lambda: sockaddr_bytes("not an address"),
+               "text that is not an address is refused", kind=(OSError, ValueError))
+
+        alive = []
+        adapter_size = ctypes.sizeof(adapter_type())
+
+        def adapter_list(buffer, rows):
+            """Write synthetic IP_ADAPTER_ADDRESSES records into a buffer."""
+            base = ctypes.addressof(buffer)
+            for n, (index4, index6, iftype, text) in enumerate(rows):
+                record = adapter_type().from_address(base + n * adapter_size)
+                record.IfIndex = index4
+                record.Ipv6IfIndex = index6
+                record.IfType = iftype
+                record.Description = text
+                record.Next = (base + (n + 1) * adapter_size
+                               if n + 1 < len(rows) else None)
+                alive.append(record)
+            return base
+
+        rows = [(3, 30, 71, u"Wi-Fi card"), (4, 40, 6, u"Ethernet card")]
+        listing = ctypes.create_string_buffer(adapter_size * 2)
+        base = adapter_list(listing, rows)
+        check(find_adapter(base, 4, False) == (6, u"Ethernet card")
+              and find_adapter(base, 30, True) == (71, u"Wi-Fi card")
+              and find_adapter(base, 4, True) is None
+              and find_adapter(base, 99, False) is None
+              and find_adapter(0, 1, False) is None,
+              "the adapter is found by IfIndex for IPv4 and Ipv6IfIndex for "
+              "IPv6, and a missing index or an empty list is None  "
+              "<-- pinned defect")
+        cycle = ctypes.create_string_buffer(adapter_size)
+        adapter_list(cycle, [(3, 30, 6, u"loop")])
+        adapter_type().from_address(ctypes.addressof(cycle)).Next = \
+            ctypes.addressof(cycle)
+        check(find_adapter(ctypes.addressof(cycle), 99, False) is None,
+              "a list that points back to itself ends the walk instead of "
+              "looping for ever")
+
+        def fake_iphlpapi(best, adapters, overflow_first=False):
+            """A stand-in iphlpapi: best = (code, index), adapters = (code, rows)."""
+            state = {"calls": 0}
+
+            def best_interface(sockaddr, index):
+                index.contents.value = best[1]
+                return best[0]
+
+            def adapters_addresses(family, flags, reserved, buffer, size):
+                state["calls"] += 1
+                state["flags"] = flags
+                if overflow_first and state["calls"] == 1:
+                    size.contents.value = 40000
+                    return 111
+                if adapters[0] == 0:
+                    adapter_list(buffer, adapters[1])
+                return adapters[0]
+            state["api"] = types.SimpleNamespace(iphlpapi=types.SimpleNamespace(
+                GetBestInterfaceEx=best_interface,
+                GetAdaptersAddresses=adapters_addresses))
+            return state
+
+        good = fake_iphlpapi((0, 4), (0, rows))
+        check(with_windll(good["api"], lambda: winenv.route_interface("10.1.2.3"))
+              == (6, u"Ethernet card") and good["flags"] == 14,
+              "the interface type and driver description come from the best "
+              "interface's index, skipping the anycast, multicast and DNS lists")
+        good6 = fake_iphlpapi((0, 30), (0, rows))
+        check(with_windll(good6["api"], lambda: winenv.route_interface("::1"))
+              == (71, u"Wi-Fi card"),
+              "an IPv6 target is matched on Ipv6IfIndex")
+        grown = fake_iphlpapi((0, 4), (0, rows), overflow_first=True)
+        check(with_windll(grown["api"], lambda: winenv.route_interface("10.1.2.3"))
+              == (6, u"Ethernet card") and grown["calls"] == 2,
+              "a buffer-overflow answer grows the buffer and asks again")
+        check(with_windll(fake_iphlpapi((87, 0), (0, rows))["api"],
+                          lambda: winenv.route_interface("10.1.2.3"))[0] is None
+              and with_windll(fake_iphlpapi((0, 4), (87, rows))["api"],
+                              lambda: winenv.route_interface("10.1.2.3"))[0]
+              is None
+              and with_windll(fake_iphlpapi((0, 9), (0, rows))["api"],
+                              lambda: winenv.route_interface("10.1.2.3"))[0]
+              is None,
+              "a failing route call, a failing adapter call and an index no "
+              "adapter has each answer None with a reason")
+        check(with_windll(good["api"],
+                          lambda: winenv.route_interface("not an address"))[0]
+              is None
+              and with_windll(_BrokenWindll(),
+                              lambda: winenv.route_interface("10.1.2.3"))[0]
+              is None,
+              "an address that does not parse, and a missing iphlpapi, answer "
+              "None instead of raising")
+        check(isinstance(live.route_interface("127.0.0.1"), tuple)
+              and isinstance(live.windows_build(), dict),
+              "the real route and build reads answer without raising on either "
+              "platform")
+        endless = fake_iphlpapi((0, 4), (111, rows))
+        check(with_windll(endless["api"],
+                          lambda: winenv.route_interface("10.1.2.3"))[0] is None
+              and endless["calls"] == 4,
+              "an adapter list that keeps overflowing is given up on after "
+              "four tries instead of looping")
+        no_route = FakeEnv(dns={"gisdb": (["10.20.0.15"], 5, None)})
+        route_missing = probe_route(no_route, {}, opts_with(sde_server="gisdb"))
+        check(route_missing["status"] == "Info"
+              and route_missing["measured"] is False
+              and "no route" in _join(route_missing["observed"]),
+              "a resolved host whose route cannot be read is Info and "
+              "unmeasured")
+        socket.getaddrinfo = no_such_name
+        try:
+            lost_cache = Env()
+            lost_first = lost_cache.resolve("gone")
+            lost_second = lost_cache.resolve("gone")
+        finally:
+            socket.getaddrinfo = real_getaddrinfo
+        check(lost_first[0] is None and lost_first is lost_second,
+              "a name that does not resolve answers None with the reason, "
+              "and that answer is cached too")
+        scripts = []
+        spy = Env()
+        spy._powershell_json = lambda script: scripts.append(script) or ([], None)
+        spy.smb_connections()
+        check("Get-SmbConnection" in scripts[0] and "ConvertTo-Json" in scripts[0],
+              "the connection read is one read-only Get-SmbConnection call")
+    share_connectivity_tests()
+
+
     # DL-07: a junction is not a dehydrated file.
     check(not (0x400 & PLACEHOLDER_ATTRS)
           and FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS & PLACEHOLDER_ATTRS
@@ -13636,11 +14753,13 @@ def _self_test_body():
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.6", 0))])
         found = live.resolve("gisdb01")
+        # Env.resolve answers each host once per run, so each case asks a
+        # name of its own.
         socket.getaddrinfo = lookup(socket.gaierror(11001, "getaddrinfo "
                                                             "failed"))
-        missing = live.resolve("gisdb01")
+        missing = live.resolve("gisdb02")
         socket.getaddrinfo = lookup(UnicodeError("label too long"))
-        unencodable = live.resolve("gisdb01")
+        unencodable = live.resolve("gisdb03")
     finally:
         socket.getaddrinfo = real_lookup
     check(found[0] == ["10.0.0.5", "10.0.0.6"] and found[2] is None,

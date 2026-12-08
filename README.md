@@ -340,7 +340,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-four checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-seven checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -385,7 +385,10 @@ silent edit loss outranks every performance finding.
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times, with the DNS suffix search list and the DNS Client timeout events (1014) beside it. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. The lookup time needs `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. A folder on a share that does not answer within 5 seconds counts as unreachable. |
 | PF-35 | The Windows proxy settings Pro takes its proxy from: a manual proxy, a PAC script, auto-detect (WPAD). With `--portal`, a PAC script is fetched and timed. |
+| PF-37 | Network drives Windows remembers, asked with `WNetGetConnectionW`. A drive that is not connected warns only when a recent project or connection file sits on its letter, and never when the run is elevated. |
 | PF-40 | With `--portal`: whether the revocation and issuer hosts named in the portal's TLS certificate accept a TCP connection. |
+| PF-42 | The Windows 11 24H2/25H2 slowdown against network shares, from the build and revision numbers and the recent projects. It warns below revision 7705 only when a project is on a share, and says it cannot see the server type. |
+| PF-57 | The kind of network link (wired, Wi-Fi, mobile, VPN or tunnel) Windows uses to reach the `--sde-server` and `--portal` hosts. Skipped without either flag. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -422,6 +425,12 @@ recovery lead for the lost work into the performance section and out of the act-
   ignored, only over http or https, and at most 1 MiB is read. A fetch that fails, or takes over
   1000 ms (this tool's allowance), is `Warn`. Only the PAC host is printed, never a user name or a
   query string. Programs built on WinHTTP use a separate setting that this check does not read.
+- **PF-37, remembered drives.** The drive letters come from `HKCU\Network`, and each is asked with
+  `WNetGetConnectionW`. Nothing opens, lists or tests the drive, because that can block for tens of
+  seconds on a dead link. A remembered drive often reads as not connected until it is first used,
+  and in an elevated or other logon session, so a not-connected drive is `Info` unless Pro uses its
+  letter, and is never a `Warn` in an elevated run. An elevated run that finds no drives is `Info`.
+  The slow-open effect is community-reported and not measured here.
 - **PF-40, revocation hosts.** Skipped without `--portal`. The portal's certificate is read from a
   verified TLS handshake, and each distinct `http://` host in its CRL, OCSP and CA-issuer
   addresses gets one TCP connect, at most six. `ldap://` and `https://` addresses are skipped. `Pass`
@@ -429,6 +438,16 @@ recovery lead for the lost work into the performance section and out of the act-
   request is sent. A network that sends all web traffic through a proxy can show a false `Warn`.
   A handshake that fails is `Info` and unmeasured, because PF-19 owns plain reachability. Whether a
   blocked revocation host slows Pro is a hypothesis, UNCONFIRMED.
+- **PF-42, Windows 24H2/25H2 share slowdown.** It reads the build and revision from the registry.
+  The slowdown needs a share host that is not Windows, or older than Server 2019, and prostall
+  cannot see the host. The `Warn` is conditional for that reason. Revision 7705 and later is `Info`
+  ("mitigation present"), never "fixed". Signing required on this client is shown as a note, not as
+  the cause.
+- **PF-57, network link.** It names the interface Windows uses for the first address of each
+  `--sde-server` and `--portal` host, from its interface type and its driver description. A VPN
+  client that presents as wired Ethernet is matched by its description, which is a short list of
+  common names and a heuristic. A split-tunnel VPN reads as the adapter that carries that host. It
+  does not time the link.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -702,7 +721,8 @@ so a profile called `o'brien` still gives a line that parses.
   query, or signs in to a portal. The two network probes are TCP connects that send nothing. With
   `--portal`, PF-40 also makes a TLS handshake, and PF-35 fetches a PAC script if Windows has one.
   With `--sde-server`, PF-32 also times the name lookup for that host, which asks the DNS server and
-  sends nothing to the host.
+  sends nothing to the host. PF-57 reuses that lookup, looks up the `--portal` host once, then
+  asks Windows which interface would carry a packet to each address. It sends nothing there either.
 - Off Windows almost every check reports `Info` or `Skipped`, and the run exits 3. That is correct
   behaviour and not a port: an unreadable registry is not an absent value, and the tool says so rather than guessing.
 - Several readings need Pro's own configuration. Run it in the editor's session. DL-00 exists to
