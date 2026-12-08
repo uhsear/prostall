@@ -4826,6 +4826,18 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         paths=[cache_path] if cache_path else [],
         expected="No Python variables set for every program, Pro using its "
                  "own environment or a clone made under this release, and a "
+    elif gp_files is None or (active_env and active_missing is None):
+        # A Pass would rest on a read that did not happen.
+        status = "Info"
+        measured = False
+        unread = []
+        if gp_files is None:
+            unread.append("the geoprocessing cache folder could not be listed")
+        if active_env and active_missing is None:
+            unread.append("whether the environment Pro uses exists was not "
+                          "verified")
+        result = "Could not check everything: %s." % " and ".join(unread)
+        observed.append("Not measured this run: %s." % "; ".join(unread))
                  "geoprocessing cache built once per release in seconds.",
         impact="Pro shows \"Creating geoprocessing cache\" at start-up and "
                "geoprocessing tools are slow to open until it finishes. This "
@@ -16662,6 +16674,8 @@ def _healthy_machine():
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": home},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion":
+                           "PythonCondaRoot":
+                               r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython",
                  {"CurrentBuild": "26100", "UBR": 9711,
                   "InstallationType": "Client", "EditionID": "Professional"},
              SERVICES_KEY + r"\WdFilter":
@@ -16703,6 +16717,9 @@ def _healthy_machine():
                                       "10.0.0"))},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
+              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs":
+                  [("arcgispro-py3", 0, 5, 0, True)],
+              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs\arcgispro-py3": [],
         power=(HIGH_PERFORMANCE_PLAN, "High performance", 1, False, False,
                None),
         ps={"index_task": ({"tasks": [{"state": 3, "result": 0,
@@ -29412,7 +29429,8 @@ def _self_test_body():
     # PF-30
     gpc = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
         pro_version="3.8", cache_path=r"C:\c", gp_files=[], python_vars=[],
-        active_env="arcgispro-py3", clones=[], history=None), **kw)))
+        active_env="arcgispro-py3", clones=[], history=None,
+        active_missing=False), **kw)))
     nofile = gpc()
     check(nofile["status"] == "Pass"
           and r"none found in C:\c" in nofile["observed"]
@@ -29465,6 +29483,17 @@ def _self_test_body():
                                       [("g0.ABC123.cache", 10, 1, 0, False)])
     found = gp_of(aenv)
     check(admin_cache + " (set by administrator)  1 geoprocessing cache"
+    check(gpc(gp_files=None)["status"] == "Info"
+          and gpc(gp_files=None)["measured"] is False
+          and "could not be listed" in gpc(gp_files=None)["result"],
+          "pf-30 gives no pass when the cache folder could not be listed  "
+          "<-- pinned defect")
+    check(gpc(active_missing=None)["status"] == "Info"
+          and gpc(active_missing=None)["measured"] is False
+          and "not verified" in gpc(active_missing=None)["result"]
+          and gpc(active_missing=False)["status"] == "Pass",
+          "pf-30 gives no pass when the active environment folder was not "
+          "verified  <-- pinned defect")
           in found["observed"],
           "the administrator's LocalCacheFolderPath, with its variables "
           "expanded, is the folder searched")
@@ -29554,8 +29583,8 @@ def _self_test_body():
           "without starting its Python")
     gp = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
         pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.5D0326377D0E.cache", 9, 1.0)],
-        python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
-        **kw)))
+        python_vars=[], active_env="arcgispro-py3", clones=[], history=None,
+        active_missing=False), **kw)))
     check(gp()["status"] == "Pass", "a clean setup passes")
     check(gp()["fix"] == NO_ACTION and gp()["autofixable"] is False,
           "with no fix advice, where it used to tell a healthy machine to "
@@ -32816,9 +32845,9 @@ def _self_test_body():
         **kw)))
     check(gpd(active_missing=True)["status"] == "Warn"
           and gpd(active_missing=False)["status"] == "Pass"
-          and gpd(active_missing=None)["status"] == "Pass",
+          and gpd(active_missing=None)["status"] == "Info",
           "only a missing environment warns, and one that could not be "
-          "verified does not")
+          "verified is Info and not a Pass")
     check(gpd(archives=[(r"C:\e\a.tar.bz2", 5)], clones=[("old", "3.2")],
              active_env=None)["result"].count("archive") == 1
           and "older release" in gpd(archives=[(r"C:\e\a.tar.bz2", 5)],
