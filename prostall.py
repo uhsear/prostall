@@ -33075,6 +33075,24 @@ def _self_test_body():
               "%s with no .sde file is a measured Info that lists the "
               "folders searched, not a 'not checked'  <-- pinned defect"
               % cid)
+    gone = sde_machine({"g.sde": sde_bytes("gone1", "sde:sqlserver:gone1")})
+    del gone._blobs[_norm(fav + "\g.sde")]
+    gone_rec = by_id(run(gone, opts_with(offline=False))["checks"], "DL-10")
+    check(gone_rec["measured"] is False
+          and "g.sde could not be read" in _join(gone_rec["observed"]),
+          "a .sde file that cannot be read is named, not skipped silently")
+    cloud = sde_machine({"o.sde": sde_bytes("cloud1", "sde:sqlserver:cloud1")})
+    cloud_scan = scan_sde_files(cloud, {})
+    cloud_hosts, cloud_notes = sde_hosts_from_files(
+        cloud, [(path, "ONEDRIVE") for path, _c in cloud_scan[0]], 1433)
+    check(cloud_hosts == [] and "stored on ONEDRIVE" in cloud_notes[0],
+          "a .sde file in OneDrive is not opened, so it is not downloaded")
+    broken = sde_machine({})
+    broken.scan = lambda *a, **k: 1 / 0
+    broken_rec = by_id(run(broken, opts_with(offline=False))["checks"],
+                       "DL-10")
+    check(broken_rec["measured"] is False,
+          "a search of the connection folders that raises is not 'none in use'")
     bad = sde_machine({"x.sde": b"junk"})
     bad_rec = by_id(run(bad, opts_with(offline=False))["checks"], "DL-10")
     check(bad_rec["measured"] is False and "x.sde names no server"
