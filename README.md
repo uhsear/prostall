@@ -7,7 +7,8 @@ Three flags write: `--report` creates three new files in a folder you name, `--h
 page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click.
 
 Reads cross the network without being asked only for a folder Pro already uses that lives on a
-share: a project, an add-in folder, TEMP, the cache or the log folder. Pro reads those folders too.
+share: a project, an add-in folder, TEMP, the cache, the log folder, the administrator settings
+folder or a start-up configuration folder. Pro reads those folders too.
 
 An editor tells you Pro takes five minutes to open, that it hangs for two or three minutes in the
 middle of an edit, and that sometimes the work they saved before the hang is gone afterwards. There
@@ -348,7 +349,8 @@ python prostall.py
 
 That reads the machine and prints the report. Nothing is written and no setting is changed. No
 host is contacted, apart from reading a folder Pro already uses that sits on a share (a project, an
-add-in folder, TEMP, the cache or the log folder).
+add-in folder, TEMP, the cache, the log folder, the administrator settings folder or a start-up
+configuration folder).
 
 ```
 python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Temp\properf
@@ -447,7 +449,7 @@ silent edit loss outranks every performance finding.
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. A share that does not answer within 5 seconds is `Fail` and is not opened again by PF-22 or PF-33. One folder that cannot be listed for another reason makes it `Info`. |
 | PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
 | PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
-| PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. |
+| PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. A cache on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
 | PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. It also reads Pro's scheduled indexing task (state and last result), the indexed paths in `IndexingConfig.cfg`, and the indexing server's memory. These add notes and never a verdict; anything that could not be read says "not read". The task's name carries your account, so it is never read or printed. |
 | PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (counted the PF-59 way, so software, virtual and emulated display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory, the system commit charge against the commit limit, the page file setting, and the low virtual memory events DL-13 found. |
@@ -467,7 +469,7 @@ silent edit loss outranks every performance finding.
 | PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.8 and later needs at version 132 or later. |
 | PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
 | PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. A log folder on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
-| PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. |
+| PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. A folder on a share is checked with a 5-second deadline, and one that does not answer, or that PF-03 found not answering, is named as such and never called missing. |
 | PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
 | PF-59 | The graphics adapters, from the display class key: whether a real card exists, its video memory, whether the displays need more, the driver's age and whether Microsoft supplied it. |
 | PF-36 | How Pro is licensed, read from the `Licensing` key in both the machine and the user hive. Concurrent Use or Float on Pro 3.7 or later is a `Warn`: Esri says Concurrent Use is not valid from 3.7. Leftover Single Use values, an offline license and Concurrent Use on an older Pro are `Info`. No license server is contacted. |
@@ -704,6 +706,9 @@ recovery lead for the lost work into the performance section and out of the act-
   into `Info`: the folder nobody could list is the likely culprit. A listing, a project read or an
   add-in folder check that has not returned after 5 seconds is abandoned, because Windows would
   wait tens of seconds per call on a dead share. A share that never answers is a `Fail`, not a gap.
+  The same deadline holds for the administrator settings file, the start-up folders and a cache on
+  a share, which DL-03 and others read before PF-03 runs. A share that misses it once is not asked
+  again in the run, so a dead administrator share costs 5 seconds, not 5 seconds per check.
 - **PF-17, Defender.** The `N/A: Must be an administrator to view exclusions` line is recognised and
   never compared as a path. So is any entry in the path list that does not
   start like a path (a drive, `\\`, `%` or `*`), because Defender may word that line in the
@@ -1102,7 +1107,8 @@ so a profile called `o'brien` still gives a line that parses.
   that is slower is reported as unread. All child processes of one run share a budget of 120
   seconds. When the budget is used up, no further child is started, and its read is reported as
   unread with the reason "run budget used up". Child processes therefore add at most two minutes to
-  a run. Each share read has its own 5-second deadline beside that. Under Constrained Language Mode the UTF-8 output setting is
+  a run. Each share read has its own 5-second deadline beside that, and a share that missed it is
+not asked again. Under Constrained Language Mode the UTF-8 output setting is
   skipped, so a non-ASCII adapter name can print wrongly. The reads themselves are unchanged. That
   mode was tested only by switching a normal session to it, not on a machine that enforces it.
   `wevtutil` output is decoded as UTF-8 with replacement characters, so a non-ASCII event field can

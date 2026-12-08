@@ -23,9 +23,11 @@ here deletes anything. The network probes are opt-in: without --sde-server and
 --portal no host is contacted. With --portal, PF-40 also contacts the hosts
 the portal's certificate names for revocation, and PF-35 fetches a PAC script.
 The one exception is a folder Pro already uses that lives on a share: a
-project, an add-in folder, TEMP, the cache or the log folder. Reading it
-crosses the network, as Pro does, and PF-03 times one listing of a project
-folder there.
+project, an add-in folder, TEMP, the cache, the log folder, the administrator
+settings folder or a start-up configuration folder. Reading it crosses the
+network, as Pro does, and PF-03 times one listing of a project folder there.
+Each such read has a 5-second deadline, and a share that missed it is not
+asked again in the run.
 
     python prostall.py --self-test
     python prostall.py
@@ -3117,7 +3119,8 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
     Warn and is never offered for the rename fix, which would move it across
     the network. Esri allows a share, so that Warn is prostall's reading of
     what a cache on the network costs. The OneDrive reading is prostall's own
-    too: sync and on-demand placeholders, not an Esri statement.
+    too: sync and on-demand placeholders, not an Esri statement. exists is
+    None when the cache's share did not answer, and nothing is measured.
     """
     title = "Pro local cache"
     off_machine = location in ("NETWORK", "ONEDRIVE")
@@ -3131,6 +3134,16 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
                      % (default["path"], "at least " if default["limited"]
                         else "", format_bytes(default["bytes"]),
                         default["files"], stamp(default["newest"])))
+    if exists is None:
+        return dict(
+            cid="PF-06", category="Cache", status="Info", measured=False,
+            title=title,
+            result="Could not check: the cache is on a share that did not "
+                   "answer in time.",
+            observed=["%s  <no answer within %d ms>"
+                      % (path, SHARE_IO_TIMEOUT_MS), where] + extra,
+            expected="A cache folder that answers.",
+            fix="Check that the share is reachable, then run prostall again.")
     if not exists:
         return dict(
             cid="PF-06", category="Cache", status="Info",
@@ -5822,7 +5835,8 @@ def decide_startup(readable, paths, names, undocumented, notes):
 
     paths: [(label, path, class, exists)] from HKLM only, where Esri documents
     them. exists is None when the path still holds an unset %VARIABLE%, which
-    this tool cannot test. names: [(name, value)] shown as observed, because a
+    this tool cannot test, or when its share did not answer within the share
+    deadline. names: [(name, value)] shown as observed, because a
     configuration name is not a path. undocumented: [(hive, name, value)].
     notes: facts worth a line that are not problems.
 
@@ -5848,10 +5862,14 @@ def decide_startup(readable, paths, names, undocumented, notes):
         if exists is False:
             problems.append("%s %s is missing" % (label, path))
             tag += "  <missing>"
-        elif exists is None:
+        elif exists is None and "%" in path:
             notes = notes + ["%s %s holds a variable that is not set, so it "
                              "was not tested." % (label, path)]
             tag += "  <not tested>"
+        elif exists is None:
+            problems.append("%s %s is on a share that did not answer within "
+                            "%d ms" % (label, path, SHARE_IO_TIMEOUT_MS))
+            tag += "  <no answer>"
         elif cls != "LOCAL":
             problems.append("%s %s is %s" % (
                 label, path, "on a network share" if cls == "NETWORK"
@@ -10801,19 +10819,46 @@ class Env(object):
                 "did not answer within %d ms" % self.share_timeout_ms)
         return int((time.time() - started) * 1000), seen[0], None
 
+    _stalled_roots = None
+
+    def _share_bounded(self, path, func):
+        """(True, func()), or (False, None) when the share did not answer
+        within share_timeout_ms. A share that stalled once in this run is
+        not asked again, so a dead share costs one deadline, not one per read.
+        """
+        if self._stalled_roots is None:
+            self._stalled_roots = set()
+        root = share_root(from_long_path(path or ""))
+        if root and root in self._stalled_roots:
+            return False, None
+        self._note_slow()
+        done, found = run_bounded(func, self.share_timeout_ms)
+        if not done and root:
+            self._stalled_roots.add(root)
+        return done, found
+
     def share_isdir(self, path):
         """True or False, or None when the share did not answer in time."""
-        self._note_slow()
-        done, found = run_bounded(lambda: self.isdir(path),
-                                  self.share_timeout_ms)
+        done, found = self._share_bounded(path, lambda: self.isdir(path))
+        return found if done else None
+
+    def share_isfile(self, path):
+        """True or False, or None when the share did not answer in time."""
+        done, found = self._share_bounded(path, lambda: self.isfile(path))
+        return found if done else None
+
+    def share_read_text(self, path, limit=None):
+        """read_text, which is None as well when the share did not answer
+        within share_timeout_ms."""
+        done, found = self._share_bounded(
+            path, lambda: self.read_text(path, limit))
         return found if done else None
 
     def share_scan(self, root, depth=3, limit=5000):
         """scan, or None when the share did not finish within
         share_timeout_ms."""
-        self._note_slow()
-        done, found = run_bounded(lambda: self.scan(root, depth, limit),
-                                  self.share_timeout_ms)
+        done, found = self._share_bounded(
+            root, lambda: self.scan(root, depth, limit))
         return found if done else None
 
     def read_zip_json(self, path, max_entries=APRX_MAX_ENTRIES,
@@ -10950,7 +10995,9 @@ def admin_settings(env):
     admin rights to read. The sample in the XmlSamples folder under Pro's
     Resources is Esri's, not the deployed file, and is never read. A path
     with an unset variable left in it is unreadable, and the read is capped
-    at SETTINGS_CONFIG_MAX_BYTES, so a cut-off file fails to parse.
+    at SETTINGS_CONFIG_MAX_BYTES, so a cut-off file fails to parse. A file on
+    a share is read under the share deadline, and one whose share did not
+    answer is unreadable.
     """
     folder = ("%s" % (env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
                       or "")).strip()
@@ -10960,9 +11007,14 @@ def admin_settings(env):
                        SETTINGS_CONFIG_FILE)
     if "%" in path:
         return {}, "unreadable"
-    if not env.isfile(path):
+    network = is_network_path(path, env.network_drives())
+    found = env.share_isfile(path) if network else env.isfile(path)
+    if found is None:
+        return {}, "unreadable"
+    if not found:
         return {}, "absent"
-    text = env.read_text(path, SETTINGS_CONFIG_MAX_BYTES)
+    text = (env.share_read_text if network else env.read_text)(
+        path, SETTINGS_CONFIG_MAX_BYTES)
     if text is None:
         return {}, "unreadable"
     settings, unreadable = parse_settings_config(text)
@@ -11483,6 +11535,8 @@ def read_admin_settings(env):
     A value that already ends in the file name is tried as it is. The state
     is unset (no path), unreadable (the file is missing, empty or malformed)
     or read, with value the lowercased element text or None when absent.
+    A file on a share is read under the share deadline, and one whose share
+    did not answer is unreadable.
     """
     folder = env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
     if not isinstance(folder, str) or not folder.strip():
@@ -11490,8 +11544,10 @@ def read_admin_settings(env):
     folder = expand_vars(env, folder.strip())
     path = (folder if folder.lower().endswith(SETTINGS_CONFIG_FILE.lower())
             else ntpath.join(folder, SETTINGS_CONFIG_FILE))
+    network = is_network_path(path, env.network_drives())
+    read = env.share_read_text if network else env.read_text
     settings, unreadable = parse_settings_config(
-        env.read_text(path, SETTINGS_CONFIG_MAX_BYTES))
+        read(path, SETTINGS_CONFIG_MAX_BYTES))
     if unreadable:
         return {"state": "unreadable", "path": path, "value": None}
     entry = settings.get(("Authentication", "OptInOneDrive"))
@@ -11804,11 +11860,15 @@ def cache_locations(env, facts=None):
     return trim_separators(path) or default, default, source
 
 
-def scan_cache(env, path):
+def scan_cache(env, path, listing=None):
     """(entries, files, total_bytes, newest, oldest, cache_files, stale,
-    hit_limit, unreadable) of a cache. Only .cache files count as stale."""
-    entries, unreadable, truncated = env.scan(path, depth=CACHE_SCAN_DEPTH,
-                                              limit=30000)
+    hit_limit, unreadable) of a cache. Only .cache files count as stale.
+    listing is env.scan, or env.share_scan for a share: None when it did not
+    answer."""
+    found = (listing or env.scan)(path, depth=CACHE_SCAN_DEPTH, limit=30000)
+    if found is None:
+        return None
+    entries, unreadable, truncated = found
     files = [e for e in entries if not e.isdir]
     now = env.now()
     cache_files = [e for e in files if e.name.lower().endswith(".cache")]
@@ -11836,11 +11896,26 @@ def probe_caches(env, facts):
         other = {"path": default, "bytes": size, "files": len(old),
                  "newest": newest, "limited": limited}
         facts["default_cache"] = other
-    if not env.isdir(path):
-        return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other,
-                             location=location, configured=configured)
+    # A share PF-03 found dead is not read again, and any other share read
+    # is bounded, as in PF-33.
+    share = location == "NETWORK"
+    dead = set((facts or {}).get("unreachable") or [])
+    if share and share_root(path) in dead:
+        exists = None
+    elif share:
+        exists = env.share_isdir(path)
+    else:
+        exists = env.isdir(path)
+    scanned = (scan_cache(env, path, env.share_scan if share else None)
+               if exists else None)
+    if exists and scanned is None:
+        exists = None
+    if not exists:
+        return decide_caches(path, exists, 0, 0, "n/a", None, 0,
+                             default=other, location=location,
+                             configured=configured)
     (entries, files, total, newest, oldest, cache_files, stale,
-     limited, unreadable) = scan_cache(env, path)
+     limited, unreadable) = scanned
     return note_unreadable(
         decide_caches(path, True, total, len(files), stamp(oldest),
                       cache_files, stale,
@@ -12650,15 +12725,31 @@ def probe_startup(env, facts):
     lower = dict([(k.lower(), v) for k, v in machine.items()])
     onedrive = onedrive_roots(env)
     network = env.network_drives()
+    dead = set(facts.get("unreachable") or [])
     paths = []
     notes = []
 
     def add(label, path, test_file=False):
+        # A share PF-03 found dead is not read again, and any other share
+        # read is bounded, as in PF-33.
         cls = path_class(path, onedrive, network)
-        exists = None if "%" in path else env.isdir(path)
+        if "%" in path or share_root(path) in dead:
+            exists = None
+        elif cls == "NETWORK":
+            exists = env.share_isdir(path)
+        else:
+            exists = env.isdir(path)
         paths.append((label, path, cls, exists))
-        if (test_file and exists
-                and not env.isfile(ntpath.join(path, SETTINGS_CONFIG_FILE))):
+        if not (test_file and exists):
+            return
+        target = ntpath.join(path, SETTINGS_CONFIG_FILE)
+        found = (env.share_isfile(target) if cls == "NETWORK"
+                 else env.isfile(target))
+        if found is None:
+            notes.append("%s in %s was not tested: the share did not answer "
+                         "within %d ms" % (SETTINGS_CONFIG_FILE, path,
+                                           SHARE_IO_TIMEOUT_MS))
+        elif not found:
             notes.append("%s is not in %s" % (SETTINGS_CONFIG_FILE, path))
 
     for name in ("AdminSettingsPath", "ConfigurationFolder"):
@@ -15496,6 +15587,18 @@ class FakeEnv(Env):
         if share_root(path) in self._stalled:
             return None
         return self.isdir(path)
+
+    def share_isfile(self, path):
+        self.share_dir_reads.append(path)
+        if share_root(path) in self._stalled:
+            return None
+        return self.isfile(path)
+
+    def share_read_text(self, path, limit=None):
+        self.share_dir_reads.append(path)
+        if share_root(path) in self._stalled:
+            return None
+        return self.read_text(path, limit)
 
     def share_scan(self, root, depth=3, limit=5000):
         self.share_dir_reads.append(root)
@@ -21228,6 +21331,31 @@ def _self_test_body():
         '<OptInOneDrive>false</OptInOneDrive></Authentication>'))
     check(first[("Authentication", "OptInOneDrive")][0] == "true",
           "the first value of a repeated setting wins")
+    share_file = r"\\fs01\proadmin\Pro.settingsConfig"
+
+    def admin_share_env(stalled=()):
+        return FakeEnv(
+            reg={PRO_SETTINGS_MACHINE: {
+                "AdminSettingsPath": r"\\fs01\proadmin"}},
+            tree={r"\\fs01\proadmin": [("Pro.settingsConfig", 900, 1, 0,
+                                        False)]},
+            text={share_file: su_opt("true")}, stalled=stalled)
+
+    live_admin = admin_share_env()
+    check(admin_settings(live_admin)[1] == "ok"
+          and read_admin_settings(live_admin)["value"] == "true"
+          and share_file in live_admin.share_dir_reads,
+          "an administrator file on a share that answers is read, under the "
+          "share deadline")
+    dead_admin = admin_share_env(stalled=[r"\\fs01\proadmin"])
+    check(admin_settings(dead_admin) == ({}, "unreadable")
+          and read_admin_settings(dead_admin)["state"] == "unreadable"
+          and dead_admin.text_reads == []
+          and share_file in dead_admin.share_dir_reads,
+          "an administrator file whose share does not answer is unreadable, "
+          "never absent, and no unbounded read touches the share (DL-03, "
+          "DL-05, DL-06 and DL-16 read it before PF-03 runs)  <-- pinned "
+          "defect")
     canary_dir = tempfile.mkdtemp()
     try:
         canary = os.path.join(canary_dir, "secret.txt")
@@ -24060,7 +24188,9 @@ def _self_test_body():
         "the --report help says --html writes too, and that the page opens "
         "unless --no-open is given  <-- pinned defect")
     for told in (" ".join(out.split()), " ".join(__doc__.split())):
-        check("an add-in folder, TEMP, the cache or the log folder" in told,
+        check("an add-in folder, TEMP, the cache, the log folder, the "
+              "administrator settings folder or a start-up configuration "
+              "folder" in told,
               "the help and the module docstring name every folder on a share "
               "that is read unasked, not only a project folder  "
               "<-- pinned defect")
@@ -24342,11 +24472,39 @@ def _self_test_body():
               and quick.share_isdir(os.path.join(share_dir, "nope")) is False,
               "the bound directory check answers True and False for what is "
               "there")
+        check(quick.share_isfile(os.path.join(share_dir, "f.txt")) is True
+              and quick.share_isfile(share_dir) is False
+              and quick.share_read_text(os.path.join(share_dir, "f.txt"))
+              == "",
+              "the bound file check and read answer for a file that is there")
         quick.isdir = lambda path: time.sleep(5)
         check(quick.share_isdir(share_dir) is None,
               "and None, which is not False, when the share does not answer  "
               "<-- pinned defect")
         del quick.isdir
+        started = time.time()
+        check(quick.share_isfile(os.path.join(share_dir, "f.txt")) is None
+              and quick.share_read_text(os.path.join(share_dir, "f.txt"))
+              is None and quick.share_scan(share_dir) is None
+              and time.time() - started < 0.15,
+              "a share that stalled once is not asked again in the run, so a "
+              "dead administrator share costs one deadline  <-- pinned defect")
+        quick._stalled_roots = None
+        quick.isfile = lambda path: time.sleep(5)
+        started = time.time()
+        check(quick.share_isfile(os.path.join(share_dir, "f.txt")) is None
+              and time.time() - started < 2,
+              "the bound file check is None at the deadline  <-- pinned "
+              "defect")
+        del quick.isfile
+        quick._stalled_roots = None
+        quick.read_text = lambda path, limit=None: time.sleep(5)
+        started = time.time()
+        check(quick.share_read_text(os.path.join(share_dir, "f.txt")) is None
+              and time.time() - started < 2,
+              "and so is the bound read  <-- pinned defect")
+        del quick.read_text
+        quick._stalled_roots = None
         listed = quick.share_scan(share_dir, depth=1, limit=10)
         check(listed is not None and [e.name for e in listed[0]] == ["f.txt"],
               "the bound scan returns the listing of a folder that answers")
@@ -28901,6 +29059,69 @@ def _self_test_body():
           and "on a network share" in reachable_share["result"],
           "and a start-up folder on a share that answers still warns, as it "
           "is read at every start")
+    startup_reg = {PRO_SETTINGS_MACHINE: {
+        "AdminSettingsPath": r"\\fs01\proadmin",
+        "ConfigurationFolder": r"\\fs02\config"},
+        PRO_SETTINGS_USER: {"Cache Path": r"D:\Cache"},
+        PRO_CONFIG_FOLDERS_KEY: {r"\\fs02\config\more": ""}}
+    hung_startup_env = FakeEnv(reg=startup_reg, stalled=[r"\\fs01\proadmin",
+                                                         r"\\fs02\config"])
+    hung_startup = make_check(**probe_startup(hung_startup_env, {}))
+    check(hung_startup["status"] == "Warn"
+          and "did not answer within %d ms" % SHARE_IO_TIMEOUT_MS
+          in hung_startup["result"]
+          and "<missing>" not in _join(hung_startup["observed"])
+          and "<no answer>" in _join(hung_startup["observed"])
+          and len(hung_startup_env.share_dir_reads) == 3,
+          "PF-49 asks each start-up folder on a share under the share "
+          "deadline, and a share that does not answer is named so, never "
+          "called missing  <-- pinned defect")
+    dead_startup_env = FakeEnv(reg=startup_reg)
+    dead_startup = make_check(**probe_startup(dead_startup_env, {
+        "unreachable": [r"\\fs01\proadmin", r"\\fs02\config"]}))
+    check(dead_startup_env.share_dir_reads == []
+          and "<no answer>" in _join(dead_startup["observed"]),
+          "and a share PF-03 found dead is not asked again  <-- pinned "
+          "defect")
+    file_hung_env = FakeEnv(reg={PRO_SETTINGS_MACHINE: {
+        "AdminSettingsPath": r"\\fs01\proadmin"}},
+        tree={r"\\fs01\proadmin": []})
+    file_hung_env.share_isfile = lambda path: None
+    file_hung = make_check(**probe_startup(file_hung_env, {}))
+    check(r"Pro.settingsConfig in \\fs01\proadmin was not tested"
+          in _join(file_hung["observed"])
+          and "is not in" not in _join(file_hung["observed"]),
+          "an administrator file whose share stops answering is not tested, "
+          "never reported as not there  <-- pinned defect")
+    cache_share = r"\\fs03\cache"
+
+    def share_cache_env(stalled=()):
+        return FakeEnv(
+            envvars={"LOCALAPPDATA": r"C:\Users\editor\AppData\Local"},
+            reg={r"HKCU\Software\ESRI\ArcGISPro\Settings": {
+                "Cache Path": cache_share}},
+            tree={cache_share: [("a.cache", 1024, 1, 0, False)]},
+            stalled=stalled)
+
+    live_cache_env = share_cache_env()
+    live_cache = probe_caches(live_cache_env, {})
+    check(live_cache["status"] == "Warn"
+          and live_cache_env.share_dir_reads == [cache_share, cache_share],
+          "PF-06 checks and lists a cache on a share under the share "
+          "deadline")
+    hung_cache = make_check(**probe_caches(
+        share_cache_env(stalled=[cache_share]), {}))
+    check(hung_cache["status"] == "Info" and hung_cache["measured"] is False
+          and "did not answer" in hung_cache["result"],
+          "and a cache share that does not answer is not measured, never "
+          "called absent  <-- pinned defect")
+    dead_cache_env = share_cache_env()
+    dead_cache = probe_caches(dead_cache_env,
+                              {"unreachable": [cache_share]})
+    check(dead_cache_env.share_dir_reads == []
+          and dead_cache["status"] == "Info",
+          "and a cache share PF-03 found dead is not read again  <-- pinned "
+          "defect")
     check(startup_of(machine={"ConfigurationFolder": r"D:\gone"})["status"]
           == "Warn", "a configuration folder that is not there warns")
     check(startup_of(machine={"ConfigurationFolder": r"D:\here"},
@@ -31955,8 +32176,9 @@ def _parse(argv):
                "changes, and without --sde-server or --portal no host is "
                "contacted, apart from reading a folder Pro already uses that "
                "lives on a share (a project, an add-in folder, TEMP, the "
-               "cache or the log folder). Connection files are recorded by "
-               "path and never opened.")
+               "cache, the log folder, the administrator settings folder or "
+               "a start-up configuration folder). Connection files are "
+               "recorded by path and never opened.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     ap.add_argument("--verbose", action="store_true",
