@@ -5248,8 +5248,10 @@ def _norm(path):
 class FakeEnv(Env):
     """A stand-in workstation. Every read the probes make is answered here.
 
-    This is why the self-test runs identically on Windows and on Linux: no
-    probe reaches a registry, a socket, a process table or a disk.
+    Every probe the self-test drives through this class reaches no registry,
+    socket, process table or disk, which is why those assertions run
+    identically on Windows and on Linux. The self-test also exercises the real
+    Env separately, and runs the whole tool once on the machine it is on.
     """
 
     windows = True
@@ -5313,6 +5315,8 @@ class FakeEnv(Env):
         return _norm(path) in self._tree
 
     def isfile(self, path):
+        if not path:
+            return False
         parent = _norm(ntpath.dirname(path.replace("/", "\\")))
         leaf = ntpath.basename(path.replace("/", "\\")).lower()
         for name, _size, _age, _attrs, is_dir in self._tree.get(
@@ -5334,10 +5338,13 @@ class FakeEnv(Env):
         queue = [(key, 0)]
         while queue:
             current, level = queue.pop(0)
-            if current in self._unreadable:
-                unreadable.append("%s: Access is denied" % current)
-                continue
             shown, children = self._tree.get(current, (current, []))
+            if current in self._unreadable:
+                # The shape Env.scan records for a folder os.walk could not
+                # open: the path as given, then the OSError text.
+                unreadable.append("%s: [WinError 5] Access is denied: %r"
+                                  % (shown, shown))
+                continue
             for name, size, age_days, attrs, is_dir in children:
                 path = ntpath.join(shown, name)
                 entries.append(Entry(path, name, size,
@@ -5354,6 +5361,14 @@ class FakeEnv(Env):
 
     def rename(self, src, dst):
         key = _norm(src)
+        # os.rename refuses a missing source and an existing destination, and
+        # fix_cache_aside has to cope with both.
+        if key not in self._tree:
+            raise OSError("[WinError 2] The system cannot find the file "
+                          "specified: %r -> %r" % (src, dst))
+        if _norm(dst) in self._tree:
+            raise OSError("[WinError 183] Cannot create a file when that "
+                          "file already exists: %r -> %r" % (src, dst))
         self._tree[_norm(dst)] = (dst, self._tree.pop(key)[1])
         self.written.append(("rename", src, dst))
 
@@ -5383,8 +5398,14 @@ class FakeEnv(Env):
         return self._power
 
     def tcp(self, host, port, timeout_ms):
-        return self._tcp.get(host, (False, timeout_ms,
-                                    "no answer within %d ms" % timeout_ms))
+        if host in self._tcp:
+            return self._tcp[host]
+        if (self._dns.get(host) or (None,))[0] is None:
+            # Env.tcp answers open=None for a name that does not resolve, and
+            # resolve() says the same of it, so the two agree about one host.
+            return (None, 5, "the name did not resolve: no such host on the "
+                             "stand-in machine")
+        return (False, timeout_ms, "no answer within %d ms" % timeout_ms)
 
     def resolve(self, host):
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
@@ -5686,8 +5707,39 @@ def summarize(passed, failed):
     return ["%d assertions, 0 failed" % total], 0
 
 
+# The run defaults a self-test clears while it runs. A value the operator set
+# in the configuration block would otherwise reach the live end-to-end run:
+# a host to probe, a folder to write to, a browser to open.
+_QUIET_DEFAULTS = (("SDE_SERVER", None), ("PORTAL", None),
+                   ("REPORT_DIR", None), ("HTML_FILE", None),
+                   ("OPEN_HTML", False))
+
+
 def self_test():
-    """Assertions over the whole diagnostic. No registry, no socket, no disk."""
+    """Run the assertions with the run defaults cleared, then put them back.
+
+    The finally clause restores the defaults whatever the body does, because
+    a later caller in the same process must still see the operator's values.
+    """
+    saved = dict([(name, globals()[name]) for name, _quiet in _QUIET_DEFAULTS])
+    for name, quiet in _QUIET_DEFAULTS:
+        globals()[name] = quiet
+    try:
+        return globals()["_self_test_body"]()
+    finally:
+        globals().update(saved)
+
+
+def _self_test_body():
+    """Assertions over the whole diagnostic.
+
+    Most of them read a stand-in workstation. The reading-layer section and
+    the end-to-end run at the end are live: they read the real registry of the
+    machine, bind loopback sockets, write temporary directories that they
+    remove, and start small child programs such as tasklist and wevtutil.
+    They send no packet to any host and write no report outside a temporary
+    directory.
+    """
     import io
     import shutil
     import tempfile
@@ -6066,6 +6118,34 @@ def self_test():
           "and the impact line says plainly that this does not protect "
           "the editor's feature edits, which is the whole reason the check is named that way")
 
+    def backup(enabled, minutes, home):
+        return decide_backup("c", {"CreateProjectBackups": enabled,
+                                   "CreateProjectBackupsIntervalMinutes":
+                                   minutes}, home)
+
+    check(backup("True", "5", "ONEDRIVE")["status"] == "Warn"
+          and "every 5 minutes" in backup("True", "5", "ONEDRIVE")["result"],
+          "five minutes is still the stall: the interval is inclusive  "
+          "<-- pinned defect")
+    check(backup("True", "6", "ONEDRIVE")["status"] == "Info"
+          and backup("True", "6", "NETWORK")["status"] == "Info",
+          "and six minutes is a setting, not a finding  <-- pinned defect")
+    check(backup("True", "5", "NETWORK")["status"] == "Warn"
+          and backup("True", "1", "NETWORK")["status"] == "Warn",
+          "a network home folder alone is enough, without OneDrive  "
+          "<-- pinned defect")
+    check(backup("True", "5", "LOCAL")["status"] == "Info",
+          "and a local home folder never is, at the boundary either")
+    check(backup("True", "0", "ONEDRIVE")["status"] == "Info"
+          and backup("True", "-3", "NETWORK")["status"] == "Info",
+          "an interval of zero or less is not read as a short one")
+    off_short = backup("False", "3", "ONEDRIVE")
+    check(off_short["status"] == "Info"
+          and off_short["result"] == "Project backups are off."
+          and backup(None, "3", "NETWORK")["status"] == "Info",
+          "backups turned off, or never set, do not warn however short the "
+          "interval and however remote the folder  <-- pinned defect")
+
     check(decide_storage([])["status"] == "Info",
           "no recent project: where the editor works is undetermined")
     local_only = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")])
@@ -6220,6 +6300,11 @@ def self_test():
     stale_cache = decide_caches("p", True, 4096 * 14, 14, "s", 700.0, 14)
     check(stale_cache["status"] == "Warn",
           "fourteen orphaned cache files warn  <-- pinned defect")
+    big_cache = decide_caches("p", True, CACHE_BIG_BYTES, 50, "s", 2.0, 0)
+    check(big_cache["status"] == "Warn" and "is large" in big_cache["result"]
+          and "mostly old" not in big_cache["result"],
+          "a cache that is large but fresh warns for its size alone, and "
+          "does not say its files are old")
     check(stale_cache["autofixable"] is True, "and the cache has a fix here")
     check("never deletes" in stale_cache["fix"],
           "which renames the folder aside and prints the undo, because a "
@@ -7031,6 +7116,24 @@ def self_test():
     check([r["id"] for r in failing_run["applied"]] == ["AP-01"],
           "and the fix beside it still applied")
 
+    cache_from, cache_to = cache_record["result"].split(" -> ")
+    clash = fake_sick()
+    clash._procs = []
+    clash._tree[_norm(cache_to)] = (cache_to, [])
+    clash_run = run(clash, opts_with(apply=True))
+    check([n for n in clash_run["notes"] if n.startswith("failed [AP-01]")
+           and "already exists" in n]
+          and clash.isdir(cache_from)
+          and [r["id"] for r in clash_run["applied"]] == ["AP-02"],
+          "a rename onto a name that exists is refused the way os.rename "
+          "refuses it, so the cache folder stays where it was and the fix "
+          "beside it still applies: the stand-in used to overwrite it  "
+          "<-- pinned defect")
+    raises(lambda: fake_healthy().rename(r"C:\nowhere", r"C:\elsewhere"),
+           "and renaming a folder that is not there raises too, rather than "
+           "a KeyError from the stand-in's own table  <-- pinned defect",
+           kind=OSError)
+
     # ------------------------------------------------------------- reporting
     print("-" * 70)
     print("the report says what the run found, and nothing else")
@@ -7182,6 +7285,79 @@ def self_test():
             return run_main(argv)
         finally:
             globals()["Env"] = real_env
+
+    # self_test clears the run defaults, so a configuration block that names a
+    # host, a report folder or the browser cannot reach the live runs.
+    knobs = [name for name, _quiet in _QUIET_DEFAULTS]
+    outer = dict([(name, globals()[name]) for name in knobs])
+    real_body = globals()["_self_test_body"]
+    defaults_dir = tempfile.mkdtemp(prefix="prostall-defaults-")
+    configured = {"SDE_SERVER": "gisdb01", "PORTAL": "gis.example.org",
+                  "REPORT_DIR": os.path.join(defaults_dir, "reports"),
+                  "HTML_FILE": os.path.join(defaults_dir, "page.html"),
+                  "OPEN_HTML": True}
+    probed = []
+    seen = {}
+
+    def plain_run_under_defaults():
+        env = fake_healthy()
+        real_tcp = env.tcp
+
+        def spy(host, port, timeout_ms):
+            probed.append(host)
+            return real_tcp(host, port, timeout_ms)
+
+        env.tcp = spy
+        FakeEnv.opened[:] = []
+        seen["code"] = with_env(lambda: env, [])[0]
+        seen["inside"] = dict([(n, globals()[n]) for n in knobs])
+        return 4243
+
+    try:
+        globals().update(configured)
+        plain_run_under_defaults()
+        check(probed == ["gisdb01", "gis.example.org"]
+              and os.path.isdir(configured["REPORT_DIR"])
+              and os.path.isfile(configured["HTML_FILE"])
+              and FakeEnv.opened != [],
+              "a plain run with the defaults set does probe both hosts, write "
+              "both reports and open the page, so the checks below can see "
+              "what they guard against")
+        shutil.rmtree(configured["REPORT_DIR"])
+        os.remove(configured["HTML_FILE"])
+        del probed[:]
+        seen.clear()
+        globals()["_self_test_body"] = plain_run_under_defaults
+        check(self_test() == 4243 and seen["code"] in (0, 1, 2, 3),
+              "self_test returns what its body returns")
+        check(probed == [],
+              "with PORTAL and SDE_SERVER set, the self-test's own run makes "
+              "no tcp call  <-- pinned defect")
+        check(not os.path.exists(configured["REPORT_DIR"])
+              and not os.path.exists(configured["HTML_FILE"])
+              and FakeEnv.opened == [],
+              "and writes no report and opens no page  <-- pinned defect")
+        check(seen["inside"] == {"SDE_SERVER": None, "PORTAL": None,
+                                 "REPORT_DIR": None, "HTML_FILE": None,
+                                 "OPEN_HTML": False},
+              "because every run default is cleared while the body runs  "
+              "<-- pinned defect")
+        check(dict([(n, globals()[n]) for n in knobs]) == configured,
+              "and put back afterwards, so the operator's values survive  "
+              "<-- pinned defect")
+
+        def body_that_dies():
+            raise RuntimeError("the body failed")
+
+        globals()["_self_test_body"] = body_that_dies
+        raises(self_test, "an exception in the body still escapes",
+               kind=RuntimeError)
+        check(dict([(n, globals()[n]) for n in knobs]) == configured,
+              "and the defaults are restored even then  <-- pinned defect")
+    finally:
+        globals()["_self_test_body"] = real_body
+        globals().update(outer)
+        shutil.rmtree(defaults_dir, ignore_errors=True)
 
     code, message = quiet_main(["--timeout", "0"])
     check(code == 64, "a zero timeout is a usage error")
@@ -7418,10 +7594,52 @@ def self_test():
     finally:
         shutil.rmtree(zroot, ignore_errors=True)
 
+    # The stand-in must record an unreadable folder the way Env.scan does.
+    scan_root = tempfile.mkdtemp(prefix="prostall-scan-")
+    real_walk = os.walk
+
+    def denied_walk(top, onerror=None, **kwargs):
+        onerror(OSError(5, "Access is denied", top))
+        return iter(())
+
+    os.walk = denied_walk
+    try:
+        real_lines = live.scan(scan_root)[1]
+    finally:
+        os.walk = real_walk
+        shutil.rmtree(scan_root, ignore_errors=True)
+    fake_lines = FakeEnv(tree={scan_root: []},
+                         unreadable=[scan_root]).scan(scan_root)[1]
+
+    def error_shape(lines):
+        return [re.sub(r"\[(?:Errno|WinError) \d+\]", "[E]", l) for l in lines]
+
+    check(len(real_lines) == 1 and error_shape(real_lines)
+          == error_shape(fake_lines),
+          "an unreadable folder is recorded as the path, then the OSError "
+          "text, by both the real scan and the stand-in's  <-- pinned defect")
+    check(scan_root in fake_lines[0],
+          "and the stand-in keeps the path as it was given, not lower-cased")
+
     # --------------------------------------------- the whole tool, on this box
     print("-" * 70)
     print("the tool end to end on the machine running this, read-only")
-    code, printed = captured(lambda: main(["--json"]))
+    def captured_probes(fn):
+        """captured(fn), plus every host a tcp probe was attempted on."""
+        hosts = []
+        real_tcp = Env.tcp
+        Env.tcp = lambda self, host, port, timeout_ms: (
+            hosts.append(host), (None, 0, "not probed by the self-test"))[1]
+        try:
+            (result, printed) = captured(fn)
+        finally:
+            Env.tcp = real_tcp
+        return result, printed, hosts
+
+    code, printed, json_probes = captured_probes(lambda: main(["--json"]))
+    check(json_probes == [],
+          "the live run attempts no tcp probe: no host is named, so no "
+          "packet is sent  <-- pinned defect")
     check(code in (0, 1, 2, 3),
           "a real run exits 0, 1, 2 or 3, whatever this machine turns out to "
           "be")
@@ -7444,17 +7662,27 @@ def self_test():
 
     report_dir = tempfile.mkdtemp(prefix="prostall-live-report-")
     try:
-        code, printed = captured(
+        code, printed, report_probes = captured_probes(
             lambda: main(["--report", os.path.join(report_dir, "out"),
                           "--verbose", "--no-open"]))
+        check(report_probes == [],
+              "the live --report run probes no host either")
         written = sorted(os.listdir(os.path.join(report_dir, "out")))
         check(len(written) == 3,
               "--report writes exactly three files, and creates the directory")
         check("report :" in printed, "and names both of them on the console")
-        check("They can cause lost edits:" in printed
-              or "Overall: 0 problem(s), 0 warning(s)" in printed,
-              "a real run either lists what to act on first or reports nothing "
-              "failing")
+        json_name = [n for n in written if n.endswith(".json")][0]
+        handle = io.open(os.path.join(report_dir, "out", json_name),
+                         encoding="utf-8")
+        report_document = json.load(handle)
+        handle.close()
+        has_dataloss_step = [c["id"] for c in report_document["checks"]
+                             if c["status"] in ("Fail", "Warn") and c["fix"]
+                             and c["dataloss"]] != []
+        check(("They can cause lost edits:" in printed) is has_dataloss_step,
+              "the lost-edits heading is printed exactly when a data-loss step "
+              "exists, whatever this machine turns out to be  "
+              "<-- pinned defect")
     finally:
         shutil.rmtree(report_dir, ignore_errors=True)
 
@@ -7524,6 +7752,24 @@ def self_test():
           and "DL-10" not in typo_run["act_first"]
           and exit_code(typo_run["checks"]) == 0,
           "in a whole run the unresolved name leaves the exit code alone")
+
+    ghost = fake_healthy()
+    check(ghost.tcp("nowhere", 1433, 250)[0] is None
+          and ghost.resolve("nowhere")[0] is None
+          and "did not resolve" in ghost.tcp("nowhere", 1433, 250)[2],
+          "the stand-in answers one unknown name the way Env does: tcp says "
+          "open=None, never a closed port, and resolve agrees  "
+          "<-- pinned defect")
+    ghost_run = run(ghost, opts_with(sde_server="nowhere"))
+    check(by_id(ghost_run["checks"], "DL-10")["status"] == "Info"
+          and "DL-10" not in ghost_run["act_first"],
+          "so a test that names a server it never configured gets Info "
+          "and not a data-loss Fail  <-- pinned defect")
+    ghost._dns["gisdb2"] = (["10.0.0.5"], 3, None)
+    check(ghost.tcp("gisdb2", 1433, 250)[0] is False
+          and ghost.tcp("gisdb2", 1433, 250)[1] == 250,
+          "a name that does resolve, with nothing listening, is a closed "
+          "port with the whole timeout spent")
     refused = decide_tcp("DL-10", "Network", "t", "h", 1433,
                          (False, 5, "refused"), 250, "i", "f")
     check(refused["status"] == "Fail",
@@ -8208,6 +8454,97 @@ def self_test():
                if "Rename-Item" in code or "Recycle" in t]),
           "a script that moves or recycles Pro's files first checks that Pro "
           "is closed")
+
+    def script_of(cid, title_part, observed="", detail=""):
+        """The one script for a check whose title holds title_part, or None."""
+        found = [code for t, w, code in cleanup_scripts(
+            dict(id=cid, observed=observed, detail=detail))
+            if title_part in t]
+        return found[0] if found else None
+
+    def in_order(code, *parts):
+        """Whether every part is in code and their first places run in order.
+
+        Unlike str.index it cannot raise, so a script that lost a line turns
+        one assertion red and does not end the whole self-test.
+        """
+        at = [code.find(part) for part in parts]
+        return -1 not in at and at == sorted(at)
+
+    def changes_nothing(code):
+        return not [verb for verb in ("Remove-", "Set-", "Rename-", "Move-",
+                                      "Clear-", "New-Item", "powercfg /set",
+                                      "reg add", "attrib")
+                    if verb in code]
+
+    plan = script_of("PF-15", "High performance")
+    check(plan is not None
+          and in_order(plan, "$before =",
+                       "powercfg /setactive %s" % HIGH_PERFORMANCE_PLAN,
+                       "$LASTEXITCODE", "To undo: powercfg /setactive $before"),
+          "the power plan script records the active plan before it changes "
+          "it, switches to the High performance GUID, checks the exit code, "
+          "and prints the way back")
+    check(plan is not None
+          and in_order(plan, "$LASTEXITCODE", "Write-Warning", "return",
+                       "    powercfg /getactivescheme\n"),
+          "and stops with a warning, before it reports the new plan, when the "
+          "plan is hidden")
+    cache_stub = r"C:\Users\o'brien\ESRI\Cache"
+    cache_script = script_of("PF-06", "Move the cache", cache_stub)
+    check(cache_script is not None
+          and "$Cache = " + _ps_quote(check_paths(
+              dict(id="PF-06", observed=cache_stub, detail=""))[0])
+          in cache_script
+          and "o''brien" in cache_script,
+          "the cache script aims at the folder the check named, with the "
+          "apostrophe in the path doubled  <-- pinned defect")
+    check(cache_script is not None
+          and in_order(cache_script, "Get-Process ArcGISPro",
+                       "Test-Path -LiteralPath $Cache",
+                       "Rename-Item -LiteralPath $Cache", "To undo"),
+          "it checks that Pro is closed and the folder exists before the "
+          "rename, and prints the undo")
+    check(script_of("PF-06", "Move the cache", "no folder named here") is None,
+          "and a check that named no folder gets no script aimed at nothing")
+    lookup = script_of("PF-32", "name lookup", "gisdb01 -> 10.1.1.5 in 90 ms")
+    check(lookup is not None and "Resolve-DnsName -Name 'gisdb01'" in lookup
+          and "-DnsOnly" in lookup and "Get-DnsClientServerAddress" in lookup
+          and changes_nothing(lookup),
+          "the lookup script times the name the check reported, with the "
+          "name quoted, and only reads")
+    check(script_of("PF-32", "name lookup", "gis db -> x") is None
+          and script_of("PF-32", "name lookup", "a'b -> x") is None
+          and script_of("PF-32", "name lookup", 'a"b -> x') is None,
+          "a host name with a space or a quote gets no script at all, so "
+          "text from the machine never becomes code  <-- pinned defect")
+    addins = script_of("PF-33", "List the add-in")
+    check(addins is not None
+          and "HKCU:\\Software\\ESRI\\ArcGISPro\\Settings\\Add-In Folders"
+          in addins
+          and "HKLM:\\SOFTWARE\\ESRI\\ArcGISPro\\Settings\\Add-In Folders"
+          in addins
+          and "Test-Path -LiteralPath $path" in addins
+          and changes_nothing(addins),
+          "the add-in script reads both hives, tests each folder, and only "
+          "reads")
+    check(script_of("PF-33", "Clear the add-in cache") is not None,
+          "and the same step offers the add-in cache clean-up beside it")
+    crash = script_of("DL-09", "crash files")
+    check(crash is not None and "ESRI\\ErrorReports" in crash
+          and "CrashDumps" in crash and "*.dmp" in crash
+          and in_order(crash, "No crash files found", "Compress-Archive")
+          and "Move-Item" not in crash and "Remove-" not in crash,
+          "the crash-file script collects dumps from both folders, stops "
+          "when there are none, zips them and moves nothing")
+    events = script_of("DL-13", "events")
+    check(events is not None and "Get-WinEvent" in events
+          and "LogName='Application'" in events
+          and "LogName='System'" in events
+          and "AddDays(-%d)" % EVENT_WINDOW_DAYS in events
+          and "Export-Csv" in events and changes_nothing(events),
+          "the events script reads the Application and System logs over the "
+          "same window the check reports, writes a CSV and changes nothing")
     check("Scripts that can help" in sick_html
           and "Scripts that can help" not in healthy_html,
           "scripts are offered only for steps, so a healthy machine gets none")
@@ -8344,6 +8681,11 @@ def self_test():
                               applied=[])),
           "and a run that measured nothing does not claim to be healthy")
     html_dir = tempfile.mkdtemp(prefix="prostall-html-")
+    # self_test clears OPEN_HTML for the live runs. These runs go through
+    # FakeEnv.open_file, which opens nothing, and they assert the shipped
+    # default of opening the page.
+    quiet_open = globals()["OPEN_HTML"]
+    globals()["OPEN_HTML"] = True
     try:
         target = os.path.join(html_dir, "sub", "report.html")
         FakeEnv.opened[:] = []
@@ -8379,13 +8721,38 @@ def self_test():
         check(json.loads(out)["prostall"] == 2 and "web page" in err,
               "with --json the page is still written and stdout stays one "
               "document")
+        no_dir = os.path.join(html_dir, "not-a-folder")
+        handle = io.open(no_dir, "w", encoding="utf-8")
+        handle.write("a file where the page's folder should be")
+        handle.close()
+        code, out, err = with_env(fake_healthy,
+                                  ["--html", os.path.join(no_dir, "r.html")])
+        check(code == 64 and "could not write the HTML report" in err,
+              "a page that cannot be written is a usage error naming the "
+              "reason, after the console report was already printed")
+
+        class NoBrowser(FakeEnv):
+            def open_file(self, path):
+                return "no program is registered for .html"
+
+        stuck = fake_healthy()
+        stuck.__class__ = NoBrowser
+        code, out, err = with_env(lambda: stuck, ["--html", target])
+        check("Could not open the web page automatically (no program is "
+              "registered for .html)" in out
+              and "Opened the web page" not in out and code in (0, 1, 2, 3),
+              "a browser that will not open says why and points at the file, "
+              "rather than claiming the page opened")
     finally:
+        globals()["OPEN_HTML"] = quiet_open
         shutil.rmtree(html_dir, ignore_errors=True)
 
     # ------------------------------------------------- the one-click launcher
-    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "prostall.bat")
-    if os.path.isfile(launcher):
+    def launcher_checks(launcher):
+        """Assert on the launcher. Without the file there is nothing to
+        assert: prostall.py is one file and works when copied on its own."""
+        if not os.path.isfile(launcher):
+            return False
         handle = open(launcher, "rb")
         try:
             batch = handle.read().decode("ascii")
@@ -8399,6 +8766,169 @@ def self_test():
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+        return True
+
+    launcher_dir = os.path.dirname(os.path.abspath(__file__))
+    launcher_checks(os.path.join(launcher_dir, "prostall.bat"))
+    check(launcher_checks(os.path.join(launcher_dir, "no-such-launcher.bat"))
+          is False,
+          "a missing launcher is skipped, not failed, so the script still "
+          "self-tests when it is copied somewhere on its own")
+
+    # ----------------------------------- reads and renders the main run skips
+    print("-" * 70)
+    print("the rest of the reading layer and the report, one branch at a time")
+    off_windows = Env()
+    off_windows.windows = False
+    check(off_windows.reg_values(r"HKCU\Software\ESRI") == {},
+          "off Windows a key has no values to list, rather than an error")
+
+    real_startfile = getattr(os, "startfile", None)
+    real_platform = sys.platform
+    real_popen = subprocess.Popen
+    launched = []
+
+    def fake_popen(argv, **kwargs):
+        launched.append(argv)
+
+    def opened_with(windows, platform, display):
+        opener = Env()
+        opener.windows = windows
+        opener.getenv = lambda name: display if name == "DISPLAY" else None
+        sys.platform = platform
+        del launched[:]
+        try:
+            return opener.open_file("page.html"), list(launched)
+        finally:
+            sys.platform = real_platform
+
+    def set_startfile(func):
+        """Make func os.startfile, or remove the name when func is None."""
+        if func is None:
+            vars(os).pop("startfile", None)
+        else:
+            os.startfile = func
+
+    page = os.path.abspath("page.html")
+    set_startfile(lambda path: launched.append(["startfile", path]))
+    subprocess.Popen = fake_popen
+    try:
+        check(opened_with(True, "win32", None) == (None, [["startfile", page]]),
+              "on Windows the page is handed to the shell's default program")
+        check(opened_with(False, "darwin", None) == (None, [["open", page]]),
+              "on a Mac it is opened with open")
+        check(opened_with(False, "linux", ":0") == (None, [["xdg-open", page]]),
+              "on Linux with a desktop it is opened with xdg-open")
+        check(opened_with(False, "linux", None)
+              == ("there is no desktop session to open it in", []),
+              "and with no desktop it is not opened at all")
+
+        def popen_fails(argv, **kwargs):
+            raise OSError("xdg-open is not installed")
+
+        subprocess.Popen = popen_fails
+        check(opened_with(False, "linux", ":0")[0]
+              == "xdg-open is not installed",
+              "a launcher that cannot start is a reason, not a traceback")
+        set_startfile(None)
+        check(opened_with(True, "win32", None)[0],
+              "and a Windows-only call on a platform without it is a reason "
+              "too")
+    finally:
+        subprocess.Popen = real_popen
+        set_startfile(real_startfile)
+
+    def lookup(infos):
+        def fake(*args, **kwargs):
+            if isinstance(infos, Exception):
+                raise infos
+            return infos
+        return fake
+
+    real_lookup = socket.getaddrinfo
+    try:
+        socket.getaddrinfo = lookup([
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.6", 0))])
+        found = live.resolve("gisdb01")
+        socket.getaddrinfo = lookup(socket.gaierror(11001, "getaddrinfo "
+                                                            "failed"))
+        missing = live.resolve("gisdb01")
+        socket.getaddrinfo = lookup(UnicodeError("label too long"))
+        unencodable = live.resolve("gisdb01")
+    finally:
+        socket.getaddrinfo = real_lookup
+    check(found[0] == ["10.0.0.5", "10.0.0.6"] and found[2] is None,
+          "a name's addresses are listed once each")
+    check(missing[0] is None and "getaddrinfo failed" in missing[2]
+          and unencodable[0] is None and "label too long" in unencodable[2],
+          "and a name that does not resolve, or cannot be encoded, is "
+          "None with the reason")
+
+    unreadable_cache = fake_healthy()
+    unreadable_cache._unreadable.add(_norm(
+        r"C:\Users\editor\AppData\Local\ESRI\Local Caches"))
+    gp_unread = by_id(run(unreadable_cache, opts_with())["checks"], "PF-30")
+    check("<could not list the geoprocessing cache files>"
+          in gp_unread["observed"]
+          and "no geoprocessing cache file yet" not in gp_unread["observed"],
+          "a cache folder that could not be opened is reported as unread, "
+          "not as holding no geoprocessing files  <-- pinned defect")
+    check(FakeEnv().isfile("") is False and FakeEnv().isfile(None) is False,
+          "an empty path is not a file, the way Env answers it")
+
+    notes_doc = dict(sick_doc, notes=[
+        "failed [AP-02] OSError: access denied",
+        "off [AP-02] turned off in FIXES_ENABLED",
+        "would apply [AP-01] Rename the cache",
+        "something no fix note looks like"])
+    notes_text = " ".join("\n".join(render(notes_doc)).split())
+    check("tried and failed (OSError: access denied)" in notes_text
+          and "turned off in FIXES_ENABLED." in notes_text
+          and "would apply" not in notes_text
+          and "something no fix note" not in notes_text,
+          "a failed fix and a turned-off fix are listed in the report, and a "
+          "note that is neither, or is not a fix note, is not")
+    empty_found = dict(by_id(sick_doc["checks"], "DL-05"), observed="")
+    check("Found:" not in "\n".join(render_check(empty_found, False, step=1)),
+          "a flagged check that observed nothing prints no empty Found list")
+    check(check_paths(dict(id="PF-07", observed="",
+                           detail="ArcGISProTemp12345")) == [],
+          "session folders with no root path to put them under name no path")
+    check([t for t, w, c in cleanup_scripts(dict(id="PF-30", observed="",
+                                                 detail=""))]
+          == ["Clear the geoprocessing cache files"],
+          "a geoprocessing finding with no old clone and no log build-up is "
+          "offered the cache clean-up and nothing else")
+    check([t for t, w, c in cleanup_scripts(dict(id="PF-31", observed="",
+                                                 detail=""))]
+          == ["List the SQL Server drivers"],
+          "an ODBC finding with tracing off is not offered the tracing "
+          "script")
+
+    real_org = globals()["HTML_ORG_NAME"]
+    globals()["HTML_ORG_NAME"] = "Acme <GIS>"
+    try:
+        org_html = render_html(healthy_doc)
+    finally:
+        globals()["HTML_ORG_NAME"] = real_org
+    check('<p class="org">Acme &lt;GIS&gt;</p>' in org_html,
+          "an organisation name is printed above the title, escaped")
+    check(_html_paths([], _Ids()) == [],
+          "a check with no folders lists none")
+    bare_card = "\n".join(_html_check(
+        make_check(cid="X-1", category="Test", title="t", status="Info",
+                   observed="", result="", impact="", detail=""), None,
+        _Ids()))
+    check('id="X-1"' in bare_card and "<details" not in bare_card,
+          "a card with nothing to expand has no empty details block")
+    applied_html = render_html(applied_run)
+    check("Changed by --apply:" in applied_html
+          and "To undo: <code" in applied_html
+          and "reg delete" in applied_html,
+          "every change --apply made is in the HTML report, with its undo "
+          "and a Copy button")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)

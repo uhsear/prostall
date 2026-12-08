@@ -329,10 +329,11 @@ check that vanished would read as one that passed. A fix whose check is off is r
 `False`, stops the run with exit 64, so a typo cannot leave a check running that you meant to turn
 off.
 
-Nothing in the block arms `--apply`; it stays a command-line flag. The self-test pins the safe
-defaults, so setting `SDE_SERVER`, `PORTAL`, `REPORT_DIR` or `HTML_FILE` there turns those assertions red
-on purpose: a plain run would then send a packet or write a file. Changing a threshold can also
-fail the assertions that pin a verdict at the shipped value.
+Nothing in the block arms `--apply`; it stays a command-line flag. The self-test clears
+`SDE_SERVER`, `PORTAL`, `REPORT_DIR`, `HTML_FILE` and `OPEN_HTML` while it runs, and puts them back
+afterwards. Setting them there therefore never makes `--self-test` probe a host, write a report or
+open a browser. Changing a threshold can still fail the assertions that pin a verdict at the
+shipped value.
 
 ## What it checks
 
