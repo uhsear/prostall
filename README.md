@@ -220,8 +220,8 @@ package is not needed.
 Supported Pro releases: 3.6, 3.7 and 3.8, including 3.8 Patch 1. Only 3.8 with Patch 1 was run
 live (see the next section). The self-test drives every check through a stand-in machine for
 3.6, 3.7, 3.8, 3.8 Patch 1 and a release it cannot read. These checks change with the release:
-PF-36 (Concurrent Use is a `Warn` from 3.7), PF-46 (the Windows list applies from 3.8), PF-39
-(WebView2 from 3.8), DL-16 (OneDrive support from 3.8), DL-05 and DL-06 (a work or school
+PF-36 (Concurrent Use is a `Warn` from 3.7), PF-46 (the Windows list applies from 3.6), PF-39
+(WebView2 from 3.6), DL-16 (OneDrive support from 3.8), DL-05 and DL-06 (a work or school
 OneDrive with protected access passes from 3.8) and DL-03 (OneDrive project backups stay on the
 computer from 3.8). Treat a result on 3.6 or 3.7 as proven against the stand-in only.
 
@@ -299,7 +299,7 @@ them, so treat a result on such a machine as unproven:
 - An ARM64 machine, and a 32-bit Python.
 - A multi-session host: Remote Desktop Services, Citrix, PCoIP or Blast.
 - A per-user Pro install, found through `HKCU\Software\ESRI\ArcGISPro`.
-- Constrained Language Mode that AppLocker or WDAC enforces.
+- Constrained Language Mode that AppLocker or WDAC enforces. The self-test sets that mode in a normal session and runs the cache guard, the soft reset, the Python-variable script and the Desktop lookup in it. It has not run on a machine where WDAC enforces it.
 - A real SMB share that stops answering.
 - Real GPU reset (Display 4101), low-memory (2004), disk and Ntfs events.
 
@@ -458,7 +458,7 @@ silent edit loss outranks every performance finding.
 
 | Id | What it measures |
 |---|---|
-| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
+| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. The result lists at most 10 unreadable profiles and shows the total. |
 | DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. When such a project sits in a OneDrive folder, or its path is 248 characters or longer, DL-05 is `Info`, not `Pass`, because it may still exist where it matters. A OneDrive project in a setup Esri supports (Pro 3.8 or later, a work or school account, protected access on) is not counted as off the disk. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
@@ -500,7 +500,7 @@ silent edit loss outranks every performance finding.
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. A folder on a share that does not answer within 5 seconds counts as unreachable. |
 | PF-34 | Whether this is a remote or virtual desktop, and whether a Windows Server host runs more than one active session. Esri does not support several concurrent Pro sessions on one server. |
 | PF-38 | Compatibility settings Windows stores for `ArcGISPro.exe` (run as administrator, an older-Windows mode, a reduced colour mode), read from the user, machine and 32-bit machine keys. A high-DPI setting alone is `Info`. |
-| PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.8 and later needs at version 132 or later. |
+| PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.6 and later needs at version 132 or later. |
 | PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
 | PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. A log folder on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
 | PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. A folder on a share is checked with a 5-second deadline, and one that does not answer, or that PF-03 found not answering, is named as such and never called missing. |
@@ -554,7 +554,7 @@ recovery lead for the lost work into the performance section and out of the act-
   listed under `DOTNET_ROOT`, the registered install location and the 64-bit Program Files, never
   by running `dotnet`. A newer major version never satisfies the requirement: .NET 11 does not
   stand in for 10, and a prerelease does not stand in for a release. `rollForward` in the file is
-  honoured. The WebView2 floor of 132 applies to Pro 3.8 and later only. A Fixed Version WebView2
+  honoured. The WebView2 floor of 132 applies to Pro 3.6 and later: the 3.6, 3.7 and 3.8 system requirements pages all say 132. The 3.5 page says 117 and is not graded. A Fixed Version WebView2
   has no registry key, so "not registered" says that it could not be seen. A runtimeconfig that is
   missing or unusable makes the check `Info`, never a verdict.
 - **PF-47, environment variables.** Read from the registry, as PF-30 does. A machine environment
@@ -608,7 +608,9 @@ recovery lead for the lost work into the performance section and out of the act-
 - **PF-34, remote sessions.** Reads `GetSystemMetrics(SM_REMOTESESSION)`, the session count from
   `WTSEnumerateSessionsW` (counts only, no names, active sessions other than session 0) and the
   installation type. A server warns only with more than one active session, and the text says it
-  "may be multi-session", because Windows Server allows two administrator sessions. A remote
+  "may be multi-session", because Windows Server allows two administrator sessions. A Windows 11
+  multi-session host (edition `ServerRdsh`) is `Info` and is never called a server, because Esri's
+  position on multi-session client editions was not checked. A remote
   session is `Info` when it has a real graphics adapter and when PF-59 gave no answer, and warns
   when it has none. `SESSIONNAME` only names the protocol. PCoIP and Blast may leave the remote
   metric at 0, which is unconfirmed.
@@ -658,13 +660,13 @@ recovery lead for the lost work into the performance section and out of the act-
   Pro closed the power settings alone decide, and the result says the process state was not
   measured. The power mode is read from registry value names Microsoft does not document, so an
   absent value is the default mode and not an error. `PowerThrottlingOff` is shown and not graded.
-- **PF-46, Windows and processor.** The Windows 10 warning applies from Pro 3.8, the release whose
-  system requirements page was read, and only to client builds below 22000: Windows Server 2019
-  and 2022 are older than that and are listed. When the Pro release is unknown or older than 3.8,
+- **PF-46, Windows and processor.** The Windows 10 warning applies from Pro 3.6, the first release whose
+  system requirements page drops Windows 10 (the 3.6, 3.7 and 3.8 pages were read), and only to client builds below 22000: Windows Server 2019
+  and 2022 are older than that and are listed. When the Pro release is unknown or older than 3.6,
   the Windows list is not applied, and a Pass says so instead of claiming the build meets it. AVX and AVX2 are trusted only from build 14393,
   because an older system answers 0 for a feature it does not know. The 4 logical processor floor
   is this tool's reading of Esri's "2 cores with SMT". A hypervisor can hide AVX from a virtual
-  machine. An unread core count is shown as unread and is not guessed from the logical count.
+  machine. An unread core count is shown as unread, is not guessed from the logical count, and stops a `Pass`. An unread installation type is `Info`, never a server warning.
 - **PF-35, proxy.** The flags come from the `DefaultConnectionSettings` registry value, laid out as
   Microsoft's .NET reference source reads it, or from the machine's copy when the
   `ProxySettingsPerUser` policy is 0. A value that is too short, or whose struct size is under 60,
@@ -886,7 +888,10 @@ Five gates, in order: the check must exist, it must not be `Skipped`, it must be
 automatic fix (PF-06 does not when its folder is on a share or in OneDrive, is a drive root or a
 shell folder, or holds project files), and a per-user fix is refused unless the session check
 (DL-00) is a `Pass`. A `Fail`, an `Info`, a
-`Skipped` or a DL-00 turned off in `CHECKS_ENABLED` all refuse it. AP-01 also needs DL-12 to be a
+`Skipped` or a DL-00 turned off in `CHECKS_ENABLED` all refuse it. On a shared host (RDS, Citrix, AVD
+multi-session, a lab PC) a standard user cannot open other users' profiles, so DL-00 is `Info` and
+`--apply` refuses every per-user fix. Run it as an account that can read the profiles, or make the
+change by hand. AP-01 also needs DL-12 to be a
 `Pass`: Pro running, or a process list nobody could read, refuses it. AP-01 asks again for the
 process list right before the rename, because the checks between DL-12 and the fix take time, and
 refuses if Pro has opened or the list cannot be read. The session gate matters on a
@@ -898,7 +903,8 @@ something disappears. The undo is one PowerShell line. Pro has usually rebuilt t
 time anyone runs it, so the line first renames the rebuilt folder to `<name>.rebuilt-<time>`, then
 renames the saved one back. It never moves the old folder inside the new one. It stops with a
 message, and changes nothing, if the saved folder is gone (for example because the undo already
-ran).
+ran). The console and the HTML report print each undo as "To undo (paste into PowerShell)", because
+the same line fails in a command prompt.
 
 Nothing else is automated, on purpose. OneDrive redirection, the project location, the power plan,
 Defender, the adapter power setting, the SMB client, the project file, dump collection and anything
@@ -1008,9 +1014,9 @@ each card. In "What to do next", each step also has:
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
 | Leftover session folders (PF-07) | Move session folders older than 7 days aside | Previews first; `$Preview = $false` renames them to `<name>.aside-<time>` and prints the undo. Keeps any folder with a project file and any the report flagged. They still take their disk space until you remove them yourself |
 | Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01, with the same four-level look for projects, and is not offered for a cache on a share or in OneDrive |
-| ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
-| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop, with the same event queries the check runs | Only writes the CSV |
-| Online-only OneDrive files (DL-07) | "Always keep on this device" for each inspected folder that is an `ArcGIS\Projects` folder or below one | Downloads the files. Never offered for any other folder, so a project folder elsewhere is listed by DL-07 but not pinned. Reports a missing folder or a failed `attrib`, and prints the `attrib -P` undo |
+| ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip. The name holds the date and time, and the script never writes over an earlier zip |
+| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop, with the same event queries the check runs | Only writes the CSV. If a log could not be read, for example one that needs an administrator, the last line says how many |
+| Online-only OneDrive files (DL-07) | "Always keep on this device" for each inspected folder that is an `ArcGIS\Projects` folder or below one | Downloads the files. Never offered for any other folder, so a project folder elsewhere is listed by DL-07 but not pinned. Reports a missing folder or a failed `attrib`, and warns when the drive has less free room than the folder holds. The `attrib -P` undo also pins again any item that was pinned before, up to 25 of them |
 | Power plan (PF-15) | Switch to High performance | Yes, and prints the command to switch back |
 | Free disk space (PF-13) | List the biggest folders in the profile; open Storage Sense | No |
 | Graphics card (PF-11) | Open Windows graphics settings | No |
@@ -1037,9 +1043,14 @@ checks found. They are listed lightest first, and any or all of them can be run 
 
 Pro rebuilds every one of these on its next start, so that first start is slower than usual.
 
-No script deletes a file or a folder. Each multi-line script is one `& { }` block, so when a guard
+No script deletes a file or a folder. The one exception is the undo of the geoprocessing cache
+script, which removes the empty `.gp-aside-<time>` folder it emptied, and only when it is empty.
+No script calls `[Environment]::` or `[Text.Encoding]`, which Constrained Language Mode blocks, and
+none starts a PowerShell with administrator rights. A script that needs the Desktop reads it from
+the registry. Each multi-line script is one `& { }` block, so when a guard
 stops it (for example because ArcGIS Pro is still open), the whole paste stops. A script that moves
-Pro's files checks that Pro is closed first.
+Pro's files checks that Pro is closed first. Only a Pro in your own logon session counts, so
+another user's Pro on a shared host does not stop it.
 
 Every step that changes something stops on its own error and says what failed. A rename or move
 that fails never prints "Moved aside" or an undo, and the all-at-once script prints "Done" only when
