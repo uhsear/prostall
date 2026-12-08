@@ -405,6 +405,12 @@ POWER_OVERLAY_BEST = "ded574b5-45a0-4f42-8737-46345c09c238"
 # Microsoft pages: the value is read through PowerReadACValueIndex and a
 # high-performance plan answered 1 here.
 POWER_PERSONALITY = {0: "power saver", 1: "high performance", 2: "balanced"}
+# The processor subgroup and its two floors, as powercfg names them:
+# SUB_PROCESSOR, PROCTHROTTLEMIN (minimum processor state, %) and CPMINCORES
+# (minimum unparked cores, %). Read on mains power only.
+PROCESSOR_SUBGROUP = "54533251-82be-4824-96c1-47b60b740d00"
+PROCESSOR_MIN_STATE = "893dee8e-2bef-41e0-89c6-b55d0929964c"
+PROCESSOR_MIN_CORES = "0cc5b647-c1df-4637-891a-dec35c318583"
 BIOS_KEY = r"HKLM\HARDWARE\DESCRIPTION\System\BIOS"
 # DL-04 reads each adapter through up to three sources, in order, because the
 # NetAdapter provider refuses a standard user on some machines ("A device
@@ -991,6 +997,21 @@ def path_class(path, onedrive_roots=(), network_drives=(), attrs=0):
     if is_onedrive_path(path, onedrive_roots, attrs):
         return "ONEDRIVE"
     return "LOCAL"
+
+
+def off_disk_place(classes):
+    """Where paths of these classes are, in words true of each class.
+
+    A OneDrive-synced folder is on this computer; it is the sync that costs.
+    """
+    share = "NETWORK" in classes
+    synced = "ONEDRIVE" in classes
+    if share and synced:
+        return "on a network drive or in a OneDrive-synced folder"
+    if share:
+        return "on a network drive, not on this computer"
+    return ("in a OneDrive-synced folder, which is on this computer but "
+            "synced over the network")
 
 
 def path_root(path):
@@ -1675,6 +1696,7 @@ def decide_storage(entries, info=None):
     if info.get("sources"):
         lines.append("Read from: %s." % ", ".join(info["sources"]))
     remote = []
+    remote_classes = set()
     for path, when, cls in entries:
         note = ("  [online-only, not opened]"
                 if ntpath.normcase(path) in online_only else "")
@@ -1683,6 +1705,7 @@ def decide_storage(entries, info=None):
         lines.append("%-8s %s  %s%s" % (cls, when, path, note))
         if cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
+            remote_classes.add(cls)
     lines.extend(gone)
     if remote:
         noun = ("recent project(s)" if listed
@@ -1690,9 +1713,9 @@ def decide_storage(entries, info=None):
         return dict(
             cid="DL-05", category="Storage", dataloss=True, status="Fail",
             title=title,
-            result="%d of %d %s are stored on a network drive "
-                   "or in OneDrive, not on this computer."
-                   % (len(remote), len(entries), noun),
+            result="%d of %d %s are stored %s."
+                   % (len(remote), len(entries), noun,
+                      off_disk_place(remote_classes)),
             observed=lines,
             expected="Projects used for active editing on a local disk. File "
                      "geodatabases and project files are chatty - many small "
@@ -1703,9 +1726,10 @@ def decide_storage(entries, info=None):
                    "open, causes freezes, and a save that times out can lose "
                    "edits.",
             fix="Copy the project folder, and any file geodatabase it uses, "
-                "to a folder on this computer (for example C:\\GIS\\Projects) "
-                "and edit it there. Keep only enterprise geodatabase layers "
-                "on the server. prostall will not move projects for you.",
+                "to a folder on this computer that OneDrive does not sync "
+                "(for example C:\\GIS\\Projects) and edit it there. Keep "
+                "only enterprise geodatabase layers on the server. prostall "
+                "will not move projects for you.",
             detail="remote=%d of %d recent project(s)" % (len(remote),
                                                           len(entries)))
     if not listed:
@@ -2858,7 +2882,10 @@ def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
         title=title,
         result=("Stereoscopic (3D) display mode is on (%s), which slows "
                 "drawing." % stereo if status == "Warn" else
-                "Display settings were read; nothing unusual found."),
+                "Stereoscopic mode is off; the other display settings are "
+                "listed for comparison and not graded." if stereo else
+                "Display settings were read and are listed for comparison. "
+                "Stereoscopic mode is not stored, so it was not graded."),
         observed=lines,
         expected="Stereoscopic mode off and feature caching on. The "
                  "rendering engine is a per-machine choice that is listed "
@@ -3613,7 +3640,8 @@ def decide_disk(volumes, unread=()):
     title = "Free disk space"
     expected = ("At least %.0f GB and %.0f%% free on every volume Pro writes "
                 "to: the system drive, the install, the cache, TEMP, the "
-                "conda environments and any local project. The figure is "
+                "conda environments and any local or OneDrive-synced project. "
+                "The figure is "
                 "what Windows reports free for this user, so on a share it "
                 "can be a quota."
                 % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT))
@@ -3782,7 +3810,7 @@ def is_virtual_machine(maker, product):
 
 
 def decide_power_plan(guid, name, personality=None, aoac=None, batteries=None,
-                      overlay=None, virtual=None):
+                      overlay=None, virtual=None, floor=None):
     """PF-15. The active power plan.
 
     Not a data-loss cause on its own, but a throttled processor lengthens the
@@ -3795,6 +3823,10 @@ def decide_power_plan(guid, name, personality=None, aoac=None, batteries=None,
     come from the power capabilities, overlay is the Windows 11 power mode.
     Each is None when it could not be read. The plan's name decides only when
     the personality could not be read.
+
+    floor is (minimum processor state %, minimum unparked cores %) on mains
+    power, each None when unread. A desktop plan that is not high
+    performance is judged by these, never by its class or name alone.
     """
     title = "Power plan"
     expected = ("High performance while docked, so the processor is not "
@@ -3853,10 +3885,37 @@ def decide_power_plan(guid, name, personality=None, aoac=None, batteries=None,
                     "on battery." % (name or "unnamed", kind),
                     "While docked, choose High performance in Control Panel "
                     "> Power Options.")
+    # The class is the plan's label. Its settings decide: a custom plan of
+    # class balanced can keep the processor at full speed.
+    min_state, min_cores = floor or (None, None)
+    observed.append("On mains power: minimum processor state %s, minimum "
+                    "unparked cores %s"
+                    % tuple(["<unreadable>" if v is None else "%d%%" % v
+                             for v in (min_state, min_cores)]))
+    slowed = []
+    if min_state is not None and min_state < 100:
+        slowed.append("lets the processor slow to %d%%" % min_state)
+    if min_cores is not None and min_cores < 100:
+        slowed.append("parks all but %d%% of the cores" % min_cores)
+    if not slowed and (min_state is None or min_cores is None):
+        return info("Could not check: the plan is \"%s\" (%s), and its "
+                    "minimum processor state or core parking could not be "
+                    "read, so whether it slows the processor is unknown."
+                    % (name or "unnamed", kind),
+                    "Look in Control Panel > Power Options > Change advanced "
+                    "power settings > Processor power management.",
+                    measured=False)
+    if not slowed:
+        return dict(
+            cid="PF-15", category="System", status="Pass", title=title,
+            result="The power plan is \"%s\" (%s), and on mains power it "
+                   "keeps the processor at full speed with no core parked."
+                   % (name or "unnamed", kind),
+            observed=observed, expected=expected)
     return dict(
         cid="PF-15", category="System", status="Warn", title=title,
-        result="The power plan is \"%s\" (%s), which can slow the processor "
-               "down to save power." % (name or "unnamed", kind),
+        result="The power plan is \"%s\" (%s), and on mains power it %s."
+               % (name or "unnamed", kind, " and ".join(slowed)),
         observed=observed, expected=expected,
         impact="A slowed processor makes Pro slower to open and draw, and "
                "gives a save longer to time out.",
@@ -4468,7 +4527,9 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     if missing:
         problems.append("no supported SQL Server driver is installed (Pro "
                         "needs %s)" % " or ".join(ODBC_SUPPORTED))
-    observed = ["SQL Server drivers: %s" % (", ".join(sql) or "<none>"),
+    observed = ["SQL Server drivers: %s" % (", ".join(
+                    ["%s (built into Windows, not counted)" % d
+                     if d == ODBC_BUILTIN else d for d in sql]) or "<none>"),
                 "ODBC tracing: %s" % (", ".join(["on (%s, %s)" % (s, p)
                                                   for s, p in traces])
                                        or "off")]
@@ -4498,7 +4559,10 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
         cid="PF-31", category="Geodatabase", status=status, title=title,
         result=result, observed=observed,
         expected="One supported driver (%s), no older SQL Server driver "
-                 "beside it, and tracing off." % " or ".join(ODBC_SUPPORTED),
+                 "beside it, and tracing off. The \"%s\" driver every copy "
+                 "of Windows carries cannot be removed, so it is not counted "
+                 "as an older driver." % (" or ".join(ODBC_SUPPORTED),
+                                          ODBC_BUILTIN),
         impact="Each connection Pro reopens at start-up waits on the driver, "
                "so a slow driver setup is a slow project open.",
         fix=" ".join(steps) if steps else NO_ACTION,
@@ -8401,6 +8465,7 @@ def decide_aprx(pro_state, projects, omitted=0):
     lines = []
     hits = []
     remote_gdb = []
+    remote_classes = set()
     incomplete = []
     for p in projects:
         if p.get("error") or not p.get("parsed"):
@@ -8421,6 +8486,7 @@ def decide_aprx(pro_state, projects, omitted=0):
                                                       value[1], value[2]))
             if slot == "gdb" and value[2] != "LOCAL":
                 remote_gdb.append(value[1])
+                remote_classes.add(value[2])
         for hit in p["refresh"]:
             hits.append(hit)
             lines.append("   refresh     : %s" % hit)
@@ -8437,10 +8503,10 @@ def decide_aprx(pro_state, projects, omitted=0):
         steps.append("In each layer listed under PF-22, open Properties and "
                      "clear the refresh interval.")
     if remote_gdb:
-        found.append("the default geodatabase is on a network drive or in "
-                     "OneDrive")
+        found.append("the default geodatabase is %s"
+                     % off_disk_place(remote_classes))
         steps.append("Point the project's default geodatabase at a folder on "
-                     "this computer.")
+                     "this computer that OneDrive does not sync.")
     if found:
         status = "Warn"
         result = "In the recent projects, %s." % " and ".join(found)
@@ -8462,7 +8528,8 @@ def decide_aprx(pro_state, projects, omitted=0):
                "A layer with a refresh timer re-queries its data every few "
                "seconds even when nobody touches the map, which feels like the "
                "project freezing. A default geodatabase on a network share "
-               "slows every geoprocessing tool.",
+               "slows every geoprocessing tool, and one in a synced folder "
+               "is uploaded while tools write to it.",
         fix=" ".join(steps + ["prostall never edits the project file."])
             if steps else "",
         detail=("Not read in full: " + "; ".join(incomplete)) if incomplete
@@ -9571,6 +9638,41 @@ class Env(object):
             return guid, name, personality, aoac, batteries, overlay
         guid, name = self._powercfg_scheme()
         return guid, name, None, aoac, batteries, None
+
+    def processor_floor(self):
+        """(minimum processor state %, minimum unparked cores %) of the
+        active plan on mains power, each None when it could not be read.
+
+        Read through powrprof, so a setting the plan hides from Control Panel
+        is still read. LocalFree follows _power_scheme.
+        """
+        if not self.windows:
+            return None, None
+        try:
+            import ctypes
+            import uuid
+
+            def guid_of(text):
+                return (ctypes.c_ubyte * 16).from_buffer_copy(
+                    uuid.UUID(text).bytes_le)
+
+            powrprof = ctypes.WinDLL("powrprof")
+            pointer = ctypes.c_void_p()
+            if powrprof.PowerGetActiveScheme(None, ctypes.byref(pointer)):
+                return None, None
+            scheme = (ctypes.c_ubyte * 16)()
+            ctypes.memmove(scheme, pointer, 16)
+            ctypes.WinDLL("kernel32").LocalFree(pointer)
+            floor = []
+            for setting in (PROCESSOR_MIN_STATE, PROCESSOR_MIN_CORES):
+                value = ctypes.c_uint32(0)
+                failed = powrprof.PowerReadACValueIndex(
+                    None, scheme, guid_of(PROCESSOR_SUBGROUP),
+                    guid_of(setting), ctypes.byref(value))
+                floor.append(None if failed else value.value)
+            return tuple(floor)
+        except Exception:
+            return None, None
 
     def virtual_machine(self):
         """True on a hypervisor guest, False on hardware, None unreadable."""
@@ -11687,8 +11789,10 @@ def probe_disk(env, facts):
     add(ntpath.join(local, "ESRI", "conda", "envs") if local else "", "conda")
     add(ntpath.join(ntpath.dirname(ntpath.dirname(exe)), "bin", "Python",
                     "envs", "arcgispro-py3"), "conda")
+    # A OneDrive-synced project is on a local volume too. A share is the file
+    # server's disk, and a read of it per recent project would cost a timeout.
     for path, _when, cls in (facts.get("recent") or []):
-        if cls == "LOCAL":
+        if cls in ("LOCAL", "ONEDRIVE"):
             add(path, "recent projects")
     network = env.network_drives()
     volumes = []
@@ -11706,7 +11810,7 @@ def probe_disk(env, facts):
 def probe_power_plan(env, facts):
     guid, name, personality, aoac, batteries, overlay = env.power_plan()
     return decide_power_plan(guid, name, personality, aoac, batteries, overlay,
-                             env.virtual_machine())
+                             env.virtual_machine(), env.processor_floor())
 
 
 def probe_power_efficiency(env, facts):
@@ -12850,6 +12954,9 @@ def apply_gate(checks, target, per_user):
     if check["status"] == "Skipped":
         return False, ("%s was skipped, so nothing about it was determined and "
                        "no fix may run off that record" % target)
+    if check["status"] == "Info" and check.get("measured") is not False:
+        return False, ("%s is for information only (Info), so there is "
+                       "nothing to fix" % target)
     if check["status"] == "Info":
         return False, ("%s was read but not determined (Info), so there is "
                        "nothing known to fix" % target)
@@ -14577,9 +14684,11 @@ class FakeEnv(Env):
                  metrics=None, sessions=None, modes=None, services=None,
                  http=None, hostname="", perf=None, power_state=None,
                  proc_power=None, cpu=None, stalled=(), web=None,
-                 certs=None, wnet=None, routes=None, elsewhere=()):
+                 certs=None, wnet=None, routes=None, elsewhere=(),
+                 floor=(None, None)):
         self._perf = perf
         self._elsewhere = list(elsewhere)
+        self._floor = floor
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -14790,6 +14899,9 @@ class FakeEnv(Env):
 
     def power_plan(self):
         return self._power
+
+    def processor_floor(self):
+        return self._floor
 
     def system_metric(self, index):
         return self._metrics.get(index)
@@ -15438,6 +15550,7 @@ def _sick_machine():
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced", 2, False,
                False, None),
+        floor=(5, 10),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
         # a portal certificate whose OCSP host nothing answers
         certs={"portal.example.org": ({"OCSP": ("http://ocsp.example.org",)},
@@ -15519,13 +15632,18 @@ def opts_with(**kwargs):
     return merged
 
 
-def summarize(passed, failed):
-    """The self-test footer as (lines, exit code)."""
+def summarize(passed, failed, skipped=0):
+    """The self-test footer as (lines, exit code).
+
+    Skipped cases are counted apart from the assertions that ran, so the
+    assertions plus the skipped cases are the same on every host.
+    """
     total = passed + len(failed)
+    head = "%d assertions, %d failed, %d skipped" % (total, len(failed),
+                                                     skipped)
     if failed:
-        return (["%d assertions, %d failed" % (total, len(failed))]
-                + ["  FAILED: %s" % item for item in failed]), 1
-    return ["%d assertions, 0 failed" % total], 0
+        return [head] + ["  FAILED: %s" % item for item in failed], 1
+    return [head], 0
 
 
 # The run defaults a self-test clears while it runs. A value the operator set
@@ -15577,6 +15695,24 @@ def _self_test_body():
         else:
             failed.append(label)
             print("FAIL  %s" % label)
+
+    skip_count = [0]
+
+    def skip(cases, reason):
+        """Cases this host cannot run: one SKIP line, counted in the summary,
+        so a host that skips is not mistaken for one that passed."""
+        skip_count[0] += cases
+        print("SKIP  %s (%d case(s) not run)" % (reason, cases))
+
+    def tally():
+        return passed[0] + len(failed) + skip_count[0]
+
+    def ran(start, cases, block):
+        """A host-only block ran as many cases as its SKIP line stands for
+        elsewhere. This assertion is the last of those cases."""
+        check(tally() - start == cases - 1,
+              "%s ran the %d case(s) its SKIP line stands for on other hosts"
+              % (block, cases))
 
     def raises(fn, label, kind=ValueError):
         try:
@@ -16250,6 +16386,15 @@ def _self_test_body():
                                  (r"F:\Work\b.aprx", 0, "NETWORK")]})
           ["observed"][-1].startswith("E:\\ (recent projects)  not measured"),
           "a local recent project adds its volume and a share one does not")
+    synced = probe_disk(disk_env(r"D:\ArcGISProCache", two),
+                        {"recent": [(r"D:\OneDrive\a.aprx", 0, "ONEDRIVE"),
+                                    (r"E:\OneDrive\b.aprx", 0, "ONEDRIVE")]})
+    check("D:\\ (cache, recent projects)" in _join(synced["observed"])
+          and "E:\\ (recent projects)  not measured" in _join(
+              synced["observed"]),
+          "a OneDrive-synced project adds the local volume it sits on: PF-13 "
+          "used to read only volumes of projects classed LOCAL  "
+          "<-- pinned defect")
 
     off_cim = {"Enabled": False, "Active": False}
     check(decide_offline_files(None, off_cim)["status"] == "Pass",
@@ -17290,6 +17435,14 @@ def _self_test_body():
     check(decide_rendering("c", {"RenderingMode": "DirectX12"})["status"]
           == "Info",
           "settings read, nothing alarming in them")
+    for some in ({"RenderingMode": "DirectX12"}, {"StereoscopicMode": "Off"},
+                 {"RenderingEngine": "DirectX11", "EnableVSync": "True"}):
+        check("nothing unusual" not in decide_rendering("c", some)["result"],
+              "PF-05 never says nothing unusual over %s: it grades only "
+              "stereoscopic mode  <-- pinned defect" % sorted(some))
+    check("not stored, so it was not graded" in decide_rendering(
+        "c", {"RenderingMode": "DirectX12"})["result"],
+          "and with stereoscopic mode absent it says that mode was not graded")
     check(decide_rendering("c", {"StereoscopicMode": "FULL"})["status"] == "Warn",
           "stereoscopic mode left on warns")
     check(all([n in "\n".join(decide_rendering("c", {})["observed"])
@@ -18004,9 +18157,10 @@ def _self_test_body():
     check(decide_power_plan("other-guid", "Ultimate Performance")["status"]
           == "Pass", "and a renamed one passes by its name")
     check(decide_power_plan("other-guid", "Balanced", 2, False, False,
-                            None)["status"] == "Warn",
-          "balanced on a desktop warns, because a parked processor lengthens "
-          "the window in which a save can time out")
+                            None, floor=(5, 10))["status"] == "Warn",
+          "balanced on a desktop that lets the processor slow warns, because "
+          "a parked processor lengthens the window in which a save can time "
+          "out")
     check(decide_power_plan("other-guid", "Balanced")["status"] == "Info"
           and decide_power_plan("other-guid", "Balanced")["measured"] is False,
           "a plan name alone is not enough to warn: with no processor class "
@@ -18027,9 +18181,10 @@ def _self_test_body():
           "processor class  <-- pinned defect")
     check(decide_power_plan("11111111-2222-3333-4444-555555555555",
                             "Ausbalanciert", 2, False, False,
-                            None)["status"] == "Warn",
+                            None, floor=(5, 10))["status"] == "Warn",
           "and a translated balanced plan on a desktop still warns")
-    saver = decide_power_plan("g", "Energiesparmodus", 0, False, False, None)
+    saver = decide_power_plan("g", "Energiesparmodus", 0, False, False, None,
+                              floor=(0, 100))
     check(saver["status"] == "Warn" and "power saver" in saver["result"]
           and saver["impact"] and saver["fix"],
           "a power saver plan on a desktop warns, names its class and says "
@@ -18051,9 +18206,42 @@ def _self_test_body():
                             POWER_OVERLAY_BEST.upper())["status"] == "Pass",
           "the Best performance power mode passes on any plan, in any case")
     check(decide_power_plan("g", "Balanced", 2, False, False,
-                            "961cc777-2547-4f9d-8174-7d86181b8a7a"
-                            )["status"] == "Warn",
+                            "961cc777-2547-4f9d-8174-7d86181b8a7a",
+                            floor=(5, 10))["status"] == "Warn",
           "and another power mode does not")
+    custom = ("8ae61178-2c55-43f2-afb2-f83725823657", "Tuned plan", 2,
+              False, False, None)
+    full = decide_power_plan(*custom, floor=(100, 100))
+    check(full["status"] == "Pass"
+          and "minimum processor state 100%, minimum unparked cores 100%"
+          in _join(full["observed"]),
+          "a custom plan of class balanced that keeps the processor at 100% "
+          "and parks no core passes on its settings: it used to warn on its "
+          "class alone  <-- pinned defect")
+    for floor in ((None, None), (100, None), (None, 100)):
+        blind_plan = decide_power_plan(*custom, floor=floor)
+        check(blind_plan["status"] == "Info"
+              and blind_plan["measured"] is False
+              and "<unreadable>" in _join(blind_plan["observed"]),
+              "a desktop plan whose processor floor reads %r is unmeasured, "
+              "never a Warn on its name or class  <-- pinned defect"
+              % (floor,))
+    check(decide_power_plan(*custom)["measured"] is False,
+          "and so is one whose floor was never read")
+    slow_state = decide_power_plan(*custom, floor=(5, None))
+    check(slow_state["status"] == "Warn"
+          and "slow to 5%" in slow_state["result"],
+          "a 5% minimum processor state warns even when core parking is "
+          "unread, because the slowdown it reports was measured")
+    parked = decide_power_plan(*custom, floor=(100, 10))
+    check(parked["status"] == "Warn" and "parks all but 10%" in
+          parked["result"] and "slow to" not in parked["result"],
+          "a full-speed floor with cores parked warns for the parking only")
+    check(probe_power_plan(FakeEnv(power=custom, floor=(100, 100)),
+                           {})["status"] == "Pass"
+          and probe_power_plan(FakeEnv(power=custom),
+                               {})["measured"] is False,
+          "the probe hands the plan's floor to the decision")
     for odd in (None, 7):
         unread = decide_power_plan("g", "Balanced", odd, False, False, None)
         check(unread["status"] == "Info" and unread["measured"] is False,
@@ -19690,11 +19878,40 @@ def _self_test_body():
           ["status"] == "Warn", "a refresh timer warns")
     check(decide_aprx("closed", [project(gdb=("g", r"\\s\g", "NETWORK"))])
           ["status"] == "Warn", "a default geodatabase on a share warns")
-    check("on this computer" not in decide_aprx(
+    check("not on this computer" not in decide_aprx(
         "closed", [project(gdb=("g", "D:/OneDrive/g.gdb", "ONEDRIVE"))])
           ["result"],
           "a default geodatabase in OneDrive is named as such, not as absent "
           "from this computer  <-- pinned defect")
+    synced_gdb = decide_aprx("closed", [project(
+        gdb=("g", "C:/Users/e/OneDrive/g.gdb", "ONEDRIVE"))])
+    share_gdb = decide_aprx("closed", [project(
+        gdb=("g", r"\\s\g.gdb", "NETWORK"))])
+    check("OneDrive-synced folder, which is on this computer"
+          in synced_gdb["result"] and "network drive" not in
+          synced_gdb["result"] and "not on this computer" not in
+          synced_gdb["fix"] + synced_gdb["result"],
+          "a OneDrive-synced default geodatabase is called synced, on this "
+          "computer, with no share named  <-- pinned defect")
+    check("network drive, not on this computer" in share_gdb["result"]
+          and "OneDrive" not in share_gdb["result"],
+          "and one on a share is called off this computer, with no OneDrive "
+          "named")
+    check(all([off_disk_place(c) == want for c, want in (
+        (set(["NETWORK", "ONEDRIVE"]),
+         "on a network drive or in a OneDrive-synced folder"),
+        (set(["NETWORK"]), "on a network drive, not on this computer"))])
+          and "on this computer but synced" in off_disk_place(
+              set(["ONEDRIVE"])),
+          "the place words follow each storage class, and a mix names both")
+    stored = decide_storage([(r"C:\Users\e\OneDrive\a.aprx", "t",
+                              "ONEDRIVE")])
+    check(stored["status"] == "Fail"
+          and "not on this computer" not in stored["result"]
+          and "OneDrive-synced folder" in stored["result"]
+          and "OneDrive does not sync" in stored["fix"],
+          "DL-05 no longer calls a OneDrive-synced project absent from this "
+          "computer  <-- pinned defect")
     capped_aprx = decide_aprx("closed", [project(truncated=True)])
     check(capped_aprx["status"] == "Info",
           "a project only partly read is Info, never Pass: the timer could be "
@@ -20705,8 +20922,7 @@ def _self_test_body():
                   "the real reader lists a file under a folder longer than "
                   "300 characters through the prefix  <-- pinned defect")
         else:  # pragma: no cover - POSIX hosts only, coverage runs on Windows
-            check(True, "the long-path listing is Windows-only and is "
-                        "skipped on this host")
+            skip(1, "the long-path listing is Windows-only")
     finally:
         shutil.rmtree(to_long_path(lp_root) if os.name == "nt" else lp_root)
 
@@ -20770,8 +20986,7 @@ def _self_test_body():
         else:  # pragma: no cover - POSIX hosts only
             # The probe reads Windows paths: it turns every slash into a
             # backslash, which a POSIX folder walk cannot open.
-            check(True, "the PF-56 link listing is Windows-only and is "
-                        "skipped on this host")
+            skip(1, "the PF-56 link listing is Windows-only")
     finally:
         for link in filter(os.path.lexists, lk_links):
             (os.rmdir if os.name == "nt" else os.unlink)(link)
@@ -21630,6 +21845,20 @@ def _self_test_body():
     check(len([n for n in healthy["notes"] if n.startswith("skip [AP-02]")]) == 1,
           "the graphics fix reports itself already healthy rather than silently "
           "doing nothing")
+    calm = [c for doc in (healthy, document) for c in doc["checks"]
+            if c["status"] not in ("Warn", "Fail")]
+    check(by_id(healthy["checks"], "PF-11")["status"] == "Info"
+          and not [c["id"] for c in calm
+                   if "--apply" in c["fix"] + c["result"]]
+          and "--apply" not in "\n".join(render(healthy, verbose=True))
+          and "--apply" not in render_html(healthy),
+          "no Pass, Info or Skipped record, the one-adapter PF-11 among them, "
+          "says to run --apply, and the healthy report never offers it  "
+          "<-- pinned defect")
+    check([n for n in healthy["notes"] if n.startswith("skip [AP-02]")
+           and "for information" in n and "not determined" not in n],
+          "and the gate calls a measured Info PF-11 informational, not "
+          "undetermined  <-- pinned defect")
 
     # ------------------------------------------------------- end to end, bare
     bare = run(fake_bare(), opts_with())
@@ -22265,6 +22494,12 @@ def _self_test_body():
     check(live.getenv("PATH"), "an environment variable that exists is read")
     check(live.getenv("PROSTALL_NOTHING_SETS_THIS") is None,
           "and one that does not is None, not an empty string")
+    live_floor = live.processor_floor()
+    check(len(live_floor) == 2
+          and all([v is None or 0 <= v <= 100 for v in live_floor])
+          and (os.name == "nt" or live_floor == (None, None)),
+          "the real processor floor reader answers two percentages or "
+          "unread, and off Windows it answers unread, never a guess")
     check(live.registry_readable() is (os.name == "nt"),
           "the registry is readable exactly on Windows, and the checks that "
           "depend on it are told so rather than guessing from a None")
@@ -22339,6 +22574,7 @@ def _self_test_body():
         # P11: a tree deeper than 260 characters, for real. Windows only,
         # because the limit and the prefix exist only there.
         if os.name == "nt":
+            long_start = tally()
             long_root = tempfile.mkdtemp(prefix="prostall-long-")
             try:
                 leaf = long_root
@@ -22373,9 +22609,9 @@ def _self_test_body():
                       "the prefix")
             finally:
                 shutil.rmtree(to_long_path(long_root), ignore_errors=True)
+            ran(long_start, 7, "the long-path block")
         else:
-            check(True, "the long-path walk is Windows only, so it is skipped "
-                        "on this system")
+            skip(7, "the long-path walk is Windows only")
 
         live.rename(sub, sub + "-aside")
         check(live.isdir(sub + "-aside") and not live.isdir(sub),
@@ -22737,6 +22973,8 @@ def _self_test_body():
     else:
         check(nic_states == [None, None],
               "off Windows the DL-04 script is not run")
+        skip(1, "the DL-04 script is read on Windows only, so its second "
+                "case has no counterpart here")
     check(live.events("Prostall-No-Such/Log", "*", 1)[1],
           "a log that does not exist is an error, not an empty timeline  "
           "<-- pinned defect")
@@ -23143,9 +23381,11 @@ def _self_test_body():
     six_open = (six is not None
                 and live.tcp("::1", six.getsockname()[1], 2000)[0])
     six is None or six.close()
-    check(six is None or six_open is True,
-          "an IPv6 literal is probed where this host has an IPv6 loopback, "
-          "and the check is vacuous where it has none")
+    if six is None:
+        skip(1, "this host has no IPv6 loopback to probe")
+    else:
+        check(six_open is True,
+              "an IPv6 literal is probed on this host's IPv6 loopback")
 
     # Each address gets its own deadline, and a socket that cannot be made is
     # one address failing.
@@ -23608,18 +23848,18 @@ def _self_test_body():
           "a PowerShell that cannot start answers (None, nothing), not a "
           "traceback")
     ready = sys.platform == "win32" and child_says("'x'") == (0, "x")
-    clm = (child_says("$ExecutionContext.SessionState.LanguageMode = "
-                      "'ConstrainedLanguage'; " + pre + "'read'")
-           if ready else (0, "read"))
-    full = (child_says(pre + "[Console]::OutputEncoding.CodePage")
-            if ready else (0, "65001"))
-    check(clm == (0, "read"),
-          "under a real Constrained Language Mode session the preamble no "
-          "longer fails every read  <-- pinned defect (vacuous where "
-          "PowerShell is absent or will not start)")
-    check(full == (0, "65001"),
-          "and in Full Language it still sets UTF-8 output (vacuous where "
-          "PowerShell is absent)")
+    if ready:
+        clm = child_says("$ExecutionContext.SessionState.LanguageMode = "
+                         "'ConstrainedLanguage'; " + pre + "'read'")
+        full = child_says(pre + "[Console]::OutputEncoding.CodePage")
+        check(clm == (0, "read"),
+              "under a real Constrained Language Mode session the preamble "
+              "no longer fails every read  <-- pinned defect")
+        check(full == (0, "65001"),
+              "and in Full Language it still sets UTF-8 output")
+    else:
+        skip(2, "the PowerShell preamble runs only where Windows PowerShell "
+                "starts")
 
     unknown = decide_pro_running(None)
     check(unknown["status"] == "Info" and unknown["measured"] is False
@@ -25394,11 +25634,14 @@ def _self_test_body():
           "where PowerShell is not read")
 
     lines, code = summarize(3, ["it broke"])
-    check(code == 1 and lines == ["4 assertions, 1 failed",
+    check(code == 1 and lines == ["4 assertions, 1 failed, 0 skipped",
                                   "  FAILED: it broke"],
           "a failing self-test says how many failed, names each, and exits 1")
-    check(summarize(2, []) == (["2 assertions, 0 failed"], 0),
+    check(summarize(2, []) == (["2 assertions, 0 failed, 0 skipped"], 0),
           "and a clean one exits 0")
+    check(summarize(2, [], 5) == (["2 assertions, 0 failed, 5 skipped"], 0),
+          "and the skipped cases are reported apart, never counted as "
+          "passes: a skip used to print PASS or nothing  <-- pinned defect")
     imported = runpy.run_path(os.path.abspath(__file__),
                               run_name="prostall_imported")
     check(callable(imported["main"]),
@@ -26035,10 +26278,11 @@ def _self_test_body():
     # asserted on a host with no powershell.exe, and the skip is printed.
     ps_exe = shutil.which("powershell") if os.name == "nt" else None
     if not ps_exe:
-        print("SKIP  the generated PowerShell is parsed and run only where "
-              "powershell.exe is found")
+        skip(9, "the generated PowerShell is parsed and run only where "
+                "powershell.exe is found")
     else:
         import subprocess
+        ps_start = tally()
         box = tempfile.mkdtemp(prefix="prostall-ps-")
         try:
             names = []
@@ -26065,8 +26309,8 @@ def _self_test_body():
                       "PowerShell%s" % ("" if parsed_all else ": " +
                       parse.stdout.strip().replace("\n", " | ")))
             else:
-                print("SKIP  PowerShell here cannot call the parser (%s)"
-                      % (parse.stdout.strip() or "no output"))
+                skip(1, "PowerShell here cannot call the parser (%s)"
+                        % (parse.stdout.strip() or "no output"))
             for name in ("plain", "o'brien", u"bob\u2019s [x]"):
                 cache = os.path.join(box, name, "Local Caches")
                 os.makedirs(os.path.join(cache, "map"))
@@ -26141,6 +26385,7 @@ def _self_test_body():
                   "<-- pinned defect")
         finally:
             shutil.rmtree(box, ignore_errors=True)
+        ran(ps_start, 9, "the PowerShell script block")
 
     # ------------------------------ Pro 3.8 settings: names and sources
     print("-" * 70)
@@ -26547,6 +26792,12 @@ def _self_test_body():
     check(odbc()["status"] == "Pass",
           "Windows' own \"SQL Server\" driver beside a supported one is not "
           "a second version  <-- pinned defect")
+    check("cannot be removed, so it is not counted" in odbc()["expected"]
+          and "SQL Server (built into Windows, not counted)"
+          in _join(odbc()["observed"]),
+          "and its Expected text and evidence say why the built-in driver "
+          "is not counted: the Expected text used to say no older driver "
+          "should be there while the row passed with it  <-- pinned defect")
     check(odbc()["fix"] == NO_ACTION,
           "and a pass has no fix advice, where it used to say to turn ODBC "
           "tracing off while tracing was off  <-- pinned defect")
@@ -28395,16 +28646,20 @@ def _self_test_body():
 
     launcher_dir = os.path.dirname(os.path.abspath(__file__))
     launcher = os.path.join(launcher_dir, "prostall.bat")
-    launcher_checks(launcher)
+    if not launcher_checks(launcher):
+        skip(4, "prostall.bat is not beside this copy of prostall.py")
     check(launcher_checks(os.path.join(launcher_dir, "no-such-launcher.bat"))
           is False,
           "a missing launcher is skipped, not failed, so the script still "
           "self-tests when it is copied somewhere on its own")
 
-    if os.name == "nt" and os.path.isfile(launcher):
+    if not (os.name == "nt" and os.path.isfile(launcher)):
+        skip(31, "the launcher runs only on Windows, beside prostall.bat")
+    else:
         # Run a copy of the real launcher beside a stand-in prostall.py that
         # only prints and exits with the code it is told to. The launcher is
         # byte for byte the shipped one; nothing is diagnosed or written.
+        bat_start = tally()
         bat_dir = tempfile.mkdtemp(prefix="prostall bat ")
         try:
             shutil.copy(launcher, os.path.join(bat_dir, "prostall.bat"))
@@ -28572,8 +28827,12 @@ def _self_test_body():
                       "a 32-bit cmd.exe finds Pro's Python through the 64-bit "
                       "registry view, with nothing on the PATH  <-- pinned "
                       "defect")
+            else:
+                skip(1, "no 64-bit Pro or no 32-bit cmd.exe here, so the "
+                        "launcher is not run from a 32-bit cmd.exe")
         finally:
             shutil.rmtree(bat_dir, ignore_errors=True)
+        ran(bat_start, 31, "the launcher block")
 
     # ----------------------------------- reads and renders the main run skips
     print("-" * 70)
@@ -29803,7 +30062,9 @@ def _self_test_body():
     # ---------------------------------------------- the README names the tool
     readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "README.md")
-    if os.path.isfile(readme_path):
+    if not os.path.isfile(readme_path):
+        skip(3, "README.md is not beside this copy of prostall.py")
+    else:
         handle = open(readme_path, "rb")
         try:
             readme = handle.read().decode("utf-8")
@@ -29859,6 +30120,27 @@ def _self_test_body():
     check(probe_passed == kept_passed, "not one of those four counted as a pass")
     check(buffer.getvalue().count("FAIL  ") == 4,
           "and every one of them printed a line the operator can see")
+    kept_passed, kept_failed = passed[0], list(failed)
+    kept_skipped = skip_count[0]
+    buffer = io.StringIO()
+    sys.stdout = buffer
+    try:
+        skip(2, "a planted skip")
+        start = tally()
+        check(True, "a planted block case")
+        ran(start, 3, "a planted block that ran one case short")
+    finally:
+        sys.stdout = real_stdout
+    probe = (passed[0] - kept_passed, len(failed) - len(kept_failed),
+             skip_count[0] - kept_skipped)
+    passed[0], failed[:] = kept_passed, kept_failed
+    skip_count[0] = kept_skipped
+    check(probe == (1, 1, 2)
+          and buffer.getvalue().startswith(
+              "SKIP  a planted skip (2 case(s) not run)\n"),
+          "a skip prints one SKIP line with its reason and counts its cases "
+          "as skipped, never as passes, and a host-only block that ran fewer "
+          "cases than its SKIP line stands for fails  <-- pinned defect")
 
     # ----------------------------------------------- the configuration block
     print("-" * 70)
@@ -29909,7 +30191,7 @@ def _self_test_body():
         globals()["CHECKS_ENABLED"] = real_checks
 
     print("-" * 70)
-    lines, code = summarize(passed[0], failed)
+    lines, code = summarize(passed[0], failed, skip_count[0])
     for line in lines:
         print(line)
     return code

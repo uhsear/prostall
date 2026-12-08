@@ -195,7 +195,7 @@ PASS  a false check, a missing exception, a wrong exception and an accepted argu
 PASS  not one of those four counted as a pass
 PASS  and every one of them printed a line the operator can see
 ----------------------------------------------------------------------
-NNN assertions, 0 failed
+NNN assertions, 0 failed, 0 skipped
 ```
 
 That output is shortened. The last line gives the real count. The count grows with every check
@@ -227,11 +227,16 @@ exercises the reading layer itself against a real temporary directory and a real
 and runs the whole tool once, read-only, on the machine you run it on. That run is captured, not
 printed.
 
-The same assertions pass on Windows (Python 3.13) and on Linux (Python 3.12), with identical
-labels. That matters more than it sounds: the path logic answers questions about Windows paths,
-and two of the bugs it pins are cases where the standard library answers for the host instead of
-for the path. The reads that only exist on Windows are run twice, once with the platform switched
-off, so each host walks the branch the other one takes and the count stays equal.
+The same assertions pass on Windows (Python 3.13) and on Linux (Python 3.9 and 3.12), with
+identical labels. That matters more than it sounds: the path logic answers questions about Windows
+paths, and two of the bugs it pins are cases where the standard library answers for the host
+instead of for the path. Most reads that only exist on Windows are run twice, once with the
+platform switched off, so each host walks the branch the other one takes. Some cases need a real
+Windows: the long-path walk, the generated PowerShell, and the launcher. On another host each such
+block prints one `SKIP` line with its reason and the number of cases it stands for. The last line
+counts the skipped cases apart, so the assertions plus the skipped cases are the same on every
+host. On Windows each of those blocks also asserts that it ran exactly the number its `SKIP` line
+states.
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
 for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement`,
@@ -419,8 +424,8 @@ silent edit loss outranks every performance finding.
 | PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. It also reads Pro's scheduled indexing task (state and last result), the indexed paths in `IndexingConfig.cfg`, and the indexing server's memory. These add notes and never a verdict; anything that could not be read says "not read". The task's name carries your account, so it is never read or printed. |
 | PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (counted the PF-59 way, so software, virtual and emulated display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory, the system commit charge against the commit limit, the page file setting, and the low virtual memory events DL-13 found. |
-| PF-13 | Free space (32 GB and 10%) on every volume Pro writes to: the system drive, the install, the cache, TEMP, the conda environments and any local project. A volume that cannot be read is named, never passed. |
-| PF-15 | The active power plan, judged by its processor class (power saver, balanced or high performance) and not by its name. A Modern Standby PC, a laptop and a virtual machine get `Info`. |
+| PF-13 | Free space (32 GB and 10%) on every volume Pro writes to: the system drive, the install, the cache, TEMP, the conda environments and any local or OneDrive-synced project. A volume that cannot be read is named, never passed. |
+| PF-15 | The active power plan. A high performance plan passes by its processor class, not its name. Any other plan on a desktop is judged by its settings on mains power: the minimum processor state and the core parking floor. If either cannot be read and the other shows no slowdown, the result is `Info`, not measured. A Modern Standby PC, a laptop and a virtual machine get `Info`. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`, graded only while Defender is the active scanner. In passive, EDR block, not running or not installed it is `Info` and names the product Windows Security Center shows as on. Other antivirus products beside a working Defender are named and never change the verdict. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. The connect is direct: it does not use the Windows proxy or PAC script that PF-35 reports. |
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. A project on a share that PF-03 found not answering is not opened. |
@@ -495,7 +500,7 @@ recovery lead for the lost work into the performance section and out of the act-
   effect on Pro's own GDAL is UNCONFIRMED, so the text names pyproj, rasterio and GDAL tools run
   with Pro's or a cloned Python. `SSL_CERT_FILE` is never said to replace the certificate store.
 - **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a
-  second installed version. With no supported driver, the check is `Info` unless a host was given
+  second installed version. It cannot be removed, and the Expected text and the evidence say so. With no supported driver, the check is `Info` unless a host was given
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** The lookup is skipped without `--sde-server`, so no lookup is made
   unasked. The 200 ms allowance is this tool's. The DNS suffix search list is read from the
@@ -839,8 +844,8 @@ prints the evidence for those too.
 == RISKS TO SAVED EDITS =======================================================
 
 PROBLEM      Where projects are stored  [DL-05]
-             1 of 1 recent project(s) are stored on a network drive or in
-             OneDrive, not on this computer.
+             1 of 1 recent project(s) are stored in a OneDrive-synced
+             folder, which is on this computer but synced over the network.
              Why it matters: Pro reads and writes many small files while you
              work. Over a network or a sync folder this makes projects slow to
              open, causes freezes, and a save that times out can lose edits.
