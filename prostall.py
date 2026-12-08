@@ -196,8 +196,11 @@ CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
 CACHE_STALE_RATIO = 0.8
+# One old file of one is no pattern, so a handful of cache files never trips it.
+CACHE_STALE_MIN_FILES = 10
 CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
+PROTEMP_SCAN_LIMIT = 4000
 INDEX_MANY_CONNECTIONS = 10
 
 # DL-07 stats this many entries under the project folders, geodatabase
@@ -1481,13 +1484,15 @@ def cache_triggers(total_bytes, files, cache_files, stale_files):
     on a folder Pro keeps well under fifty files: fourteen files, of which all
     fourteen were orphaned caches two years old, reported Pass - exactly the
     state the check's own Expected text calls the failure. It is proportional
-    now. An age backstop on the single oldest file was removed: any folder
-    older than three months holds one old file, so it fired on nearly every
-    machine and printed "mostly old files (0%)".
+    now, and needs CACHE_STALE_MIN_FILES cache files, so one old file of one
+    is not "mostly old". An age backstop on the single oldest file was
+    removed: any folder older than three months holds one old file, so it
+    fired on nearly every machine and printed "mostly old files (0%)".
     """
     big = (total_bytes >= CACHE_BIG_BYTES or files >= CACHE_BIG_FILES)
     ratio = (float(stale_files) / float(cache_files)) if cache_files else 0.0
-    stale = stale_files > 0 and ratio >= CACHE_STALE_RATIO
+    stale = (cache_files >= CACHE_STALE_MIN_FILES
+             and ratio >= CACHE_STALE_RATIO)
     return big, stale, ratio
 
 
@@ -3310,8 +3315,8 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
             why.append("is large (%s in %d files)"
                        % (format_bytes(total_bytes), files))
         if stale:
-            why.append("is mostly old cache files Pro no longer uses (%d of "
-                       "%d, %.0f%%, are older than %d days)"
+            why.append("is mostly old cache files (%d of %d, %.0f%%, are "
+                       "older than %d days)"
                        % (stale_files, cache_files, ratio * 100.0,
                           CACHE_STALE_DAYS))
         parts.append("The local cache %s." % " and ".join(why))
@@ -17628,6 +17633,12 @@ def _self_test_body():
           "kinds is stale: the ratio counts cache files on both sides, where "
           "it had divided by every file and read ten percent  "
           "<-- pinned defect")
+    check(cache_triggers(0, 1, 1, 1)[1] is False
+          and cache_triggers(0, 9, 9, 9)[1] is False
+          and cache_triggers(0, 10, 10, 10)[1] is True
+          and decide_caches("C:/c", True, 1000, 3, "2020-01-01",
+                            cache_files=1, stale_files=1)["status"] != "Warn",
+          "pf-06 ignores a single old cache file  <-- pinned defect")
     check(cache_triggers(0, 100, 0, 0)[1] is False,
           "a folder with no cache files in it is not stale")
     check(cache_triggers(2 * 1024 ** 3, 1, 1, 0)[0] is True,
