@@ -30491,6 +30491,7 @@ def _self_test_body():
             batch = handle.read().decode("ascii")
         finally:
             handle.close()
+        start = tally()
         check("\n" not in batch.replace("\r\n", ""),
               "prostall.bat has Windows line endings throughout, which cmd.exe "
               "needs to find its labels  <-- pinned defect")
@@ -30510,12 +30511,13 @@ def _self_test_body():
               "every registry lookup and the Program Files fallback use the "
               "64-bit view, so a 32-bit cmd.exe still finds Pro's Python  "
               "<-- pinned defect")
+        ran(start, 6, "the launcher file block")
         return True
 
     launcher_dir = os.path.dirname(os.path.abspath(__file__))
     launcher = os.path.join(launcher_dir, "prostall.bat")
     if not launcher_checks(launcher):
-        skip(4, "prostall.bat is not beside this copy of prostall.py")
+        skip(6, "prostall.bat is not beside this copy of prostall.py")
     check(launcher_checks(os.path.join(launcher_dir, "no-such-launcher.bat"))
           is False,
           "a missing launcher is skipped, not failed, so the script still "
@@ -31093,20 +31095,27 @@ def _self_test_body():
           and "no .NET install folder" in no_root["result"],
           "with no .NET folder to look in the result is unmeasured, not a "
           "Fail")
-    for roll, shared_versions, want in (
-            ("Major", ["11.0.1"], "Pass"), ("Disable", ["10.0.15"], "Fail"),
-            ("Disable", ["10.0.0"], "Pass"), ("LatestPatch", ["10.1.0"], "Fail"),
-            ("LatestPatch", ["10.0.5"], "Pass"), ("Minor", ["11.0.1"], "Fail")):
+    for roll, shared_versions, need, want in (
+            ("Major", ["11.0.1"], "10.0.0", "Pass"),
+            ("Major", ["9.0.1"], "10.0.0", "Fail"),
+            ("Disable", ["10.0.15"], "10.0.0", "Fail"),
+            ("Disable", ["10.0.0"], "10.0.0", "Pass"),
+            ("LatestPatch", ["10.1.0"], "10.0.0", "Fail"),
+            ("LatestPatch", ["10.0.5"], "10.0.0", "Pass"),
+            ("LatestPatch", ["10.0.0"], "10.0.5", "Fail"),
+            ("Minor", ["11.0.1"], "10.0.0", "Fail")):
         got = dotnet(shared={netcore: shared_versions,
                              desktop: shared_versions},
                      text=runtimeconfig_json(
-                         ("Microsoft.NETCore.App", "10.0.0"),
-                         ("Microsoft.WindowsDesktop.App", "10.0.0"),
+                         ("Microsoft.NETCore.App", need),
+                         ("Microsoft.WindowsDesktop.App", need),
                          rollForward=roll))
         check(got["status"] == want and "roll-forward rule = %s" % roll
               in got["observed"],
-              "rollForward %s with %s installed gives %s"
-              % (roll, shared_versions[0], want))
+              "rollForward %s with %s installed and %s requested gives %s%s"
+              % (roll, shared_versions[0], need, want,
+                 "  <-- pinned defect" if dotnet_version(shared_versions[0])
+                 < dotnet_version(need) else ""))
     check("not a known value" in dotnet(text=runtimeconfig_json(
               ("Microsoft.NETCore.App", "10.0.0"), rollForward="Sideways"))
           ["observed"],
@@ -31943,8 +31952,9 @@ def _self_test_body():
     readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "README.md")
     if not os.path.isfile(readme_path):
-        skip(3, "README.md is not beside this copy of prostall.py")
+        skip(5, "README.md is not beside this copy of prostall.py")
     else:
+        readme_start = tally()
         handle = open(readme_path, "rb")
         try:
             readme = handle.read().decode("utf-8")
@@ -31983,6 +31993,7 @@ def _self_test_body():
               "the README bounds a TCP connect at four times --timeout in the "
               "intro, the --timeout row and the DL-10 row, and says PF-57 "
               "looks up only the portal host again  <-- pinned defect")
+        ran(readme_start, 5, "the README block")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
