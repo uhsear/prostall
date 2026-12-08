@@ -364,7 +364,7 @@ silent edit loss outranks every performance finding.
 |---|---|
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
-| PF-04 | The installed release and build. |
+| PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
 | PF-05 | The display settings, read only. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
