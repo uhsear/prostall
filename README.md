@@ -197,8 +197,8 @@ PASS  and every one of them printed a line the operator can see
 
 ## Requirements
 
-Python 3.9 or newer. Standard library only: `argparse`, `collections`, `json`, `ntpath`, `os`,
-`re`, `socket`, `sys`, `time`, plus `winreg`, `ctypes`, `subprocess`, `shutil` and `zipfile`
+Python 3.9 or newer. Standard library only: `argparse`, `collections`, `csv`, `json`, `ntpath`,
+`os`, `re`, `socket`, `struct`, `sys`, `time`, plus `winreg`, `ctypes`, `subprocess`, `shutil` and `zipfile`
 imported inside the functions that need them, and `xml.etree`, `io`, `tempfile` for the parsers
 and the self-test.
 It runs on ArcGIS Pro's Python and on a plain `python3`. `arcpy` is not used and the `arcgis`
@@ -230,7 +230,8 @@ for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
 `Get-SmbClientConfiguration` (plus one read of PowerShell's language mode), `wevtutil qe` for the event logs and `tasklist` for the process list.
 It reads the power plan through the Windows power API (`powrprof`) and runs
 `powercfg /getactivescheme` only when that fails. It reads a project file with `zipfile` and never
-writes one.
+writes one. PF-45 and PF-46 also ask Windows directly through `ctypes`, for the power state, the
+priority of each Pro process and the processor's features, and change nothing.
 
 ## The existing alternatives
 
@@ -337,7 +338,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-four checks. The fourteen that bear on lost edits run first and print first, because
+Thirty-six checks. The fourteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -382,6 +383,8 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-45 | Whether Windows is throttling Pro: Efficiency mode on a Pro process in this logon session, Battery saver, running on battery, and the Better Battery power mode. |
+| PF-46 | Windows build, installation type, processor and architecture against Pro's published requirements: Windows 11 or Windows Server 2019 and later, 4 logical processors, AVX and AVX2, x64. |
 | PF-51 | How many enabled filter drivers are registered in the antivirus altitude range (320000 to 329999). Two or more is `Info`, never a verdict: registered is not loaded, and a slowdown from two is unconfirmed. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
@@ -404,6 +407,20 @@ recovery lead for the lost work into the performance section and out of the act-
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
+- **PF-45, Efficiency mode.** Pro's priority class decides: idle priority is what Efficiency mode
+  sets. The EcoQoS bit is read too and also warns when set, but Microsoft documents that read as
+  unsupported, so a failed read says nothing and never clears a process. Only Pro processes in this logon
+  session are read. A Pro process that cannot be opened makes the check `Info`, never `Pass`. With
+  Pro closed the power settings alone decide, and the result says the process state was not
+  measured. The power mode is read from registry value names Microsoft does not document, so an
+  absent value is the default mode and not an error. `PowerThrottlingOff` is shown and not graded.
+- **PF-46, Windows and processor.** The Windows 10 warning applies from Pro 3.8, the release whose
+  system requirements page was read, and only to client builds below 22000: Windows Server 2019
+  and 2022 are older than that and are listed. When the Pro release is unknown or older than 3.8,
+  the Windows list is not applied, and a Pass says so instead of claiming the build meets it. AVX and AVX2 are trusted only from build 14393,
+  because an older system answers 0 for a feature it does not know. The 4 logical processor floor
+  is this tool's reading of Esri's "2 cores with SMT". A hypervisor can hide AVX from a virtual
+  machine. An unread core count is shown as unread and is not guessed from the logical count.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated `Get-NetAdapterPowerManagement` often answers nothing, and did

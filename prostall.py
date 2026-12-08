@@ -39,6 +39,7 @@ from __future__ import print_function
 
 import argparse
 import collections
+import csv
 import decimal
 import json
 import ntpath
@@ -96,6 +97,8 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-45": True,   # Efficiency mode, battery saver and power mode
+    "PF-46": True,   # Windows, processor and architecture
     "PF-51": True,   # Antivirus filter drivers registered
 }
 
@@ -327,6 +330,32 @@ NIC_POWER_SCRIPT = (
 VIRTUAL_MACHINE = re.compile(
     r"\b(?:vmware|virtual|qemu|kvm|bochs|innotek|parallels|openstack|xen\b"
     r"|google compute engine|amazon ec2)", re.IGNORECASE)
+
+# PF-45. The Windows 11 power mode slider is stored as an "overlay" GUID beside
+# the plan. 961cc777 is Better Battery (Best power efficiency in Windows 11);
+# a missing or all-zero value means the default, Better Performance (381b4222).
+# The value names are UNCONFIRMED: Microsoft documents the GUIDs, not where
+# Windows stores the choice, so they are read here and said to be undocumented.
+POWER_OVERLAY_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes"
+POWER_THROTTLING_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling"
+OVERLAY_BETTER_BATTERY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+IDLE_PRIORITY_CLASS = 0x40          # what Efficiency mode sets
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+
+# PF-46. Pro 3.8's published floor: Windows 11, or Windows Server 2019 and
+# later with Desktop Experience. 4 logical processors is this tool's reading of
+# Esri's "2 cores with SMT". AVX and AVX2 are read only on builds new enough
+# to know the constants; 14393 (Windows 10 1607) is UNCONFIRMED as the minimum.
+PRO_OS_RELEASE = (3, 8)
+MIN_CLIENT_BUILD = 22000
+MIN_SERVER_BUILD = 17763
+MIN_LOGICAL_CPUS = 4
+MIN_PHYSICAL_CORES = 4
+MIN_AVX_BUILD = 14393
+MACHINE_ARM64 = 0xAA64
+MACHINE_AMD64 = 0x8664
+WINDOWS_NT_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
 GPU_PREFERENCE_KEY = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences"
 GPU_PREFERENCE_WANTED = "GpuPreference=2;"
 PRO_REG_KEY = r"HKLM\SOFTWARE\ESRI\ArcGISPro"
@@ -2203,6 +2232,246 @@ def decide_power_plan(guid, name, personality=None, aoac=None, batteries=None,
             "machine-wide setting, so prostall does not change it.")
 
 
+def _overlay_guid(value):
+    """A stored power-mode value as a bare lowercase GUID, or None when unset.
+
+    Missing and all-zero both mean the default mode, which is not an error:
+    a desktop or a Server SKU may have no overlay values at all.
+    """
+    text = ("%s" % (value or "")).strip().strip("{}").lower()
+    if not text.strip("0-"):
+        return None
+    return text
+
+
+def decide_power_efficiency(status, ac_overlay, dc_overlay, throttling_off,
+                            procs):
+    """PF-45. Efficiency mode, battery saver and the power mode slider.
+
+    PF-15 reads the plan only. Windows 11 also throttles a program through the
+    power mode overlay, battery saver and per-process EcoQoS (Efficiency mode
+    in Task Manager), whatever the plan is.
+
+    status: (ACLineStatus, SystemStatusFlag) or None. ac_overlay and
+    dc_overlay: the stored power-mode GUIDs, or None. throttling_off: the
+    PowerThrottlingOff value, observed and not graded. procs: None when the
+    process list could not be read, else [(pid, priority_class, ecoqos)] for
+    ArcGISPro.exe in this session, with priority_class None for a process
+    whose state was not read. The priority class decides: reading the EcoQoS
+    bit is documented as unsupported, so a failed read says nothing.
+    """
+    title = "Efficiency mode, battery saver and power mode"
+    warns = []
+    infos = []
+    seen = []
+    ac = flag = None
+    if status is not None:
+        ac, flag = status
+        if ac == 0:
+            seen.append("Mains power: no, running on battery")
+            infos.append("The computer is running on battery, where Windows "
+                         "slows the processor to save power.")
+        elif ac == 1:
+            seen.append("Mains power: yes")
+        else:
+            seen.append("Mains power: Windows cannot tell (ACLineStatus %s)"
+                        % ac)
+            infos.append("Windows cannot say whether the computer is on "
+                         "mains power.")
+        seen.append("Battery saver: %s" % ("on" if flag == 1 else "off"))
+        if flag == 1:
+            warns.append("Battery saver is on, so Windows limits the "
+                         "processor and background work.")
+        stored = dc_overlay if ac == 0 else ac_overlay
+        which = "battery" if ac == 0 else "mains"
+        guid = _overlay_guid(stored)
+        seen.append("Power mode (%s value, an undocumented registry name): %s"
+                    % (which, guid or "not set, so Better Performance"))
+        if guid == OVERLAY_BETTER_BATTERY:
+            infos.append("The power mode is set to Better Battery (Best power "
+                         "efficiency), which favours battery life over speed.")
+        if ac not in (0, 1):
+            seen.append("The mains value was used because the power source "
+                        "is unknown")
+    if throttling_off is not None:
+        seen.append("PowerThrottlingOff = %s (observed only: whether it also "
+                    "overrides Efficiency mode on one program is UNCONFIRMED)"
+                    % throttling_off)
+    in_session = procs or []
+    unread = [p for p in in_session if p[1] is None and p[2] is None]
+    for pid, priority, ecoqos in in_session:
+        if priority is None and ecoqos is None:
+            seen.append("ArcGISPro.exe PID %s: state not read (access "
+                        "denied or the process ended)" % pid)
+            continue
+        label = ("priority 0x%X" % priority) if priority is not None else \
+            "priority not read"
+        seen.append("ArcGISPro.exe PID %s: %s, EcoQoS %s"
+                    % (pid, label,
+                       "unknown" if ecoqos is None else
+                       ("on" if ecoqos else "off")))
+        if priority == IDLE_PRIORITY_CLASS or ecoqos is True:
+            warns.append("ArcGISPro.exe (PID %s) is in Efficiency mode, so "
+                         "Windows gives it less processor time." % pid)
+        elif priority == BELOW_NORMAL_PRIORITY_CLASS:
+            infos.append("ArcGISPro.exe (PID %s) runs at below-normal "
+                         "priority." % pid)
+    if procs is None:
+        process_note = ("Pro process state not measured: the process list "
+                        "could not be listed")
+    elif not procs:
+        process_note = ("Pro process state not measured: ArcGISPro.exe is "
+                        "not running in this session")
+    else:
+        process_note = None
+    if process_note:
+        seen.append(process_note)
+    gap = procs is None or bool(unread)
+    measured = status is not None and not gap
+    if warns:
+        outcome, result = "Warn", " ".join(warns)
+    elif status is None:
+        outcome = "Info"
+        result = ("Could not check: the power state could not be read on "
+                  "this platform.")
+    elif gap:
+        outcome = "Info"
+        result = ("Could not check Pro's own state: %s."
+                  % ("the process list could not be listed" if procs is None
+                     else "ArcGISPro.exe could not be opened"))
+    elif infos:
+        outcome, result = "Info", " ".join(infos)
+    else:
+        outcome = "Pass"
+        result = ("Battery saver, the power mode and the power source are not slowing Pro down.%s"
+                  % ((" " + process_note[0].upper() + process_note[1:] + ".")
+                     if process_note else ""))
+    return dict(
+        cid="PF-45", category="System", status=outcome, title=title,
+        measured=outcome == "Warn" or measured, result=result,
+        observed=seen or "No power state was read, so no verdict is given.",
+        expected="Mains power, Battery saver off, a power mode other than "
+                 "Better Battery, and Pro not in Efficiency mode.",
+        impact="" if outcome == "Pass" else
+               "An Esri Community idea reports that Windows 11 Efficiency "
+               "mode degrades Pro performance. Battery saver and the power "
+               "mode slow the processor the same way, whatever the power "
+               "plan is.",
+        fix="" if outcome == "Pass" else
+            "In Task Manager > Processes, right-click ArcGIS Pro and turn "
+            "off Efficiency mode. For Battery saver and the power mode, use "
+            "Settings > System > Power & battery. prostall does not change "
+            "them.")
+
+
+def decide_platform(build, installation_type, pro_release, cpu):
+    """PF-46. Windows, processor and architecture against Pro's requirements.
+
+    build: Windows build number or None. installation_type: Client, Server,
+    Server Core, Nano Server, or None. pro_release: the installed Pro release
+    or None. cpu: dict with logical, physical, avx, avx2 and native (each None
+    when not read), or None. The OS list applies only from Pro 3.8, because
+    that is the page that was read. Every check below is a number or an enum
+    name, never Windows text.
+    """
+    title = "Windows, processor and architecture"
+    cpu = cpu or {}
+    logical = cpu.get("logical")
+    physical = cpu.get("physical")
+    native = cpu.get("native")
+    trust_avx = build is not None and build >= MIN_AVX_BUILD
+    avx = cpu.get("avx") if trust_avx else None
+    avx2 = cpu.get("avx2") if trust_avx else None
+    release = major_minor(pro_release)
+    pro_tuple = tuple([int(n) for n in release.split(".")]) if release else None
+    warns = []
+    infos = []
+    seen = ["Windows build = %s" % (build if build is not None else "<not read>"),
+            "InstallationType = %s" % (installation_type or "<not read>"),
+            "Pro release = %s" % (release or "<unknown>"),
+            "Logical processors = %s"
+            % (logical if logical is not None else "<not read>"),
+            "Physical cores = %s"
+            % (physical if physical is not None else "<not read>"),
+            "AVX = %s, AVX2 = %s"
+            % tuple([("<not read>" if v is None else ("yes" if v else "no"))
+                     for v in (avx, avx2)]),
+            "Native architecture = %s"
+            % (("0x%X" % native) if native is not None else "<not read>")]
+    os_listed = pro_tuple is not None and pro_tuple >= PRO_OS_RELEASE
+    if os_listed and build is not None:
+        if installation_type == "Client" and build < MIN_CLIENT_BUILD:
+            warns.append("Windows build %s is Windows 10, which Pro %s does "
+                         "not list. Pro needs Windows 11." % (build, release))
+        elif installation_type != "Client" and build < MIN_SERVER_BUILD:
+            warns.append("Windows build %s is older than Windows Server 2019, "
+                         "which Pro %s needs." % (build, release))
+    if installation_type in ("Server Core", "Nano Server"):
+        warns.append("This is %s. Pro needs Windows Server with Desktop "
+                     "Experience." % installation_type)
+    if native == MACHINE_ARM64:
+        warns.append("This processor is ARM64. Pro is built for x64 only.")
+    if logical is not None and logical < MIN_LOGICAL_CPUS:
+        warns.append("Only %d logical processor(s), below the %d derived from "
+                     "Esri's minimum of 2 cores with SMT."
+                     % (logical, MIN_LOGICAL_CPUS))
+    if avx is False:
+        warns.append("The processor reports no AVX, which some geoprocessing "
+                     "tools need. Hypervisors can mask AVX from a virtual "
+                     "machine.")
+    if physical is not None and physical < MIN_PHYSICAL_CORES:
+        infos.append("%d physical core(s); Esri recommends %d or more."
+                     % (physical, MIN_PHYSICAL_CORES))
+    if avx2 is False:
+        infos.append("The processor reports no AVX2, which tool suggestions "
+                     "and semantic search need.")
+    gaps = [name for name, value in (("the Windows build", build),
+                                     ("the logical processor count", logical),
+                                     ("the architecture", native),
+                                     ("AVX", avx), ("AVX2", avx2))
+            if value is None]
+    if warns:
+        outcome, result = "Warn", " ".join(warns)
+    elif gaps:
+        outcome = "Info"
+        result = ("Could not check %s, so no verdict is given."
+                  % ", ".join(gaps))
+        if infos:
+            result += " " + " ".join(infos)
+    elif infos:
+        outcome, result = "Info", " ".join(infos)
+    else:
+        outcome = "Pass"
+        arch = ("an x64 processor"
+                if native == MACHINE_AMD64 else "this architecture")
+        if os_listed:
+            result = ("Windows build %s, %d logical processors and %s meet "
+                      "the published requirements." % (build, logical, arch))
+        else:
+            result = ("%d logical processors and %s meet the published "
+                      "requirements. The Windows build was not checked "
+                      "against the Windows list, because %s."
+                      % (logical, arch,
+                         "the Pro release is unknown" if pro_tuple is None
+                         else "that list was read for Pro %d.%d and later"
+                         % PRO_OS_RELEASE))
+            seen.append("The Windows list was not applied.")
+    return dict(
+        cid="PF-46", category="Hardware", status=outcome, title=title,
+        measured=outcome == "Warn" or not gaps, result=result, observed=seen,
+        expected="Windows 11 or Windows Server 2019 and later with Desktop "
+                 "Experience, an x64 processor with AVX and AVX2, at least "
+                 "%d logical processors and %d or more physical cores."
+                 % (MIN_LOGICAL_CPUS, MIN_PHYSICAL_CORES),
+        impact="" if outcome == "Pass" else
+               "Pro is built and tested for this platform. On anything else "
+               "it can be slow, unsupported, or missing tools.",
+        fix="" if outcome == "Pass" else
+            "Compare with Esri's ArcGIS Pro system requirements page. A "
+            "change to the operating system or the hardware is a decision "
+            "for IT, so prostall does not touch it.")
+
+
 def decide_roaming(roaming_configured, esri_bytes, esri_files):
     """PF-26. A roaming profile carrying the ESRI settings folder.
 
@@ -4075,6 +4344,41 @@ def power_capabilities_type():
     return Capabilities
 
 
+def parse_tasklist_pids(text, image):
+    """PIDs from `tasklist /FO CSV /NH` output, for one image name.
+
+    Reads columns, never words: the message tasklist prints when nothing
+    matches is localized, and a row is only a row when column 1 is the image
+    and column 2 is a number.
+    """
+    pids = []
+    for row in csv.reader(text.splitlines()):
+        if (len(row) >= 2 and row[0].lower() == image.lower()
+                and row[1].strip().isdigit()):
+            pids.append(int(row[1]))
+    return pids
+
+
+def count_core_records(buf):
+    """Core records in a GetLogicalProcessorInformationEx(RelationProcessorCore)
+    buffer, or None when the buffer is malformed or holds none.
+
+    Each record starts with Relationship and Size (two DWORDs), and Size is the
+    only safe way to reach the next one: the records are not a fixed length.
+    """
+    count = offset = 0
+    while offset < len(buf):
+        if offset + 8 > len(buf):
+            return None
+        relationship, size = struct.unpack_from("<II", buf, offset)
+        if size < 8 or offset + size > len(buf):
+            return None
+        if relationship == 0:
+            count += 1
+        offset += size
+    return count or None
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -4610,6 +4914,186 @@ class Env(object):
         """True on a hypervisor guest, False on hardware, None unreadable."""
         return is_virtual_machine(self.reg(BIOS_KEY, "SystemManufacturer"),
                                   self.reg(BIOS_KEY, "SystemProductName"))
+
+    def power_status(self):
+        """(ACLineStatus, SystemStatusFlag) from GetSystemPowerStatus, or None.
+
+        ACLineStatus is 0 battery, 1 mains, 255 unknown. SystemStatusFlag 1
+        means Battery saver is on (Windows 10 and later).
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+
+            class PowerStatus(ctypes.Structure):
+                _fields_ = [("ACLineStatus", ctypes.c_ubyte),
+                            ("BatteryFlag", ctypes.c_ubyte),
+                            ("BatteryLifePercent", ctypes.c_ubyte),
+                            ("SystemStatusFlag", ctypes.c_ubyte),
+                            ("BatteryLifeTime", ctypes.c_ulong),
+                            ("BatteryFullLifeTime", ctypes.c_ulong)]
+
+            status = PowerStatus()
+            if not ctypes.windll.kernel32.GetSystemPowerStatus(
+                    ctypes.byref(status)):
+                return None
+            return status.ACLineStatus, status.SystemStatusFlag
+        except Exception:
+            return None
+
+    def process_power(self, image):
+        """[(pid, priority_class, ecoqos)] for this image in this session.
+
+        None when the process list could not be read. A process whose state
+        could not be opened comes back as (pid, None, None), never as a normal
+        one. A process in another logon session is left out. ecoqos is None
+        when the read failed: Microsoft documents GetProcessInformation for
+        this as unsupported, so a failure says nothing about throttling.
+        """
+        if not self.windows:
+            return None
+        try:
+            import subprocess
+            out = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH", "/FI",
+                 "IMAGENAME eq %s" % image], stderr=subprocess.STDOUT)
+            pids = parse_tasklist_pids(out.decode("utf-8", "replace"), image)
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            kernel.OpenProcess.restype = ctypes.c_void_p   # a 64-bit handle
+            kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int,
+                                           ctypes.c_ulong]
+            kernel.GetPriorityClass.argtypes = [ctypes.c_void_p]
+            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel.ProcessIdToSessionId.argtypes = [
+                ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+            mine = ctypes.c_ulong()
+            if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(mine)):
+                return None
+            found = []
+            for pid in pids:
+                session = ctypes.c_ulong()
+                if not kernel.ProcessIdToSessionId(pid, ctypes.byref(session)):
+                    found.append((pid, None, None))
+                elif session.value == mine.value:
+                    found.append(self._process_state(kernel, ctypes, pid))
+            return found
+        except Exception:
+            return None
+
+    @staticmethod
+    def _process_state(kernel, ctypes, pid):
+        """(pid, priority_class, ecoqos) for one process, closing its handle."""
+        handle = kernel.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED
+        if not handle:
+            return pid, None, None
+        try:
+            priority = kernel.GetPriorityClass(handle) or None
+
+            class ThrottleState(ctypes.Structure):
+                _fields_ = [("Version", ctypes.c_ulong),
+                            ("ControlMask", ctypes.c_ulong),
+                            ("StateMask", ctypes.c_ulong)]
+
+            state = ThrottleState(1, 0, 0)
+            getter = getattr(kernel, "GetProcessInformation", None)
+            ecoqos = None
+            if getter is not None and getter(
+                    handle, 4, ctypes.byref(state), ctypes.sizeof(state)):
+                ecoqos = bool(state.ControlMask & 1 and state.StateMask & 1)
+            return pid, priority, ecoqos
+        finally:
+            kernel.CloseHandle(handle)
+
+    def windows_build(self):
+        """(build, ubr, installation_type, edition_id), or None.
+
+        Read from the 64-bit registry view. ProductName is never used: it
+        still says Windows 10 on Windows 11. build is an int; ubr is None when
+        absent.
+        """
+        try:
+            build = int(self.reg(WINDOWS_NT_KEY, "CurrentBuild"))
+        except (TypeError, ValueError):
+            return None
+        ubr = self.reg(WINDOWS_NT_KEY, "UBR")
+        return (build, ubr if isinstance(ubr, int) else None,
+                self.reg(WINDOWS_NT_KEY, "InstallationType"),
+                self.reg(WINDOWS_NT_KEY, "EditionID"))
+
+    def cpu_info(self):
+        """dict(logical, physical, avx, avx2, native), each None when unread.
+
+        None off Windows. avx and avx2 are the raw IsProcessorFeaturePresent
+        answers: a system that does not know the constant answers 0, so the
+        decision gates them on the build. native is the machine type of the
+        hardware (0x8664 x64, 0xAA64 ARM64), not of this Python.
+        """
+        if not self.windows:
+            return None
+        info = dict(logical=None, physical=None, avx=None, avx2=None,
+                    native=None)
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+        except Exception:
+            info["logical"] = os.cpu_count()
+            return info
+        try:
+            info["logical"] = int(kernel.GetActiveProcessorCount(0xFFFF)) or None
+        except Exception:
+            pass
+        info["logical"] = info["logical"] or os.cpu_count()
+        try:
+            info["physical"] = self._physical_cores(kernel, ctypes)
+        except Exception:
+            pass
+        try:
+            info["avx"] = bool(kernel.IsProcessorFeaturePresent(39))
+            info["avx2"] = bool(kernel.IsProcessorFeaturePresent(40))
+        except Exception:
+            pass
+        try:
+            info["native"] = self._native_machine(kernel, ctypes)
+        except Exception:
+            pass
+        return info
+
+    @staticmethod
+    def _physical_cores(kernel, ctypes):
+        """Physical core count from two calls: one to size, one to fill."""
+        kernel.GetLogicalProcessorInformationEx.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        size = ctypes.c_ulong(0)
+        kernel.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
+        if not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if not kernel.GetLogicalProcessorInformationEx(
+                0, buf, ctypes.byref(size)):
+            return None
+        return count_core_records(buf.raw[:size.value])
+
+    @staticmethod
+    def _native_machine(kernel, ctypes):
+        """The hardware's machine type. IsWow64Process2 reports ARM64 even
+        under x64 emulation; it needs Windows 10 1709, so older systems fall
+        back to GetNativeSystemInfo."""
+        probe = getattr(kernel, "IsWow64Process2", None)
+        if probe is not None:
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            probe.argtypes = [ctypes.c_void_p,
+                              ctypes.POINTER(ctypes.c_ushort),
+                              ctypes.POINTER(ctypes.c_ushort)]
+            process, native = ctypes.c_ushort(), ctypes.c_ushort()
+            if probe(kernel.GetCurrentProcess(), ctypes.byref(process),
+                     ctypes.byref(native)) and native.value:
+                return native.value
+        buf = ctypes.create_string_buffer(48)
+        kernel.GetNativeSystemInfo(buf)
+        return {9: MACHINE_AMD64, 12: MACHINE_ARM64}.get(
+            struct.unpack_from("<H", buf.raw)[0])
 
     def network_drives(self):
         """Drive letters that are network drives right now, such as ["Z:"].
@@ -5426,6 +5910,25 @@ def probe_power_plan(env, facts):
                              env.virtual_machine())
 
 
+def probe_power_efficiency(env, facts):
+    return decide_power_efficiency(
+        env.power_status(),
+        env.reg(POWER_OVERLAY_KEY, "ActiveOverlayAcPowerScheme"),
+        env.reg(POWER_OVERLAY_KEY, "ActiveOverlayDcPowerScheme"),
+        env.reg(POWER_THROTTLING_KEY, "PowerThrottlingOff"),
+        env.process_power("ArcGISPro.exe"))
+
+
+def probe_platform(env, facts):
+    # shortcut: until PF-04 publishes facts["pro_release"] from the exe, the
+    # registry release is used. It is only compared on major.minor.
+    release = (facts.get("pro_release")
+               or env.reg(PRO_REG_KEY, "RealVersion")
+               or env.reg(PRO_REG_KEY, "Version"))
+    build, _ubr, kind, _edition = env.windows_build() or (None,) * 4
+    return decide_platform(build, kind, release, env.cpu_info())
+
+
 def probe_portal(env, facts, opts):
     host = opts.get("portal")
     probe = env.tcp(host, 443, opts["timeout"]) if host else None
@@ -5832,6 +6335,10 @@ def registrations(env, facts, opts):
          lambda: probe_disk(env, facts)),
         ("PF-15", "System", "Power plan", False,
          lambda: probe_power_plan(env, facts)),
+        ("PF-45", "System", "Efficiency mode, battery saver and power mode",
+         False, lambda: probe_power_efficiency(env, facts)),
+        ("PF-46", "Hardware", "Windows, processor and architecture", False,
+         lambda: probe_platform(env, facts)),
         ("PF-17", "Security", "Antivirus exclusions (Microsoft Defender)", False,
          lambda: probe_defender(env, facts)),
         ("PF-51", "Security", "Antivirus filter drivers registered", False,
@@ -7539,7 +8046,8 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None, blobs=None, perf=None):
+                 dns=None, blobs=None, perf=None, power_state=None,
+                 proc_power=None, cpu=None):
         self._perf = perf
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
@@ -7563,6 +8071,9 @@ class FakeEnv(Env):
         self._zips = dict([(_norm(k), v) for k, v in (zips or {}).items()])
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
+        self._power_state = power_state
+        self._proc_power = proc_power
+        self._cpu = cpu
         self.zip_reads = []
         self.written = []
 
@@ -7697,6 +8208,15 @@ class FakeEnv(Env):
 
     def power_plan(self):
         return self._power
+
+    def power_status(self):
+        return self._power_state
+
+    def process_power(self, image):
+        return self._proc_power if image.lower() == "arcgispro.exe" else []
+
+    def cpu_info(self):
+        return None if self._cpu is None else dict(self._cpu)
 
     def tcp(self, host, port, timeout_ms):
         if host in self._tcp:
@@ -9227,6 +9747,222 @@ def _self_test_body():
           "the plan switch finds the old plan by the shape of its guid, not "
           "an English label, and changes nothing if it cannot  "
           "<-- pinned defect")
+
+    # PF-45: Efficiency mode, battery saver and the power mode slider.
+    performance = "ded574b5-45a0-4f42-8737-46345c09c238"
+    battery_mode = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+
+    def eff(status=(1, 0), ac_mode=performance, dc_mode=None, off=None,
+            procs=()):
+        # make_check applies the same refusal a real run does
+        return make_check(**decide_power_efficiency(
+            status, ac_mode, dc_mode, off, list(procs)))
+
+    quiet = eff()
+    check(quiet["status"] == "Pass" and quiet["measured"] is True
+          and "not running in this session" in quiet["result"]
+          and "not measured" in quiet["observed"],
+          "on mains with the slider at best performance and Pro closed, the "
+          "system part passes and says the process state was not measured")
+    check(eff(status=(1, 1))["status"] == "Warn"
+          and "Battery saver" in eff(status=(1, 1))["result"],
+          "Battery saver on warns")
+    check(eff(status=(0, 0))["status"] == "Info",
+          "running on battery is Info")
+    check(eff(status=(255, 0))["status"] == "Info"
+          and "cannot tell" in eff(status=(255, 0))["observed"],
+          "a mains state Windows cannot tell is Info, not a guess")
+    check(eff(ac_mode=battery_mode)["status"] == "Info"
+          and eff(ac_mode="{961CC777-2547-4F9D-8174-7D86181B8A7A}")["status"]
+          == "Info",
+          "the Better Battery power mode is Info, in braces and upper case "
+          "too")
+    zero_mode = eff(ac_mode="00000000-0000-0000-0000-000000000000")
+    check(eff(ac_mode=None)["status"] == "Pass"
+          and zero_mode["status"] == "Pass"
+          and "not set, so Better Performance" in zero_mode["observed"],
+          "a missing or all-zero power mode is the default, not an error, "
+          "and is reported as the default")
+    battery_only = eff(status=(0, 0), ac_mode=battery_mode, dc_mode=None)
+    check(battery_only["status"] == "Info"
+          and "Better Battery" not in battery_only["result"],
+          "on battery the battery value decides: an absent one is the "
+          "default, so only the battery Info remains and the mains value is "
+          "not read  <-- pinned defect")
+    check(eff(status=(1, 0), ac_mode=performance,
+              dc_mode=battery_mode)["status"] == "Pass",
+          "and on mains the battery value is not read")
+    unknown_source = eff(status=(255, 0), ac_mode=battery_mode)
+    check("Better Battery" in unknown_source["result"]
+          and "mains value was used" in unknown_source["observed"],
+          "an unknown power source reads the mains value and says so")
+
+    idle = IDLE_PRIORITY_CLASS
+    check(eff(procs=[(10, idle, False)])["status"] == "Warn"
+          and "Task Manager" in eff(procs=[(10, idle, False)])["fix"],
+          "a Pro process at idle priority is Efficiency mode: Warn, and the "
+          "fix names Task Manager  <-- pinned defect")
+    check(eff(procs=[(10, 0x20, True)])["status"] == "Warn",
+          "the EcoQoS bit with normal priority warns")
+    check(eff(procs=[(10, 0x20, None)])["status"] == "Pass"
+          and eff(procs=[(10, 0x20, False)])["status"] == "Pass",
+          "a failed EcoQoS read with normal priority is Pass, not a throttle: "
+          "the call is documented as unsupported")
+    two = eff(procs=[(10, 0x20, False), (11, idle, False)])
+    check(two["status"] == "Warn" and "PID 11" in two["result"]
+          and "PID 10" not in two["result"],
+          "of two Pro processes the idle one is named and the other is not")
+    check(eff(procs=[(10, BELOW_NORMAL_PRIORITY_CLASS, False)])["status"]
+          == "Info",
+          "below-normal priority is Info: it is not Efficiency mode's "
+          "signature")
+    denied = eff(procs=[(10, None, None)])
+    check(denied["status"] == "Info" and denied["measured"] is False
+          and "state not read" in denied["observed"],
+          "a Pro process that cannot be opened is Info and unmeasured, never "
+          "Pass  <-- pinned defect")
+    half = eff(procs=[(10, None, None), (11, 0x20, False)])
+    check(half["status"] == "Info" and half["measured"] is False
+          and eff(procs=[(10, None, None), (11, idle, False)])["status"]
+          == "Warn",
+          "one process unread beside one fine is still Info, and an unread "
+          "one never hides a measured Efficiency mode")
+    listing_failed = make_check(**decide_power_efficiency(
+        (1, 0), performance, None, None, None))
+    check(listing_failed["status"] == "Info"
+          and listing_failed["measured"] is False,
+          "a process list that failed is Info: Pro may be throttled")
+    check(eff(off=1)["status"] == "Pass"
+          and "PowerThrottlingOff = 1" in eff(off=1)["observed"],
+          "PowerThrottlingOff is observed and decides nothing")
+    unread_power = eff(status=None, ac_mode=None)
+    check(unread_power["status"] == "Info"
+          and unread_power["measured"] is False,
+          "an unreadable power state is Info and unmeasured")
+    check(eff(status=None, ac_mode=None,
+              procs=[(10, idle, False)])["status"] == "Warn",
+          "but an Efficiency mode that was measured still warns")
+    check(eff(status=(0, 1), procs=[(10, idle, True)])["status"] == "Warn"
+          and eff()["fix"] == "" and eff(status=(1, 1))["fix"] != "",
+          "a Pass carries no fix text and a Warn does")
+
+    # PF-46: Windows, processor and architecture.
+    full_cpu = dict(logical=16, physical=8, avx=True, avx2=True,
+                    native=MACHINE_AMD64)
+
+    def plat(build=26100, kind="Client", pro="3.8.1", **cpu):
+        merged = dict(full_cpu)
+        merged.update(cpu)
+        return make_check(**decide_platform(build, kind, pro, merged))
+
+    good = plat()
+    check(good["status"] == "Pass" and good["measured"] is True
+          and "26100" in good["result"],
+          "Windows 11, 8 cores and 16 threads with AVX and AVX2 on x64 passes")
+    check(plat(19045)["status"] == "Warn" and "Windows 11" in
+          plat(19045)["result"],
+          "Windows 10 build 19045 with Pro 3.8 warns  <-- pinned defect")
+    unknown_pro = plat(19045, pro=None)
+    check(plat(19045, pro="3.6.2")["status"] == "Pass"
+          and unknown_pro["status"] == "Pass",
+          "and the same build with Pro 3.6, or an unknown Pro, has no OS "
+          "verdict: the list was read for 3.8")
+    check("Windows build 19045" not in unknown_pro["result"]
+          and "Pro release is unknown" in unknown_pro["result"]
+          and "The Windows list was not applied." in unknown_pro["observed"]
+          and "Windows build 26100" in plat()["result"]
+          and "The Windows list was not applied."
+          not in plat()["observed"]
+          and "Pro 3.8 and later" in plat(19045, pro="3.6.2")["result"],
+          "a Pass that skipped the Windows list does not claim the build "
+          "meets the requirements  <-- pinned defect")
+    check(plat(21999)["status"] == "Warn" and plat(22000)["status"] == "Pass",
+          "the client floor is build 22000")
+    check(plat(17763, "Server")["status"] == "Pass"
+          and plat(20348, "Server")["status"] == "Pass",
+          "Server 2019 and 2022 are below 22000 and are listed: no Warn  "
+          "<-- pinned defect")
+    check(plat(14393, "Server")["status"] == "Warn"
+          and plat(17762, "Server")["status"] == "Warn",
+          "a server older than 2019 warns")
+    check(plat(20348, "Server Core")["status"] == "Warn"
+          and plat(20348, "Nano Server")["status"] == "Warn"
+          and plat(20348, "Server Core", pro=None)["status"] == "Warn",
+          "Server Core and Nano Server warn: Pro needs Desktop Experience")
+    check(plat(native=MACHINE_ARM64)["status"] == "Warn"
+          and "ARM64" in plat(native=MACHINE_ARM64)["result"],
+          "native ARM64 warns, even when this Python runs emulated as x64")
+    check(plat(logical=1, physical=1)["status"] == "Warn"
+          and plat(logical=3, physical=2)["status"] == "Warn"
+          and "derived from" in plat(logical=3)["result"],
+          "fewer than 4 logical processors warns, and the text says the "
+          "figure is derived from 2 cores with SMT")
+    check(plat(logical=4, physical=2)["status"] == "Info"
+          and plat(physical=3)["status"] == "Info"
+          and plat(physical=4)["status"] == "Pass",
+          "2 cores with 4 threads, or 3 cores, is Info; 4 cores passes")
+    check(plat(avx2=False)["status"] == "Info"
+          and "AVX2" in plat(avx2=False)["result"],
+          "no AVX2 is Info")
+    check(plat(avx=False, avx2=False)["status"] == "Warn"
+          and "Hypervisors can mask AVX" in plat(avx=False)["result"],
+          "no AVX warns and says a hypervisor can mask it")
+    old_build = plat(10240, "Client", pro="3.6", physical=2, avx=False,
+                     avx2=False)
+    check(old_build["status"] == "Info" and old_build["measured"] is False
+          and "AVX" in old_build["result"]
+          and "2 physical core(s)" in old_build["result"],
+          "before build 14393 the AVX answers are not trusted: Info, not a "
+          "Warn off a constant the system does not know  <-- pinned defect")
+    unread_build = make_check(**decide_platform(None, None, "3.8",
+                                                dict(full_cpu)))
+    check(unread_build["status"] == "Info"
+          and unread_build["measured"] is False,
+          "an unreadable build is Info and unmeasured")
+    check(make_check(**decide_platform(None, None, "3.8",
+                                       dict(full_cpu, logical=2)))["status"]
+          == "Warn",
+          "but a measured core count still warns without the build")
+    unseen_cores = plat(physical=None)
+    check(unseen_cores["status"] == "Pass"
+          and "Physical cores = <not read>" in unseen_cores["observed"],
+          "an unread physical core count is not guessed from the logical "
+          "one, and no Info is made of it")
+    nothing_read = make_check(**decide_platform(None, None, None, None))
+    check(nothing_read["status"] == "Info"
+          and nothing_read["measured"] is False,
+          "no reads at all is Info and unmeasured")
+    check(plat(logical=None)["status"] == "Info"
+          and plat(native=None)["status"] == "Info"
+          and plat(avx=None)["status"] == "Info",
+          "an unread logical count, architecture or AVX is Info, never Pass")
+
+    check(parse_tasklist_pids('"ArcGISPro.exe","9120","Console","1","2,100 K"\r\n'
+                              '"other.exe","7","Console","1","1 K"\r\n',
+                              "ArcGISPro.exe") == [9120],
+          "tasklist CSV rows give the PID of the matching image only, and a "
+          "comma inside a memory figure is not a column")
+    check(parse_tasklist_pids("INFO: No tasks are running which match the "
+                              "specified criteria.\r\n", "ArcGISPro.exe") == []
+          and parse_tasklist_pids("", "ArcGISPro.exe") == []
+          and parse_tasklist_pids('"ArcGISPro.exe","x"\r\n',
+                                  "ArcGISPro.exe") == [],
+          "a localized no-tasks message, empty output and a row with no "
+          "number are no PIDs, whatever language Windows speaks")
+
+    def core(relationship, size):
+        return struct.pack("<II", relationship, size) + b"\0" * (size - 8)
+
+    check(count_core_records(core(0, 32) + core(2, 48) + core(0, 32)) == 2,
+          "core records are counted by walking each record's own Size, and a "
+          "cache record between them is skipped")
+    check(count_core_records(b"") is None
+          and count_core_records(core(2, 48)) is None
+          and count_core_records(core(0, 32)[:20]) is None
+          and count_core_records(struct.pack("<II", 0, 0) + b"\0" * 8) is None
+          and count_core_records(b"\0" * 4) is None,
+          "an empty, core-free, truncated or zero-size buffer is unread, and "
+          "a zero Size cannot loop forever")
 
     check(decide_roaming(None, 0, 0)["status"] == "Info",
           "an unreadable profile state is undetermined")
@@ -10924,6 +11660,7 @@ def _self_test_body():
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
         "DL-14": "Fail", "PF-51": "Info",
+        "PF-45": "Info", "PF-46": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -13106,6 +13843,216 @@ def _self_test_body():
           and with_win_dll(no_library, winenv.perf_info) is None,
           "and a call that reports failure, or a library that will not "
           "load, is unread")
+
+    # PF-45 and PF-46 reads, reached with stand-ins.
+    def fill_power(ref):
+        ref._obj.ACLineStatus = 0
+        ref._obj.SystemStatusFlag = 1
+        return 1
+
+    check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        GetSystemPowerStatus=fill_power)), winenv.power_status) == (0, 1),
+        "the power state is the mains status and the Battery saver flag")
+    check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        GetSystemPowerStatus=lambda ref: 0)), winenv.power_status) is None
+        and with_windll(_BrokenWindll(), winenv.power_status) is None
+        and offline.power_status() is None,
+        "and a call that fails, raises, or runs off Windows is unread")
+
+    sessions = {os.getpid(): 1, 100: 1, 101: 2, 102: 1, 103: 1, 105: 1}
+    closed = []
+
+    def to_session(pid, ref):
+        if pid not in sessions:
+            return 0
+        ref._obj.value = sessions[pid]
+        return 1
+
+    def open_process(access, inherit, pid):
+        return 0 if pid == 102 else 1000 + pid
+
+    def priority_of(handle):
+        if handle == 1105:
+            raise OSError("the process ended")
+        return 0x40 if handle == 1100 else 0x20
+
+    def throttle_of(handle, kind, ref, size):
+        if handle == 1103:
+            return 0
+        ref._obj.ControlMask = 1
+        ref._obj.StateMask = 1 if handle == 1100 else 0
+        return 1
+
+    process_kernel = types.SimpleNamespace(
+        OpenProcess=open_process, GetPriorityClass=priority_of,
+        GetProcessInformation=throttle_of, ProcessIdToSessionId=to_session,
+        CloseHandle=lambda handle: closed.append(handle))
+    listing = (b'"ArcGISPro.exe","100","Console","1","1 K"\r\n'
+               b'"ArcGISPro.exe","101","RDP-Tcp#2","2","1 K"\r\n'
+               b'"ArcGISPro.exe","102","Console","1","1 K"\r\n'
+               b'"ArcGISPro.exe","103","Console","1","1 K"\r\n'
+               b'"ArcGISPro.exe","104","Console","1","1 K"\r\n')
+    try:
+        subprocess.check_output = tasklist_says(listing)
+        pro_state = with_windll(types.SimpleNamespace(
+            kernel32=process_kernel), lambda: winenv.process_power(
+                "ArcGISPro.exe"))
+        subprocess.check_output = tasklist_says(
+            b"INFO: No tasks are running which match the specified "
+            b"criteria.\r\n")
+        no_pro = with_windll(types.SimpleNamespace(kernel32=process_kernel),
+                             lambda: winenv.process_power("ArcGISPro.exe"))
+        subprocess.check_output = tasklist_says(
+            b'"ArcGISPro.exe","105","Console","1","1 K"\r\n')
+        ended = with_windll(types.SimpleNamespace(kernel32=process_kernel),
+                            lambda: winenv.process_power("ArcGISPro.exe"))
+        subprocess.check_output = tasklist_fails
+        no_list = with_windll(types.SimpleNamespace(kernel32=process_kernel),
+                              lambda: winenv.process_power("ArcGISPro.exe"))
+        subprocess.check_output = tasklist_says(listing)
+        sessions.pop(os.getpid())
+        no_session = with_windll(types.SimpleNamespace(
+            kernel32=process_kernel), lambda: winenv.process_power(
+                "ArcGISPro.exe"))
+    finally:
+        subprocess.check_output = real_check_output
+    check(pro_state == [(100, 0x40, True), (102, None, None),
+                        (103, 0x20, None), (104, None, None)],
+          "each Pro process in this session is read for its priority class "
+          "and EcoQoS bit; one in another session is left out; one that "
+          "cannot be opened, or whose session cannot be told, is unread and "
+          "not normal; a failed EcoQoS read is None  <-- pinned defect")
+    check(no_pro == [] and no_list is None and no_session is None
+          and offline.process_power("ArcGISPro.exe") is None,
+          "no Pro is an empty list, while a failed process list, an unknown "
+          "own session, or a platform without Windows is None")
+    check(closed.count(1100) == 1 and closed.count(1103) == 1
+          and 1000 not in closed and closed.count(1105) == 1
+          and ended is None,
+          "every handle that opened is closed once, even when the read "
+          "raises, and a handle that never opened is not closed")
+
+    def native_info(kind):
+        def get(buf):
+            ctypes.memmove(buf, struct.pack("<H", kind), 2)
+        return get
+
+    def sized(relationship_data):
+        def get(kind, buf, ref):
+            if buf is None:
+                ref._obj.value = len(relationship_data)
+                return 0
+            ctypes.memmove(buf, relationship_data, len(relationship_data))
+            return 1
+        return get
+
+    def fills_nothing(kind, buf, ref):
+        ref._obj.value = 64
+        return 0
+
+    def wow2(native):
+        def get(handle, process, machine):
+            process._obj.value = 0
+            machine._obj.value = native
+            return 1 if native else 0
+        return get
+
+    def cpu_kernel(**over):
+        parts = dict(
+            GetActiveProcessorCount=lambda group: 24,
+            IsProcessorFeaturePresent=lambda n: {39: 1, 40: 0}[n],
+            GetLogicalProcessorInformationEx=sized(
+                core(0, 32) + core(0, 32) + core(2, 32)),
+            IsWow64Process2=wow2(MACHINE_ARM64),
+            GetCurrentProcess=lambda: -1,
+            GetNativeSystemInfo=native_info(9))
+        parts.update(over)
+        return types.SimpleNamespace(kernel32=types.SimpleNamespace(**parts))
+
+    def cpu_with(**over):
+        return with_windll(cpu_kernel(**over), winenv.cpu_info)
+
+    check(cpu_with() == dict(logical=24, physical=2, avx=True, avx2=False,
+                             native=MACHINE_ARM64),
+          "the processor read gives logical and physical counts, the AVX and "
+          "AVX2 answers, and the hardware's machine type from "
+          "IsWow64Process2")
+    no_wow2 = dict(IsWow64Process2=None)
+    check(cpu_with(**no_wow2)["native"] == MACHINE_AMD64
+          and cpu_with(IsWow64Process2=wow2(0))["native"] == MACHINE_AMD64
+          and cpu_with(IsWow64Process2=wow2(0),
+                       GetNativeSystemInfo=native_info(12))["native"]
+          == MACHINE_ARM64
+          and cpu_with(IsWow64Process2=wow2(0),
+                       GetNativeSystemInfo=native_info(0))["native"] is None,
+          "without IsWow64Process2, or when it fails, the architecture "
+          "comes from GetNativeSystemInfo, where 12 is ARM64 and an unknown "
+          "code is unread")
+    check(cpu_with(GetActiveProcessorCount=lambda group: 0)["logical"]
+          == os.cpu_count()
+          and cpu_with(GetLogicalProcessorInformationEx=sized(b""))[
+              "physical"] is None
+          and cpu_with(GetLogicalProcessorInformationEx=fills_nothing)[
+              "physical"] is None,
+          "a failed active-processor count falls back to os.cpu_count, and a "
+          "failed core count is unread, not half of the logical count")
+
+    def raises_os(*args):
+        raise OSError("no such export")
+
+    broken_cpu = cpu_with(
+        GetActiveProcessorCount=raises_os, IsProcessorFeaturePresent=raises_os,
+        GetLogicalProcessorInformationEx=raises_os,
+        GetNativeSystemInfo=raises_os, IsWow64Process2=None)
+    check(broken_cpu == dict(logical=os.cpu_count(), physical=None, avx=None,
+                             avx2=None, native=None)
+          and with_windll(_BrokenWindll(), winenv.cpu_info)["avx"] is None
+          and offline.cpu_info() is None,
+          "every failing call leaves its own field unread and the others "
+          "intact, and off Windows there is no answer")
+
+    nt_key = {"CurrentBuild": "26100", "UBR": 9711,
+              "InstallationType": "Client", "EditionID": "Professional"}
+    build_env = FakeEnv(reg={WINDOWS_NT_KEY: nt_key})
+    check(build_env.windows_build() == (26100, 9711, "Client", "Professional"),
+          "the Windows build is read as numbers from the registry, with the "
+          "installation type, and never from ProductName")
+    odd_env = FakeEnv(reg={WINDOWS_NT_KEY: dict(nt_key, UBR="x")})
+    check(odd_env.windows_build()[1] is None
+          and FakeEnv(reg={WINDOWS_NT_KEY: dict(nt_key, CurrentBuild="x")})
+          .windows_build() is None
+          and FakeEnv().windows_build() is None
+          and offline.windows_build() is None,
+          "an unreadable UBR is None, and an unreadable build is no answer")
+
+    # The two checks inside a whole run.
+    cores = dict(logical=16, physical=8, avx=True, avx2=True,
+                 native=MACHINE_AMD64)
+    powered = fake_healthy()
+    powered._reg[_norm(WINDOWS_NT_KEY)] = nt_key
+    powered._reg[_norm(PRO_REG_KEY)] = {"RealVersion": "3.8.0"}
+    powered._power_state = (1, 0)
+    powered._proc_power = []
+    powered._cpu = cores
+    powered_run = run(powered, opts_with())
+    check(by_id(powered_run["checks"], "PF-45")["status"] == "Pass"
+          and by_id(powered_run["checks"], "PF-46")["status"] == "Pass",
+          "a whole run on a stand-in machine with Windows 11, a good "
+          "processor and nothing throttling Pro passes both checks")
+    powered._reg[_norm(WINDOWS_NT_KEY)] = dict(nt_key, CurrentBuild="19045")
+    powered._proc_power = [(7, IDLE_PRIORITY_CLASS, True)]
+    sick_run = run(powered, opts_with())
+    check(by_id(sick_run["checks"], "PF-45")["status"] == "Warn"
+          and by_id(sick_run["checks"], "PF-46")["status"] == "Warn"
+          and "PF-45" not in sick_run["act_first"]
+          and "PF-46" not in [c["id"] for c in sick_run["checks"]
+                              if c["autofixable"]],
+          "Windows 10 under Pro 3.8 and Pro in Efficiency mode warn in a "
+          "whole run, bear on no lost edit, and offer no fix to apply")
+    check(probe_platform(powered, {"pro_release": "3.6.1"})["status"] == "Pass"
+          and probe_platform(powered, {})["status"] == "Warn",
+          "the release the version check published wins over the registry "
+          "one, and the registry one is the fallback")
 
     registry_calls = []
 
