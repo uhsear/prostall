@@ -25863,10 +25863,11 @@ def _self_test_body():
         os.stat, os.lstat = counted(real_stat), counted(real_lstat)
         try:
             counted_entries = live.scan(scan_root)[0]
+            # Files only: os.walk itself checks each folder for a link on
+            # Python before 3.12, which is not this loop's cost.
             scan_stats = len([p for p in stat_calls
                               if os.path.basename("%s" % p) in (
-                                  "a.txt", "b.txt", "ArcGISProTemp1",
-                                  "other")])
+                                  "a.txt", "b.txt")])
             del stat_calls[:]
             named = live.subdirs(scan_root, "arcgisprotemp")
             listing_stats = [p for p in stat_calls
@@ -25874,7 +25875,7 @@ def _self_test_body():
                              in ("a.txt", "b.txt", "other")]
         finally:
             os.stat, os.lstat = real_stat, real_lstat
-        check(len(counted_entries) == 4 and scan_stats <= 4,
+        check(len(counted_entries) == 4 and scan_stats <= 2,
               "the walk reads each entry's attributes once, not twice  "
               "<-- pinned defect")
         check(named == ["ArcGISProTemp1"] and listing_stats == []
