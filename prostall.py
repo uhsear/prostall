@@ -373,17 +373,6 @@ NOT_MEASURED = (
     "not re-verified",
 )
 
-# The symptoms the checks map onto, kept generic. An Impact line that does not
-# name one of these is describing a machine, not a complaint.
-SYMPTOMS = (
-    ("S1", "the project opens slowly, minutes rather than seconds"),
-    ("S2", "the session hangs for minutes mid-edit, sometimes to a force-close"),
-    ("S3", "saved edits are silently gone after such a hang (most serious)"),
-    ("S4", "a field-calculated value updates the table but the map does not redraw"),
-    ("S5", "copy or paste of a feature does nothing for many seconds, and "
-           "retries duplicate it"),
-)
-
 # Report format version. Bumped when the JSON shape changes, so a diff against
 # an older report from a known-good workstation fails loudly instead of quietly.
 # 2 added the plain-language "result" sentence to every check.
@@ -8999,8 +8988,6 @@ FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
 # junction or symbolic link, and a hydrated placeholder needs no download.
 PLACEHOLDER_ATTRS = (FILE_ATTRIBUTE_RECALL_ON_OPEN
                      | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
-
-HIVES = ("HKCU", "HKLM", "HKCR", "HKU")
 
 
 def stamp(epoch):
