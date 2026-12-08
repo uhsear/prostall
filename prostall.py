@@ -890,6 +890,17 @@ def counts(checks):
             for status in ("Fail", "Warn", "Pass", "Info", "Skipped")]
 
 
+def shown_counts(checks):
+    """The summary tally: an Info that did not measure counts as not checked,
+    so the figure matches the "could not be checked" list below it."""
+    tally = dict(counts(checks))
+    moved = len([c for c in checks if c["status"] == "Info"
+                 and undetermined(c)])
+    tally["Info"] -= moved
+    tally["Skipped"] += moved
+    return tally
+
+
 def by_id(checks, cid):
     """The first record with this id, or None."""
     for c in checks:
@@ -14378,7 +14389,7 @@ def render(document, verbose=False):
     """The console and text report, as a list of lines."""
     steps = next_steps(document)
     step_of = dict([(c["id"], n) for n, c in steps])
-    tally = dict(counts(document["checks"]))
+    tally = shown_counts(document["checks"])
     lines = ["prostall: ArcGIS Pro workstation check",
              "Run on %s UTC as %s (%s)"
              % (document["taken"], document["user"],
@@ -14452,7 +14463,7 @@ def render(document, verbose=False):
             lines.append("    Result:  %s" % record["result"])
             lines.append("    To undo: %s" % record["undo"])
 
-    unsure = [c for c in document["checks"] if undetermined(c) and c["fix"]]
+    unsure = [c for c in document["checks"] if undetermined(c)]
     if unsure:
         lines.append("")
         lines.extend(_wrap("These could not be checked. Look at them by hand "
@@ -14461,7 +14472,7 @@ def render(document, verbose=False):
             lines.append("")
             lines.extend(_wrap("- %s [%s]" % (check["title"], check["id"]),
                                "  ", "    "))
-            lines.extend(_wrap(check["fix"], "    "))
+            lines.extend(_wrap(check["fix"] or check["result"], "    "))
     if verbose and document["notes"]:
         lines.append("")
         lines.append("Fix log:")
@@ -15733,7 +15744,7 @@ def render_html(document):
     ids = _Ids()
     steps = next_steps(document)
     step_of = dict([(c["id"], n) for n, c in steps])
-    tally = dict(counts(document["checks"]))
+    tally = shown_counts(document["checks"])
     who = "%s UTC, as %s (%s)" % (
         document["taken"], document["user"],
         "as administrator" if document["elevated"] else "not as administrator")
@@ -15848,14 +15859,15 @@ def render_html(document):
                        % (_h(record["id"]), _h(record["what"]),
                           _h(record["result"]), eid, _h(record["undo"]), eid))
         out.append("</ul></div>")
-    unsure = [c for c in document["checks"] if undetermined(c) and c["fix"]]
+    unsure = [c for c in document["checks"] if undetermined(c)]
     if unsure:
         out.append('<div class="box"><p><b>These could not be checked.</b> '
                    'Look at them by hand if they might matter:</p><ul>')
         for check in unsure:
             out.append('<li><a href="#%s">%s</a> [%s]: %s</li>'
                        % (_h(check["id"]), _h(check["title"]),
-                          _h(check["id"]), _h(check["fix"])))
+                          _h(check["id"]),
+                          _h(check["fix"] or check["result"])))
         out.append("</ul></div>")
     out.append("</section>")
 
@@ -23733,6 +23745,26 @@ def _self_test_body():
           ["observed"],
           "a manual proxy shows in the sick run as Info")
     check(healthy["counts"]["Fail"] == 0, "nothing failed")
+    mixed = dict(healthy)
+    mixed["checks"] = [dict(c) for c in healthy["checks"]]
+    mixed["checks"][0].update(status="Info", measured=False, fix="",
+                              result="Could not check: planted.")
+    mixed["checks"][1].update(status="Skipped", fix="Run it again.")
+    unsure_ids = [c["id"] for c in mixed["checks"] if undetermined(c)]
+    text = "\n".join(render(mixed))
+    page = render_html(mixed)
+    summary_says = int(re.search(r"(\d+) not checked\.", text).group(1))
+    tile_says = int(re.search(r"<b>(\d+)</b><span>not checked</span>",
+                              page).group(1))
+    listed = text.split("These could not be checked")[1]
+    check(summary_says == tile_says == len(unsure_ids) >= 2
+          and all(["[%s]" % cid in listed for cid in unsure_ids])
+          and "Could not check: planted." in listed
+          and sum(shown_counts(mixed["checks"]).values())
+          == len(mixed["checks"]),
+          "the summary's not-checked figure, the web page tile and the "
+          "could-not-be-checked list name the same checks, an unmeasured "
+          "Info among them, even one with no fix text  <-- pinned defect")
     check(healthy["counts"]["Warn"] == 0, "and nothing warned")
     check(healthy["fixable"] == [], "so no fix is offered")
     pass_ids = [c["id"] for c in healthy["checks"] if c["status"] == "Pass"]
