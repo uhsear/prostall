@@ -3046,15 +3046,14 @@ def decide_pro_version(version, real, build, install_dir, exe_present,
 
 
 def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
-    """PF-05. The display settings, read only.
+    """PF-05. The rendering engine, read only.
 
-    None of these cause edit loss. They are the draw-performance levers, and
-    they are here so the report can be diffed against a workstation that is
-    known to be fast.
-
-    Pro 3.8's user.config holds none of the display settings, so a file with
-    none of them gives no verdict: "nothing unusual" would describe data that
-    was never there.
+    Pro 3.5 and 3.6 store the rendering engine (DirectX12, DirectX11,
+    OpenGL) under the name StereoscopicMode, so that value is the engine and
+    never a 3D mode. The engine is shown and not graded. A readable
+    user.config with no display key means Esri's default, DirectX 12 (Esri
+    KB 000041173), which is a measured answer. The other display settings
+    are listed so the report can be diffed against a fast workstation.
     """
     title = "Pro display settings"
     display = ("RenderingMode", "RenderingEngine", "RenderingQuality",
@@ -3092,42 +3091,54 @@ def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
     if config_path:
         lines.insert(0, "user.config read from version folder %s"
                      % (ntpath.basename(ntpath.dirname(config_path)) or "?"))
-    if not present:
+    engine_name = next((n for n in ("RenderingMode", "RenderingEngine",
+                                    "StereoscopicMode")
+                        if values[n] is not None), None)
+    if engine_name is None and admin_state == "unreadable":
         return dict(
             cid="PF-05", category="Display", status="Info", measured=False,
             title=title,
             result="Could not check: this Pro version keeps display "
-                   "settings outside user.config; check Project > Options > "
-                   "Display (labels follow Pro's display language).",
+                   "settings outside user.config, and the administrator "
+                   "settings file could not be read; check Project > "
+                   "Options > Display (labels follow Pro's display "
+                   "language).",
             observed=lines,
             expected="Display settings stored in user.config or in an "
                      "administrator's Pro.settingsConfig.",
             fix="In Pro, open Project > Options > Display to see the "
-                "rendering engine and stereoscopic mode.",
+                "rendering engine.",
             detail="Source: %s" % (config_path or "administrator settings"))
-    stereo = values["StereoscopicMode"]
-    status = "Info"
-    if stereo and stereo.upper() != "OFF":
-        status = "Warn"
+    if engine_name is None:
+        engine = "DirectX 12 (Esri default, not changed in Options)"
+    else:
+        engine = rendering_engine_name(values[engine_name])
+        if values["StereoscopicMode"] is not None and engine_name != (
+                "StereoscopicMode"):
+            lines.append("StereoscopicMode holds %s: Pro stores the "
+                         "rendering engine under that name, not a 3D mode."
+                         % values["StereoscopicMode"])
     return dict(
-        cid="PF-05", category="Display", status=status,
+        cid="PF-05", category="Display", status="Info",
         title=title,
-        result=("Stereoscopic (3D) display mode is on (%s), which slows "
-                "drawing." % stereo if status == "Warn" else
-                "Stereoscopic mode is off; the other display settings are "
-                "listed for comparison and not graded." if stereo else
-                "Display settings were read and are listed for comparison. "
-                "Stereoscopic mode is not stored, so it was not graded."),
+        result="Rendering engine: %s." % engine,
         observed=lines,
-        expected="Stereoscopic mode off and feature caching on. The "
-                 "rendering engine is a per-machine choice that is listed "
-                 "and not graded. None of these cause edit loss.",
-        impact="Makes maps draw more slowly. It does not affect saved data.",
-        fix=("In Pro, open Project > Options > Display and turn off "
-             "stereoscopic mode. Change display settings only there: Pro "
-             "overwrites any hand edit to user.config."
-             if status == "Warn" else ""),
+        expected="The rendering engine is a per-machine choice and is not "
+                 "graded. Esri's advice (KB 000041173): DirectX 12 is the "
+                 "modern default; try DirectX 11 for visual glitches, and "
+                 "OpenGL for crashes and virtual machines. Vulkan is "
+                 "offered from Pro 3.7.",
+        impact="A poor fit between engine and graphics driver makes maps "
+               "draw slowly or glitch. It does not affect saved data.",
+        fix="",
         detail="Source: %s" % (config_path or "administrator settings"))
+
+
+def rendering_engine_name(value):
+    """'DirectX12' -> 'DirectX 12'. user.config keeps the rendering engine
+    under StereoscopicMode on Pro 3.5 and 3.6; any other text stays as is."""
+    found = re.match(r"^(DirectX)\s*(\d+)$", (value or "").strip(), re.I)
+    return "DirectX %s" % found.group(2) if found else value
 
 
 # How deep the cache scan looks. The generated PowerShell uses depth - 1.
@@ -18631,11 +18642,41 @@ def _self_test_body():
         check("nothing unusual" not in decide_rendering("c", some)["result"],
               "PF-05 never says nothing unusual over %s: it grades only "
               "stereoscopic mode  <-- pinned defect" % sorted(some))
-    check("not stored, so it was not graded" in decide_rendering(
-        "c", {"RenderingMode": "DirectX12"})["result"],
-          "and with stereoscopic mode absent it says that mode was not graded")
-    check(decide_rendering("c", {"StereoscopicMode": "FULL"})["status"] == "Warn",
-          "stereoscopic mode left on warns")
+    check(decide_rendering("c", {"RenderingMode": "DirectX12"})["result"]
+          == "Rendering engine: DirectX 12.",
+          "the engine is reported by name and never graded")
+    for stored in ("DirectX12", "DirectX11", "OpenGL", "Vulkan"):
+        got = decide_rendering("c", {"StereoscopicMode": stored})
+        check(got["status"] == "Info" and got["measured"] if "measured" in got
+              else got["status"] == "Info",
+              "StereoscopicMode %s is the rendering engine and is never a "
+              "Warn: Pro 3.5 and 3.6 store the engine under that name  "
+              "<-- pinned defect" % stored)
+    check(decide_rendering("c", {"StereoscopicMode": "DirectX12"})["result"]
+          == "Rendering engine: DirectX 12."
+          and "Stereoscopic (3D)" not in decide_rendering(
+              "c", {"StereoscopicMode": "DirectX12"})["result"],
+          "a DirectX12 StereoscopicMode is reported as the engine, not as a "
+          "3D display mode  <-- pinned defect")
+    check(decide_rendering("c", {"StereoscopicMode": "Vulkan"})["result"]
+          == "Rendering engine: Vulkan.",
+          "an engine name that is not DirectX is shown as stored")
+    default = decide_rendering("c", {"CreateProjectBackups": "True"})
+    check(default["status"] == "Info" and "measured" not in default
+          and default["result"] == "Rendering engine: DirectX 12 (Esri "
+          "default, not changed in Options)."
+          and "KB 000041173" in default["expected"]
+          and "OpenGL for crashes" in default["expected"],
+          "a readable user.config with no display key reports Esri's default "
+          "engine as a measured Info, with the KB advice  <-- pinned defect")
+    check(decide_rendering("c", {}, {}, "unreadable")["measured"] is False,
+          "with no display key and an unreadable administrator file the "
+          "default is not claimed")
+    check("not a 3D mode" in "\n".join(decide_rendering(
+        "c", {"RenderingMode": "DirectX11", "StereoscopicMode": "DirectX12"}
+    )["observed"]),
+          "when both names are stored the observed lines say the "
+          "StereoscopicMode value is an engine")
     check(all([n in "\n".join(decide_rendering("c", {})["observed"])
                for n in ("RenderingMode", "StereoscopicMode", "EnableVSync")]),
           "and every setting it looked for is listed, present or not, so the "
@@ -22393,7 +22434,7 @@ def _self_test_body():
     expected_run = {
         "DL-00": "Pass", "DL-03": "Info", "DL-05": "Fail", "DL-06": "Fail",
         "DL-07": "Warn", "DL-08": "Warn", "DL-09": "Warn", "DL-10": "Fail",
-        "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Warn",
+        "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Info",
         "PF-06": "Warn", "PF-07": "Warn", "PF-08": "Warn", "PF-11": "Warn",
         "PF-12": "Fail", "PF-13": "Warn", "PF-15": "Warn", "PF-19": "Warn",
         "PF-26": "Warn", "PF-27": "Info",
@@ -28571,9 +28612,10 @@ def _self_test_body():
     unread_stereo = attempt(lambda: make_check(**decide_rendering(
         "c", None, locked, "ok")))
     check(not isinstance(unread_stereo, Exception)
-          and unread_stereo["status"] == "Warn",
-          "and a locked stereoscopic mode still warns when user.config is "
-          "unreadable")
+          and unread_stereo["status"] == "Info"
+          and unread_stereo["result"] == "Rendering engine: Full.",
+          "and a locked StereoscopicMode value is shown as stored, not "
+          "graded, when user.config is unreadable")
     unread_rendering = decide_rendering("c", None, admin, "ok")
     check(unread_rendering.get("measured", True) is not False
           and "RenderingMode = DirectX  (set by administrator, locked)"
@@ -28599,26 +28641,28 @@ def _self_test_body():
           "and the report says which version folder it read")
     r38 = view(decide_rendering(r"C:\u\3.8.0.0\user.config",
                                 parse_user_config(USER_CONFIG_38_XML)))
-    check(r38["status"] == "Info" and r38["measured"] is False
+    check(r38["status"] == "Info" and r38["measured"]
           and "nothing unusual" not in r38["result"]
-          and "outside user.config" in r38["result"]
-          and "Project > Options > Display" in r38["result"]
+          and "DirectX 12 (Esri default, not changed in Options)"
+          in r38["result"]
           and "RenderingMode: not stored in user.config" in r38["observed"],
-          "a 3.8 user.config holds no display setting, so PF-05 is Info and "
-          "unmeasured and never says nothing unusual  <-- pinned defect")
+          "a 3.8 user.config holds no display setting, so PF-05 reports "
+          "Esri's default engine, DirectX 12, as a measured Info  "
+          "<-- pinned defect")
     check("stable driver" not in r36["expected"],
           "the expected text no longer promises a stable driver path")
     check(view(decide_rendering(r"C:\u\user.config",
                                 {"RenderingEngine": "DirectX11"}))["measured"],
           "the older RenderingEngine name still counts as a display setting")
     stereo = view(decide_rendering(None, {}, locked, "ok"))
-    check(stereo["status"] == "Warn" and "administrator" in stereo["detail"]
-          and "(Full)" in stereo["result"],
-          "stereoscopic mode set by the administrator warns even with no "
-          "user.config")
+    check(stereo["status"] == "Info" and "administrator" in stereo["detail"]
+          and "Full" in stereo["result"],
+          "a StereoscopicMode set by the administrator is shown, and not "
+          "graded, even with no user.config")
     over = view(decide_rendering(r"C:\u\user.config",
                                  {"StereoscopicMode": "Off"}, locked, "ok"))
-    check(over["status"] == "Warn" and "overridden" in over["observed"],
+    check(over["status"] == "Info" and "overridden" in over["observed"]
+          and over["result"] == "Rendering engine: Full.",
           "a locked administrator value overrides the user's Off")
     check(view(decide_rendering(r"C:\u\user.config", {},
                                 {("Display", "RenderingMode"): ("DirectX",
@@ -32793,9 +32837,10 @@ def _self_test_body():
           and verdict("3.7", "PF-05")[0] == "Info",
           "a Vulkan engine on 3.7 is shown as read and not graded")
     check(verdict("3.8", "PF-05")[0] == "Info"
-          and not matrix.get("3.8", {}).get("PF-05", {}).get("measured", True),
-          "the 3.8 user.config holds no display setting, so PF-05 gives no "
-          "verdict there")
+          and matrix.get("3.8", {}).get("PF-05", {}).get("measured", True)
+          and "Esri default" in verdict("3.8", "PF-05")[1],
+          "the 3.8 user.config holds no display setting, so PF-05 reports "
+          "Esri's default engine there")
     for label in ("3.7", "an unknown release"):
         status, _r, observed = verdict(label, "DL-05")
         check(status == "Fail" and SOURCE_PRO not in observed
