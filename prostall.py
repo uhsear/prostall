@@ -12268,6 +12268,11 @@ def probe_memory(env, facts):
                          facts.get("low_vm_events"))
 
 
+STORAGE_DISK_ROLES = {"system drive": "system", "Pro install folder": "install",
+                      "conda environments": "conda",
+                      "project": "recent projects"}
+
+
 def probe_disk(env, facts):
     # Keyed on the lower-cased root, so C:\ and c:\ are one volume and every
     # reason Pro writes there is kept on it.
@@ -12296,6 +12301,14 @@ def probe_disk(env, facts):
     for path, _when, cls in (facts.get("recent") or []):
         if cls in ("LOCAL", "ONEDRIVE"):
             add(path, "recent projects")
+    # The PF-44/PF-58 volume set adds what the guesses above miss: ARCTMPDIR,
+    # TEMP and TMP from the registry, and the PythonCondaRoot value.
+    local_roles, remote_roles = storage_roles(env, facts)
+    for letter, role_list in local_roles:
+        for role in role_list:
+            add(letter, STORAGE_DISK_ROLES.get(role, role))
+    for role, path in remote_roles:
+        add(path, STORAGE_DISK_ROLES.get(role, role))
     network = env.network_drives()
     volumes = []
     unread = []
@@ -17158,6 +17171,20 @@ def _self_test_body():
           "a OneDrive-synced project adds the local volume it sits on: PF-13 "
           "used to read only volumes of projects classed LOCAL  "
           "<-- pinned defect")
+    full_e = {"c:\\": (500 * gib, 300 * gib), "e:\\": (500 * gib, 2 * gib)}
+    scratch_env = disk_env(None, full_e)
+    scratch_env._reg[_norm(ENVIRONMENT_KEYS[0][1])] = {"ARCTMPDIR": r"E:\Scratch"}
+    scratch = probe_disk(scratch_env, {})
+    conda_env = disk_env(None, full_e)
+    conda_env._reg[_norm(PRO_REG_KEY)]["PythonCondaRoot"] = r"E:\conda"
+    conda_low = probe_disk(conda_env, {})
+    check(scratch["status"] == "Warn"
+          and "E: (ARCTMPDIR)" in scratch["result"]
+          and conda_low["status"] == "Warn"
+          and "E: (conda)" in conda_low["result"],
+          "an ARCTMPDIR or a PythonCondaRoot on a full E: warns and names E:: "
+          "PF-13 read only the process TEMP and a guessed conda folder and "
+          "passed  <-- pinned defect")
 
     off_cim = {"Enabled": False, "Active": False}
     check(decide_offline_files(None, off_cim)["status"] == "Pass",
