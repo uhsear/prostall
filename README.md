@@ -423,12 +423,16 @@ recovery lead for the lost work into the performance section and out of the act-
   share folders are timed, and one folder that cannot be listed turns an otherwise fast reading
   into `Info`: the folder nobody could list is the likely culprit.
 - **PF-17, Defender.** The `N/A: Must be an administrator to view exclusions` line is recognised and
-  never compared as a path. Real-time scanning off, or lists hidden by
+  never compared as a path. So is any entry in the path list that does not
+  start like a path (a drive, `\\`, `%` or `*`), because Defender may word that line in the
+  Windows language; whether it does is unconfirmed. Real-time scanning off, or lists hidden by
   `HideExclusionsFromLocalAdmins`, are `Info` too. Defender expands variables as LocalSystem, so an
   exclusion written as `%APPDATA%\ESRI` covers the system profile, not the editor's folder, and is
   reported that way. An asterisk in a folder path stands for exactly one folder, and the folders it
   names and their subfolders are covered. The baseline is this tool's, not an Esri list. Review it
-  against your antivirus standard.
+  against your antivirus standard. Under a 32-bit Python, `%ProgramFiles%` is read as the 64-bit
+  folder (`ProgramW6432`), as Defender expands it. `HideExclusionsFromLocalUsers` is shown when
+  Defender reports it and decides nothing.
 - **PF-22, the `.aprx`.** The project file is opened only when DL-12 found Pro closed. Pro running,
   or a process list that could not be read, refuses the read, because a read holds the file open
   while Pro may be saving it. Only the three newest recent projects are opened.
