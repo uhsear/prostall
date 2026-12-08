@@ -1087,7 +1087,10 @@ def decide_placeholders(roots, inspected, placeholders, sense=None):
             title=title,
             result="No online-only files today, but Storage Sense can turn "
                    "files in a OneDrive project online-only.",
-            observed=observed,
+            # The project path goes first: the DL-07 cleanup script targets
+            # the folder of the first path, and the scanned root's parent is
+            # not the project.
+            observed=sense_lines + observed[:1],
             expected="No dehydrated items, and no policy that dehydrates a "
                      "project on the system drive.",
             impact=sense_impact, fix=sense_fix)
@@ -7886,6 +7889,14 @@ def self_test():
           "stands and says no scan ran")
     check(sense(scanned=False)["status"] == "Info",
           "and with no risk it stays the Info it always was")
+    keep_script = [script for title, what, script in cleanup_scripts(got07)
+                   if title.startswith("Keep the project folder")]
+    check(len(keep_script) == 1
+          and "$Folder = %s\n" % _ps_quote(ss_projects + r"\Roads")
+          in keep_script[0],
+          "the keep-on-device script for a Storage Sense warning with no "
+          "placeholder targets the project folder, not the parent of the "
+          "Projects root  <-- pinned defect")
     with_placeholder = make_check(**decide_placeholders(
         ["r"], 40, [r"C:\OneDrive\P\a.gdbtable"],
         {"projects": [r"C:\OneDrive\P\P.aprx"], "allow": 1, "days": 30,
