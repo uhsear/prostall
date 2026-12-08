@@ -337,7 +337,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-eight checks. The thirteen that bear on lost edits run first and print first, because
+Forty checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -368,7 +368,7 @@ silent edit loss outranks every performance finding.
 | PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
 | PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. |
-| PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (software and virtual display adapters are not counted), because the setting then changes nothing. |
+| PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (counted the PF-59 way, so software, virtual and emulated display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
@@ -381,12 +381,14 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-34 | Whether this is a remote or virtual desktop, and whether a Windows Server host runs more than one active session. Esri does not support several concurrent Pro sessions on one server. |
 | PF-38 | Compatibility settings Windows stores for `ArcGISPro.exe` (run as administrator, an older-Windows mode, a reduced colour mode), read from the user, machine and 32-bit machine keys. A high-DPI setting alone is `Info`. |
 | PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.8 and later needs at version 132 or later. |
 | PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
 | PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. |
 | PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. |
 | PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
+| PF-59 | The graphics adapters, from the display class key: whether a real card exists, its video memory, whether the displays need more, the driver's age and whether Microsoft supplied it. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -454,6 +456,23 @@ recovery lead for the lost work into the performance section and out of the act-
   be read, or is longer than 1 MB, is `Info`, never `Pass`. Copies under Pro's search index do
   not count as remote-data use. The `user.config` names and their True/False spelling are
   unconfirmed against a profile that changed them.
+- **PF-59, graphics.** Video memory is read from the 64-bit `HardwareInformation.qwMemorySize`. The
+  32-bit `MemorySize` and WMI `AdapterRAM` saturate near 4 GB, so a 12 GB card reads as 4 GB. When
+  only the 32-bit value exists the check says it is capped and does not judge memory. A real
+  adapter is a PCI or ACPI device. Virtual and indirect display drivers (`root\`), Hyper-V Video
+  (`vmbus\`), the Microsoft basic display driver and an emulated card such as VMware SVGA (by its
+  name, which only ever excludes) are listed and not counted, and their outputs
+  add no pixels to the display total. Without a real adapter the check warns on a client console and
+  is `Info` on a server or a remote session. The 7.5 GB floor (Esri recommends 8 GB and sets no
+  minimum), the 4K pixel total and the 24-month driver age are this tool's allowances, not Esri's.
+  Integrated graphics is told by name, which is a heuristic.
+- **PF-34, remote sessions.** Reads `GetSystemMetrics(SM_REMOTESESSION)`, the session count from
+  `WTSEnumerateSessionsW` (counts only, no names, active sessions other than session 0) and the
+  installation type. A server warns only with more than one active session, and the text says it
+  "may be multi-session", because Windows Server allows two administrator sessions. A remote
+  session is `Info` when it has a real graphics adapter and when PF-59 gave no answer, and warns
+  when it has none. `SESSIONNAME` only names the protocol. PCoIP and Blast may leave the remote
+  metric at 0, which is unconfirmed.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -817,6 +836,13 @@ Every Windows, Esri and Defender behaviour the newer checks rely on, and where i
   an archived 2015 page. The current
   [Get-NetAdapterPowerManagement](https://learn.microsoft.com/en-us/powershell/module/netadapter/get-netadapterpowermanagement)
   page names the cmdlet and its output class and does not list the values.
+- Remote session metrics: [GetSystemMetrics](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmetrics),
+  and Esri on [virtualization](https://doc.esri.com/en/arcgis-pro/latest/get-started/virtualization-overview.html)
+  and [Citrix](https://doc.esri.com/en/arcgis-pro/latest/get-started/citrix-on-premises-vdi.html).
+- Graphics: [ArcGIS Pro system requirements](https://doc.esri.com/en/arcgis-pro/latest/get-started/arcgis-pro-system-requirements.html)
+  for video memory, 4K and driver advice. Microsoft documents `AdapterRAM` as a 32-bit value in
+  [Win32_VideoController](https://learn.microsoft.com/en-ie/Windows/Win32/cimwin32prov/win32-videocontroller).
+  `qwMemorySize` is not documented there and was confirmed only on a test workstation.
 - Mapped drive letters: [GetDriveTypeW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
   answers `DRIVE_REMOTE` (4) for a remote (network) drive.
 - The Diagnostic Monitor shortcut and its six tabs:
