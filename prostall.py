@@ -16208,10 +16208,15 @@ def summarize(passed, failed, skipped=0):
 
 # The run defaults a self-test clears while it runs. A value the operator set
 # in the configuration block would otherwise reach the live end-to-end run:
-# a host to probe, a folder to write to, a browser to open.
+# a host to probe, a folder to write to, a browser to open. The rest go back
+# to their shipped values, because assertions pin the shipped behaviour: a
+# copy locked with ALLOW_APPLY False must still pass its own self-test. A
+# table is replaced by a copy with every id set to the value given.
 _QUIET_DEFAULTS = (("SDE_SERVER", None), ("PORTAL", None),
                    ("REPORT_DIR", None), ("HTML_FILE", None),
-                   ("OPEN_HTML", False))
+                   ("OPEN_HTML", False), ("ALLOW_APPLY", True),
+                   ("HTML_ORG_NAME", ""), ("CHECKS_ENABLED", True),
+                   ("FIXES_ENABLED", True))
 
 
 # The running self-test's tallies, so a body that dies midway still ends with
@@ -16230,6 +16235,8 @@ def self_test():
     """
     saved = dict([(name, globals()[name]) for name, _quiet in _QUIET_DEFAULTS])
     for name, quiet in _QUIET_DEFAULTS:
+        if isinstance(saved[name], dict):
+            quiet = dict.fromkeys(saved[name], quiet)
         globals()[name] = quiet
     outer = dict(_SELF_TEST_TALLY)   # a self-test that runs self_test
     _SELF_TEST_TALLY.clear()
@@ -23029,7 +23036,10 @@ def _self_test_body():
     configured = {"SDE_SERVER": "gisdb01", "PORTAL": "gis.example.org",
                   "REPORT_DIR": os.path.join(defaults_dir, "reports"),
                   "HTML_FILE": os.path.join(defaults_dir, "page.html"),
-                  "OPEN_HTML": True}
+                  "OPEN_HTML": True, "ALLOW_APPLY": False,
+                  "HTML_ORG_NAME": "Example County GIS",
+                  "CHECKS_ENABLED": dict(CHECKS_ENABLED, **{"DL-13": False}),
+                  "FIXES_ENABLED": dict(FIXES_ENABLED, **{"AP-02": False})}
     probed = []
     seen = {}
 
@@ -23071,11 +23081,21 @@ def _self_test_body():
               and not os.path.exists(configured["HTML_FILE"])
               and FakeEnv.opened == [],
               "and writes no report and opens no page  <-- pinned defect")
-        check(seen["inside"] == {"SDE_SERVER": None, "PORTAL": None,
-                                 "REPORT_DIR": None, "HTML_FILE": None,
-                                 "OPEN_HTML": False},
+        inside = seen["inside"]
+        check(dict([(n, inside[n]) for n in knobs[:5]])
+              == {"SDE_SERVER": None, "PORTAL": None,
+                  "REPORT_DIR": None, "HTML_FILE": None,
+                  "OPEN_HTML": False},
               "because every run default is cleared while the body runs  "
               "<-- pinned defect")
+        check(inside["ALLOW_APPLY"] is True and inside["HTML_ORG_NAME"] == ""
+              and inside["CHECKS_ENABLED"] == dict.fromkeys(CHECKS_ENABLED,
+                                                            True)
+              and inside["FIXES_ENABLED"] == dict.fromkeys(FIXES_ENABLED,
+                                                           True),
+              "and ALLOW_APPLY, HTML_ORG_NAME and every check and fix go back "
+              "to their shipped values, so a locked copy passes its own "
+              "self-test  <-- pinned defect")
         check(dict([(n, globals()[n]) for n in knobs]) == configured,
               "and put back afterwards, so the operator's values survive  "
               "<-- pinned defect")

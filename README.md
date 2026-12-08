@@ -410,8 +410,10 @@ off.
 Nothing in the block arms `--apply`; it stays a command-line flag. The self-test clears
 `SDE_SERVER`, `PORTAL`, `REPORT_DIR`, `HTML_FILE` and `OPEN_HTML` while it runs, and puts them back
 afterwards. Setting them there therefore never makes `--self-test` probe a host, write a report or
-open a browser. Changing a threshold can still fail the assertions that pin a verdict at the
-shipped value.
+open a browser. It also sets `ALLOW_APPLY` to `True`, `HTML_ORG_NAME` to `""` and every id in
+`CHECKS_ENABLED` and `FIXES_ENABLED` to `True` while it runs, so a locked copy passes its own
+self-test. Changing any other value, such as a threshold, can still fail the assertions that pin a
+verdict at the shipped value.
 
 ## What it checks
 
