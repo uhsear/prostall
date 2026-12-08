@@ -11525,7 +11525,7 @@ def probe_backup(env, facts):
     home = ("NETWORK" if "NETWORK" in classes
             else classes[0] if classes else "unknown")
     return decide_backup(path, settings, home,
-                         env.reg(PRO_REG_KEY, "Version"), facts["admin"],
+                         pro_reg(env, "Version"), facts["admin"],
                          facts["admin_state"])
 
 
@@ -12808,8 +12808,8 @@ def probe_platform(env, facts):
     # PF-04 publishes facts["pro_release"] from the exe. The registry release
     # stands in only when PF-04 did not run. Compared on major.minor only.
     release = (facts.get("pro_release")
-               or env.reg(PRO_REG_KEY, "RealVersion")
-               or env.reg(PRO_REG_KEY, "Version"))
+               or pro_reg(env, "RealVersion")
+               or pro_reg(env, "Version"))
     build, _ubr, kind, _edition = env.windows_build() or (None,) * 4
     return decide_platform(build, kind, release, env.cpu_info())
 
@@ -18582,6 +18582,12 @@ def _self_test_body():
           and "stay on this computer and are not synced" in in_38["result"],
           "probe_backup hands the registry's Pro version to the decision: "
           "3.8 and OneDrive is no warning  <-- pinned defect")
+    per_user = fake_sick()
+    per_user._reg[_norm(PRO_REG_KEY)].pop("Version", None)
+    per_user._reg.setdefault(_norm(PRO_USER_KEY), {})["Version"] = "3.8"
+    check(probe_backup(per_user, backup_facts)["result"] == in_38["result"],
+          "a per-user install (version under HKCU) gets the same DL-03 text "
+          "as a per-machine one  <-- pinned defect")
     backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.4"
     check("unconfirmed for this version"
           in probe_backup(backup_env, backup_facts)["result"],
@@ -27695,6 +27701,15 @@ def _self_test_body():
           and probe_platform(powered, {})["status"] == "Warn",
           "the release the version check published wins over the registry "
           "one, and the registry one is the fallback")
+    machine_verdict = probe_platform(powered, {})
+    machine_values = powered._reg.pop(_norm(PRO_REG_KEY))
+    powered._reg[_norm(PRO_USER_KEY)] = machine_values
+    user_verdict = probe_platform(powered, {})
+    powered._reg[_norm(PRO_REG_KEY)] = powered._reg.pop(_norm(PRO_USER_KEY))
+    check(user_verdict == machine_verdict
+          and "3.8" in _join(machine_verdict["observed"]),
+          "a per-user install (release under HKCU) is judged like a "
+          "per-machine one  <-- pinned defect")
 
     registry_calls = []
 
