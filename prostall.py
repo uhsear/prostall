@@ -1971,7 +1971,8 @@ def decide_mapped_drives(drives, elevated, pro_paths, error=None):
             observed="HKCU\\Network holds no drive letter.",
             expected="No remembered drive that is not connected.")
     lines = []
-    dead_used = []
+    dead_used = []      # 1201 and a Pro path on it: the only Warn
+    used = []           # 1201 or 2250 and a Pro path on it
     states = []
     for letter, remote, code, dtype in drives:
         if code == WNET_CONNECTED:
@@ -1988,9 +1989,11 @@ def decide_mapped_drives(drives, elevated, pro_paths, error=None):
         states.append(code)
         lines.append("%s: %s  %s  [drive type %s]"
                      % (letter, remote or "<no remote path>", state, dtype))
-        if code == WNET_UNAVAILABLE and [
+        if code in (WNET_UNAVAILABLE, WNET_NOT_CONNECTED) and [
                 p for p in pro_paths if uses_drive_letter(p, letter)]:
-            dead_used.append(letter)
+            used.append(letter)
+            if code == WNET_UNAVAILABLE:
+                dead_used.append(letter)
     if dead_used and not elevated:
         return dict(
             cid="PF-37", category="Network", status="Warn", title=title,
@@ -2012,10 +2015,14 @@ def decide_mapped_drives(drives, elevated, pro_paths, error=None):
         if dead_used:
             note = ("Drive %s: is not connected and Pro uses it, but this "
                     "run is elevated, so it may be a different logon session."
-                    % ", ".join(dead_used))
+                    % ", ".join(used))
+        elif used:
+            note = ("Pro uses drive %s:, which is not connected in this "
+                    "logon session. It may be mapped in another session."
+                    % ", ".join(used))
         elif WNET_UNAVAILABLE in states or WNET_NOT_CONNECTED in states:
             note = ("A remembered drive is not connected, and no recent "
-                    "project or connection uses it. Slow folder browsing "
+                    "project or connection file uses it. Slow folder browsing "
                     "from such a drive is community-reported, not measured "
                     "here.")
         else:
@@ -8482,6 +8489,23 @@ def self_test():
               and "different logon session" in elevated_dead["result"],
               "an elevated run never warns about a dead drive: the drive may be "
               "mapped in another logon session  <-- pinned defect")
+        other_session = mapped_check(drives(2250), paths=[r"Z:\a.aprx"])
+        check(other_session["status"] == "Info"
+              and "Pro uses drive Z:" in other_session["result"]
+              and "no recent project" not in other_session["result"],
+              "a 2250 drive that a Pro path uses is Info and does not say "
+              "that nothing uses it  <-- pinned defect")
+        unused_2250 = mapped_check(drives(2250), paths=[r"C:\a.aprx"])
+        check(unused_2250["status"] == "Info"
+              and "no recent project or connection file uses it"
+              in unused_2250["result"],
+              "a 2250 drive no Pro path uses says that no project or "
+              "connection file uses it")
+        check(mapped_check(drives(2250), elevated=True,
+                           paths=[r"Z:\a.aprx"])["status"] == "Info"
+              and mapped_check(drives(0) + drives(2250, "Y"),
+                               paths=[r"Y:\a.aprx"])["status"] == "Info",
+              "a 2250 drive never warns, elevated or not")
         admin_none = mapped_check([], elevated=True)
         check(admin_none["status"] == "Info" and admin_none["measured"] is False,
               "an elevated run that finds no drive is Info and unmeasured")
