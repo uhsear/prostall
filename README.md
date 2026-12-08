@@ -1,7 +1,8 @@
 # prostall
 
 Diagnose why ArcGIS Pro is slow on this workstation, and never report a finding the machine did
-not produce. Read-only by default: nothing changes, and no host is contacted unless you name it.
+not produce. Read-only by default: nothing changes, and no host is contacted unless you pass
+`--sde-server` or `--portal`.
 Three flags write: `--report` creates three new files in a folder you name, `--html` writes one web
 page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click.
 
@@ -212,6 +213,13 @@ and `types` for the self-test.
 It runs on ArcGIS Pro's Python and on a plain `python3`. `arcpy` is not used and the `arcgis`
 package is not needed.
 
+Supported Pro releases: 3.6, 3.7 and 3.8, including 3.8 Patch 1. Only 3.8 with Patch 1 was run
+live (see the next section). The self-test drives every check through a stand-in machine for
+3.6, 3.7, 3.8, 3.8 Patch 1 and a release it cannot read. These checks change with the release:
+PF-36 (Concurrent Use is a `Warn` from 3.7), PF-46 (the Windows list applies from 3.8), PF-39
+(WebView2 from 3.8), DL-16 (OneDrive support from 3.8) and DL-03 (OneDrive project backups stay
+on the computer from 3.8). Treat a result on 3.6 or 3.7 as proven against the stand-in only.
+
 ```
 git clone https://github.com/uhsear/prostall.git
 python prostall.py --self-test
@@ -332,7 +340,11 @@ python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Tem
 ```
 
 That adds two TCP connects, each bounded by `--timeout`, and a name lookup for the database server
-(PF-32), which `--timeout` does not bound. It also writes the report as text, JSON and HTML, and
+(PF-32), which `--timeout` does not bound. `--portal` adds more requests: one HTTPS `HEAD /` to the
+portal (PF-41), a TLS handshake with it and a TCP connect to each of up to 6 revocation and issuer
+hosts its certificate names (PF-40), a fetch of the PAC script if Windows has one (PF-35), and a
+second name lookup for each host (PF-57). The revocation hosts and the PAC host are named by the
+certificate and by Windows, not by you. It also writes the report as text, JSON and HTML, and
 opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 
 ## Usage
@@ -473,7 +485,8 @@ recovery lead for the lost work into the performance section and out of the act-
   check `Info`, not a verdict either way. The same holds when the Pro release cannot be read:
   with clones present and nothing to compare them with, the check is `Info`. A third-party package or add-in that breaks the cache
   build cannot be told apart from a working one by reading files, so the fix names it and the
-  check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure. Besides
+  check does not grade it. The folder of geoprocessing XML logs is listed and never graded,
+  because no source ties it to a slow start. Besides
   the default `ESRI\conda\envs` folder, it lists the folders named in `envs_dirs` in
   `%USERPROFILE%\.condarc` and in a file `%CONDARC%` names; other `.condarc` locations and
   `CONDA_ENVS_PATH` are not read. A named environment that is in none of those folders, nor in the
@@ -715,9 +728,11 @@ recovery lead for the lost work into the performance section and out of the act-
 - **DL-10, PF-19 and DL-12, a name or a list nobody could read.** A host name that does not resolve
   is `Info` and unmeasured. It is not `Fail`, because nothing reached the server, and it does not
   reach the act-first list. A refused or timed-out connect to a name that did resolve still fails.
-  A `tasklist` that fails is `Info`, never an empty list that reads as a closed Pro. Only Pro in the
-  running session counts, so another editor's Pro on a terminal server does not block this one. The
-  rows are read as CSV by column, so a localized Windows does not change the answer.
+  A `tasklist` that fails is `Info`, never an empty list that reads as a closed Pro. Only Pro run
+  by this account counts, in this session or in another one, because it shares this account's
+  cache. Another user's Pro on a terminal server, or one whose owner cannot be read, is a note
+  under `Pass`. The rows are read as CSV by column, so a localized Windows does not change the
+  answer.
 
 - **DL-15, conflict copies.** Only file names are read. No file is opened, so no placeholder is
   downloaded. Each project folder and each folder directly under it is listed one level deep, and
@@ -1035,8 +1050,10 @@ so a profile called `o'brien` still gives a line that parses.
 - DL-04 cannot tell which adapter carries the session, so it warns on any physical adapter that is
   up. A Wi-Fi adapter left at the Windows default beside a wired adapter warns even when it carries
   no database session.
-- The Defender text that stands in for hidden lists is recognised in English only. On a localised
-  Windows build it would be compared as a path, and every baseline folder would read as missing.
+- A localised version of the Defender text that stands in for hidden lists is recognised in the
+  path list only, because it does not start like a path. If it appears only in the process list,
+  with an empty path list, it is not recognised. Whether Defender localises that text at all is
+  UNCONFIRMED.
 - Four Defender strings are UNCONFIRMED, because no Microsoft page lists them and no machine here
   produced them: the running modes `SxS Passive Mode` and `Not running`, the layout of a
   Controlled Folder Access event (field names `Path` and `Process Name`, and the seventh and eighth
