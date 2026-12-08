@@ -2647,21 +2647,31 @@ def from_long_path(path):
     return path
 
 
-def note_unreadable(record, count):
-    """Say on a finished record that some entries could not be read.
+def note_unreadable(record, count, grades_on_walk=True):
+    """Say on a finished record that some entries were skipped.
 
     A size or a count taken from a walk that skipped entries is a lower
     bound, and the report has to say so instead of showing it as a total.
+    A Pass that rests on that walk is not a clean result, because the skipped
+    part could hold what the check looks for, so it becomes Info. A probe
+    whose Pass comes from somewhere else (the registry) passes
+    grades_on_walk=False and keeps it.
+
+    The wording must stay outside NOT_MEASURED: make_check refuses a
+    Pass or Warn whose Observed text says it measured nothing, and a note that
+    trips that turns a real finding into Skipped.
     """
     if not count:
         return record
-    text = ("%d entries could not be read, so the sizes and counts are "
-            "a lower bound." % count)
+    text = ("%d entries were skipped because they could not be opened, so "
+            "the sizes and counts are a lower bound." % count)
     observed = record.get("observed") or []
     if not isinstance(observed, (list, tuple)):
         observed = [observed]
     record["observed"] = list(observed) + [text]
     record["result"] = "%s %s" % (record.get("result", ""), text)
+    if grades_on_walk and record.get("status") == "Pass":
+        record["status"] = "Info"
     return record
 
 
@@ -3506,9 +3516,6 @@ def probe_caches(env, facts):
                  and (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
     record = decide_caches(path, True, total, len(files), stamp(oldest),
                            (now - oldest) / 86400.0, stale)
-    # A "normal size" Pass on a walk that skipped entries was not measured.
-    if unreadable and record["status"] == "Pass":
-        record["status"] = "Info"
     return note_unreadable(record, len(unreadable))
 
 
@@ -3597,9 +3604,10 @@ def probe_roaming(env, facts):
         if image and expand_vars(env, image).rstrip("\\/").lower() == profile:
             roaming = bool(env.reg("%s\\%s" % (root, sid), "CentralProfile"))
             break
+    # The roaming Pass comes from the registry, not from the walk.
     return note_unreadable(
         decide_roaming(roaming, sum([e.size for e in files]), len(files)),
-        len(unreadable))
+        len(unreadable), grades_on_walk=False)
 
 
 def probe_symbology(env, facts):
@@ -6116,8 +6124,8 @@ def self_test():
                 tree={cache_root: cache_dirs, cache_root + "\\a": [],
                       cache_root + "\\b": []},
                 unreadable=[cache_root + "\\a", cache_root + "\\b"]), {})
-    check("2 entries could not be read" in blind_cache["result"]
-          and "2 entries could not be read" in _join(blind_cache["observed"]),
+    check("2 entries were skipped" in blind_cache["result"]
+          and "2 entries were skipped" in _join(blind_cache["observed"]),
           "a cache walk that could not open two folders says so in both the "
           "result and the evidence  <-- pinned defect")
     check(blind_cache["status"] == "Info",
@@ -6131,7 +6139,7 @@ def self_test():
                            (cache_root + "\\a", []), (cache_root + "\\b", [])]),
                 unreadable=[cache_root + "\\a"]), {})
     check(stale_blind["status"] == "Warn"
-          and "1 entries could not be read" in stale_blind["result"],
+          and "1 entries were skipped" in stale_blind["result"],
           "a Warn found in what could be read stays a Warn, and still says "
           "that part of the folder was not read")
     check(probe_caches(
@@ -6143,8 +6151,8 @@ def self_test():
     check(note_unreadable(plain, 0) is plain and plain["result"] == "r",
           "no unreadable entries leaves the record untouched")
     check(note_unreadable({"result": "r", "observed": "line"}, 3)["observed"]
-          == ["line", "3 entries could not be read, so the sizes and counts "
-                      "are a lower bound."],
+          == ["line", "3 entries were skipped because they could not be opened, "
+                      "so the sizes and counts are a lower bound."],
           "a text observed line is kept and the note is added after it")
     check(note_unreadable({"result": "r"}, 1)["observed"][-1].startswith(
         "1 entries"), "a record with no observed lines still gets the note")
@@ -6155,7 +6163,7 @@ def self_test():
                 tree={temp_root: [("ArcGISProTemp1", 0, 0, 0, True)],
                       scratch: [("sub", 0, 0, 0, True)], scratch + "\\sub": []},
                 unreadable=[scratch + "\\sub"]), {})
-    check("1 entries could not be read" in blind_temp["result"],
+    check("1 entries were skipped" in blind_temp["result"],
           "a leftover session folder with an unreadable part says so, because "
           "a project file inside it could be the unsaved work  "
           "<-- pinned defect")
@@ -6168,7 +6176,7 @@ def self_test():
                       index_root + "\\Connections\\y": []},
                 unreadable=[index_root + "\\ResourceIndex\\x",
                             index_root + "\\Connections\\y"]), {})
-    check("2 entries could not be read" in blind_index["result"],
+    check("2 entries were skipped" in blind_index["result"],
           "the index sizes count unreadable entries from both folders it "
           "walks")
     roaming_root = r"C:\Users\editor\AppData\Roaming\ESRI"
@@ -6176,7 +6184,7 @@ def self_test():
         FakeEnv(envvars={"APPDATA": r"C:\Users\editor\AppData\Roaming"},
                 tree={roaming_root: [("x", 0, 0, 0, True)], roaming_root
                       + "\\x": []}, unreadable=[roaming_root + "\\x"]), {})
-    check("1 entries could not be read" in blind_roaming["result"],
+    check("1 entries were skipped" in blind_roaming["result"],
           "the roaming folder size says when part of it was not read")
     history_dir = (r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro"
                    r"\ArcToolbox\History")
@@ -6185,8 +6193,92 @@ def self_test():
                          "APPDATA": r"C:\Users\editor\AppData\Roaming"},
                 tree={history_dir: [("h.xml", 10, 1, 0, False)]},
                 unreadable=[history_dir]), {})
-    check("1 entries could not be read" in blind_history["result"],
+    check("1 entries were skipped" in blind_history["result"],
           "the geoprocessing history count says when its folder was not read")
+
+    # The note goes through add_check in a real run, and the probe tests above
+    # never did: a note that says "could not be read" turned every one of
+    # these into a Skipped check, because make_check refuses that phrase.
+    def recorded(record):
+        return add_check([], **record)
+
+    check(not says_unmeasured(note_unreadable({"observed": "x"}, 1)
+                              ["observed"][-1]),
+          "the note about skipped entries is not worded as an unmeasured "
+          "check, so it cannot trip the gate  <-- pinned defect")
+    check(recorded(stale_blind)["status"] == "Warn"
+          and recorded(stale_blind)["id"] == "PF-06",
+          "a stale-cache Warn on a partly read folder survives add_check "
+          "instead of becoming Skipped  <-- pinned defect")
+    work_temp = probe_protemp(
+        FakeEnv(envvars={"TEMP": temp_root},
+                tree={temp_root: [("ArcGISProTemp1", 0, 0, 0, True)],
+                      scratch: [("a.aprx", 10, 0, 0, False),
+                                ("sub", 0, 0, 0, True)],
+                      scratch + "\\sub": []},
+                unreadable=[scratch + "\\sub"]), {})
+    check(recorded(work_temp)["status"] == "Warn"
+          and recorded(work_temp)["dataloss"] is True
+          and "1 entries were skipped" in recorded(work_temp)["result"],
+          "a leftover project file plus one unreadable subfolder stays a "
+          "data-loss Warn, because the recovery lead must not vanish when a "
+          "walk was partial  <-- pinned defect")
+    net_index = probe_index(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={index_root + "\\ResourceIndex": [("x", 0, 0, 0, True)],
+                      index_root + "\\ResourceIndex\\x": []},
+                unreadable=[index_root + "\\ResourceIndex\\x"]),
+        {"settings": {"IndexNetworkConnections": "True"}})
+    check(recorded(net_index)["status"] == "Warn"
+          and recorded(blind_index)["status"] == "Info",
+          "the search index Warn survives add_check, and an Info stays Info")
+    profile_list = (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                    r"\ProfileList")
+    home_dir = r"C:\Users\editor"
+    for central, want in ((None, "Pass"), (1, "Warn")):
+        roamed = probe_roaming(
+            FakeEnv(envvars={"APPDATA": r"C:\Users\editor\AppData\Roaming",
+                             "USERPROFILE": home_dir},
+                    reg={profile_list + "\\S-1": dict(
+                        [("ProfileImagePath", home_dir)]
+                        + ([("CentralProfile", central)] if central else []))},
+                    subkeys={profile_list: ["S-1"]},
+                    tree={roaming_root: [("x", 0, 0, 0, True)],
+                          roaming_root + "\\x": []},
+                    unreadable=[roaming_root + "\\x"]), {})
+        check(recorded(roamed)["status"] == want
+              and "1 entries were skipped" in roamed["result"],
+              "the roaming %s survives add_check and keeps its status when "
+              "a subfolder was skipped, because the registry decides it, not "
+              "the size  <-- pinned defect" % want)
+    gp_probe = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                reg={PRO_REG_KEY: {"Version": "3.4"}},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check(recorded(gp_probe)["status"] == "Info",
+          "a geoprocessing Pass whose history count came from a skipped "
+          "folder is Info, not a clean result  <-- pinned defect")
+    gp_warn = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                reg={PRO_REG_KEY: {"Version": "3.4"},
+                     r"HKCU\Environment": {"PYTHONHOME": r"C:\py"}},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check(recorded(gp_warn)["status"] == "Warn"
+          and recorded(gp_warn)["id"] == "PF-30",
+          "a geoprocessing Warn found elsewhere survives add_check when the "
+          "history folder was skipped  <-- pinned defect")
+    check(note_unreadable({"result": "r", "status": "Pass"}, 2)["status"]
+          == "Info"
+          and note_unreadable({"result": "r", "status": "Warn"}, 2)["status"]
+          == "Warn"
+          and note_unreadable({"result": "r", "status": "Pass"}, 2,
+                              grades_on_walk=False)["status"] == "Pass",
+          "a Pass on a skipped walk becomes Info, a Warn stays, and a Pass "
+          "that does not rest on the walk is kept")
 
     # P11: the extended-length path form, as strings, so it runs anywhere.
     check(to_long_path(r"C:\Users\editor\x") == "\\\\?\\C:\\Users\\editor\\x",
