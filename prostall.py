@@ -97,6 +97,9 @@ CHECKS_ENABLED = {
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
     "PF-56": True,   # Project and geodatabase path length
+    "PF-44": True,   # Disk type under Pro's folders
+    "PF-53": True,   # Temporary folder location
+    "PF-58": True,   # BitLocker on Pro's drives
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -332,6 +335,38 @@ ADDIN_FOLDER_KEYS = (
     ("user", PRO_USER_KEY + r"\Settings\Add-In Folders"),
     ("machine", PRO_REG_KEY + r"\Settings\Add-In Folders"),
 )
+
+# The variables that decide where Pro writes temporary files, in the order Esri
+# documents: ARCTMPDIR (Pro 3.1 and later), then TMP, then TEMP.
+TEMP_VARIABLES = ("ARCTMPDIR", "TMP", "TEMP")
+_FULL_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_UNEXPANDED = re.compile(r"%[^%]+%")
+
+# MSFT_PhysicalDisk integers. The enum names are text a localized Windows might
+# translate, so only the numbers are read. 3 is a hard disk, 4 an SSD and 5
+# storage-class memory; 0 is what a virtual disk or a RAID set reports.
+MEDIA_NAMES = {0: "unspecified", 3: "HDD", 4: "SSD", 5: "SCM"}
+MEDIA_HDD = 3
+MEDIA_FAST = (4, 5)
+BUS_NAMES = {7: "USB", 8: "RAID", 11: "SATA", 17: "NVMe"}
+BUS_USB = 7
+# A hard disk is graded only under these roles. A system drive or a conda
+# folder on a hard disk is listed, not graded.
+STORAGE_GRADED_ROLES = ("cache", "TEMP", "ARCTMPDIR", "project")
+
+# System.Volume.BitLockerProtection, the value File Explorer shows as a
+# padlock. Microsoft does not document this property. 2 reads as off on a
+# volume that is not protected; 1, 3 and 5 are the community mapping for
+# protection on (UNCONFIRMED). It is not the WMI ProtectionStatus scale, where
+# 1 is on and 2 is unknown, and the two must never share a table.
+BITLOCKER_ON = (1, 3, 5)
+BITLOCKER_OFF = (2,)
+# Win32_EncryptableVolume.EncryptionMethod.
+ENCRYPTION_METHODS = {
+    0: "not encrypted", 1: "AES 128 with diffuser",
+    2: "AES 256 with diffuser", 3: "AES 128", 4: "AES 256",
+    5: "hardware encryption, no software cost", 6: "XTS-AES 128",
+    7: "XTS-AES 256"}
 
 
 class UnmeasuredFinding(ValueError):
@@ -2231,7 +2266,8 @@ def cache_target_problem(path, shell_folders, names):
 
 
 def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
-                  stale_files, problem=None, default=None, newest=None):
+                  stale_files, problem=None, default=None, newest=None,
+                  location="LOCAL", configured=False):
     """PF-06. The local display and geoprocessing cache.
 
     Not a data-loss cause. It is the one folder that grows unattended and that
@@ -2247,8 +2283,19 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
     otherwise pass, and only as a line on a Warn or an absent cache. A scan
     that hit its limit cannot say which file is newest, so it never reports
     the folder as abandoned.
+
+    location is the class of the cache path: LOCAL, NETWORK or ONEDRIVE.
+    configured is True when the path came from Pro's own "Cache Path" setting
+    and False when it is the default. A cache on a share or in OneDrive is a
+    Warn and is never offered for the rename fix, which would move it across
+    the network. Esri allows a share, so that Warn is prostall's reading of
+    what a cache on the network costs. The OneDrive reading is prostall's own
+    too: sync and on-demand placeholders, not an Esri statement.
     """
     title = "Pro local cache"
+    off_machine = location in ("NETWORK", "ONEDRIVE")
+    where = "location: %s (%s)" % (location, "set in Pro" if configured
+                                   else "the default")
     extra = []
     if default and default["files"]:
         extra.append("Default cache %s: %s%s in %d files; newest %s"
@@ -2259,11 +2306,15 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
         return dict(
             cid="PF-06", category="Cache", status="Info",
             title=title,
-            result="There is no local cache folder yet.",
-            observed=["%s  <absent>" % path] + extra,
+            result=("The cache folder set in Pro does not exist, so Pro falls "
+                    "back to the default under local app data."
+                    if configured else
+                    "There is no local cache folder yet."),
+            observed=["%s  <absent>" % path, where] + extra,
             expected="Present, modest and self-clearing.", paths=[path])
     big, stale, ratio = cache_triggers(total_bytes, files, cache_files,
                                        stale_files)
+    parts = []
     if big or stale:
         why = []
         if big:
@@ -2274,19 +2325,28 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
                        "%d, %.0f%%, are older than %d days)"
                        % (stale_files, cache_files, ratio * 100.0,
                           CACHE_STALE_DAYS))
-        result = "The local cache %s." % " and ".join(why)
-    else:
-        result = ("The local cache is a normal size (%s)."
-                  % format_bytes(total_bytes))
+        parts.append("The local cache %s." % " and ".join(why))
+    if location == "NETWORK":
+        parts.append("The cache folder is on a network location, so every "
+                     "cache read and write crosses the network.")
+    elif location == "ONEDRIVE":
+        parts.append("The cache folder is inside a OneDrive folder, which "
+                     "syncs it and can turn its files into online-only "
+                     "placeholders. This is prostall's own reasoning, not an "
+                     "Esri statement.")
+    if not parts:
+        parts.append("The local cache is a normal size (%s)."
+                     % format_bytes(total_bytes))
+    result = " ".join(parts)
     observed = [path,
                 "%s in %d files; oldest %s; %d cache file(s) older than %d days"
                 % (format_bytes(total_bytes), files, oldest, stale_files,
                    CACHE_STALE_DAYS),
                 "stale fraction %.0f%%; size trigger %s; staleness trigger %s"
-                % (ratio * 100.0, big, stale)]
+                % (ratio * 100.0, big, stale), where]
     if problem:
         observed.append("not safe to move aside: %s" % problem)
-    status = "Warn" if (big or stale) else "Pass"
+    status = "Warn" if (big or stale or off_machine) else "Pass"
     unused = (status == "Pass" and extra and newest is not None
               and not default["limited"] and default["newest"] < newest)
     if unused:
@@ -2299,28 +2359,44 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
             fix="Pro no longer writes to the old default cache. With Pro "
                 "closed you can delete that folder yourself. prostall does "
                 "not delete it.")
+    if status != "Warn":
+        fix = NO_ACTION
+    elif off_machine and not problem:
+        # The menu path is UNCONFIRMED in the 3.8 interface, so it is labelled.
+        fix = ("In Pro's Display options (Project > Options > Display; that "
+               "path is not confirmed in Pro 3.8), set the cache "
+               "location to a folder on a local drive, ideally an SSD, then "
+               "restart Pro. prostall does not rename a cache that sits on "
+               "the network or in OneDrive, because that moves it across the "
+               "network.")
+    else:
+        # Esri's Display options page names the option; the menu path to it
+        # is UNCONFIRMED in the 3.8 interface, so the text gives no path.
+        fix = (("The cache folder is set to %s, and prostall will not move it "
+                "aside: %s. Point Pro's local cache at a folder of its own%s, "
+                "then run prostall again. "
+                % (path, problem, ", on a local drive" if off_machine else ""))
+               if problem else
+               "With Pro closed, run prostall with --apply to move the cache "
+               "folder aside; Pro builds a fresh one on the next start. "
+               "prostall renames the folder and never deletes it, and prints "
+               "the command to undo. ") + (
+               "To stop it growing, turn on \"Clear Cache each time the "
+               "application closes\" in Pro's Display options.")
     return dict(
         cid="PF-06", category="Cache", status=status,
         title=title, result=result, paths=[path],
         observed=observed + extra,
         expected="A display and geoprocessing cache Pro is actually reusing, "
                  "not months of orphaned cache files. Pro does not reliably "
-                 "purge these.",
+                 "purge these. A local folder, ideally on an SSD.",
         impact="A bloated cache slows Pro's start-up and map drawing over "
-               "time. It does not affect saved data.",
-        # Esri's Display options page names the option; the menu path to it
-        # is UNCONFIRMED in the 3.8 interface, so the text gives no path.
-        fix=((("The cache folder is set to %s, and prostall will not move it "
-               "aside: %s. Point Pro's local cache at a folder of its own, "
-               "then run prostall again. " % (path, problem)) if problem else
-              "With Pro closed, run prostall with --apply to move the cache "
-              "folder aside; Pro builds a fresh one on the next start. "
-              "prostall renames the folder and never deletes it, and prints "
-              "the command to undo. ")
-             + "To stop it growing, turn on \"Clear Cache each time the "
-               "application closes\" in Pro's Display options."
-             if status == "Warn" else NO_ACTION),
-        autofixable=(status == "Warn" and not problem))
+               "time. It does not affect saved data."
+               + (" A cache on a network or synced location also pays that "
+                  "location's delay on every read and write."
+                  if off_machine else ""),
+        fix=fix,
+        autofixable=(status == "Warn" and not problem and not off_machine))
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
@@ -3110,6 +3186,349 @@ def decide_addins(folders, cache_path, cached):
         expected="Add-in folders on this computer, or reachable quickly.",
         impact="If Pro still rebuilds its geoprocessing cache at every start, "
                "an add-in is the usual cause even when its folder is local.")
+
+
+# --------------------------------------- where Pro's files live: PF-44, 53, 58
+
+def _short_alias(short, name):
+    """True when short looks like the 8.3 alias of the longer name."""
+    match = re.match(r"^([^~]{1,6})~\d+(\.[^.]*)?$", short)
+    return bool(match) and name.startswith(match.group(1))
+
+
+def same_folder(first, second):
+    """True when two Windows folder paths name the same place, by text alone.
+
+    Case and a trailing backslash do not matter. A segment such as LONGNA~1 is
+    read as the short alias of a longer name that starts with the same letters,
+    because the registry and a process often spell one profile both ways.
+    ntpath.normcase does not resolve an alias, so the comparison does it. The
+    digit Windows picked is not checked (UNCONFIRMED for two names that share
+    a prefix).
+    """
+    left = ntpath.normcase(first or "").rstrip("\\").split("\\")
+    right = ntpath.normcase(second or "").rstrip("\\").split("\\")
+    if len(left) != len(right):
+        return False
+    for one, other in zip(left, right):
+        if one != other and not (_short_alias(one, other)
+                                 or _short_alias(other, one)):
+            return False
+    return True
+
+
+def folder_problem(path, exists):
+    """Why a configured folder cannot be used as written, or None."""
+    if not path:
+        return "is empty"
+    if _UNEXPANDED.search(path):
+        return "holds a %NAME% that Windows cannot expand"
+    if not _FULL_PATH.match(path):
+        return "is not a full path"
+    if exists is False:
+        return "does not exist"
+    return None
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_physical_disks(data):
+    """{"C:": [(media, bus), ...]} from the JSON the storage read printed.
+
+    None when the answer is not a map. A letter holds a list, one entry per
+    disk behind the volume. It can hold none (a Storage Spaces volume) or
+    several. An entry that is not two whole numbers is dropped, because a
+    guessed media type is worse than a missing one.
+    """
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for letter, disks in data.items():
+        out[("%s" % letter).upper()] = [
+            (d["media"], d["bus"]) for d in as_list(disks)
+            if isinstance(d, dict) and _is_int(d.get("media"))
+            and _is_int(d.get("bus"))]
+    return out
+
+
+def normalize_bitlocker(data):
+    """{"C:": (shell value, method)} from the JSON the BitLocker read printed.
+
+    Both parts are a whole number or None. The method is None unless the
+    session was elevated and the WMI class exists.
+    """
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for letter, row in data.items():
+        row = row if isinstance(row, dict) else {}
+        out[("%s" % letter).upper()] = tuple(
+            [row.get(k) if _is_int(row.get(k)) else None
+             for k in ("shell", "method")])
+    return out
+
+
+def _media_text(pairs):
+    return "; ".join(["%s on %s" % (MEDIA_NAMES.get(media, "unspecified"),
+                                    BUS_NAMES.get(bus, "bus %d" % bus))
+                      for media, bus in pairs])
+
+
+def decide_media(volumes, disks, reason, network):
+    """PF-44. The kind of disk under the folders Pro reads and writes.
+
+    volumes: [(letter, [role])], one per local drive letter. disks:
+    {letter: [(media, bus)]}, or None with reason when the read failed.
+    network: [(role, path)] for folders on a share, which have no local disk.
+
+    The worst disk under a drive decides. A hard disk is graded only under the
+    cache, TEMP, ARCTMPDIR or an active project. A USB bus is graded under any
+    role, because a USB SSD still reports a USB bus. A drive no disk could be
+    matched to, or one that reports media type 0, is Info and never Pass.
+    """
+    title = "Disk type under Pro's folders"
+    by_hand = ("Open Task Manager > Performance and look at the type shown "
+               "for each disk.")
+    expected = ("The display cache, the TEMP folder and the projects being "
+                "edited on an internal SSD. Esri recommends 32 GB or more "
+                "free on a solid-state drive.")
+    remote = ["%s  %s  on the network, so no local disk applies" % (role, path)
+              for role, path in network]
+    if disks is None or not volumes:
+        return dict(
+            cid="PF-44", category="Hardware", status="Info", measured=False,
+            title=title,
+            result="Could not check: the disk type behind Pro's folders was "
+                   "not read.",
+            observed=["The disk type was not read: %s"
+                      % (reason if disks is None else
+                         "no local drive letter was found for Pro's folders")]
+                     + remote,
+            expected=expected, fix=by_hand)
+    lines = []
+    warn = []
+    info = []
+    read = 0
+    for letter, roles in volumes:
+        pairs = disks.get(letter) or []
+        where = ", ".join(roles)
+        if not pairs:
+            lines.append("%s  %s  no disk reported" % (letter, where))
+            info.append("%s (%s) matched no disk" % (letter, where))
+            continue
+        read += 1
+        lines.append("%s  %s  %s" % (letter, where, _media_text(pairs)))
+        graded = [r for r in roles if r in STORAGE_GRADED_ROLES]
+        hdd = [p for p in pairs if p[0] == MEDIA_HDD]
+        if [p for p in pairs if p[1] == BUS_USB]:
+            warn.append("%s (%s) is on a USB bus" % (letter, where))
+        if hdd and graded:
+            warn.append("%s (%s) is on a hard disk" % (letter, ", ".join(graded)))
+        elif hdd:
+            info.append("%s (%s) is on a hard disk" % (letter, where))
+        if [p for p in pairs
+                if p[0] != MEDIA_HDD and p[0] not in MEDIA_FAST]:
+            info.append("%s reports its disk type as unspecified, as a "
+                        "virtual disk or a RAID set does" % letter)
+    if warn:
+        return dict(
+            cid="PF-44", category="Hardware", status="Warn", title=title,
+            result="Pro's files sit on slow storage: %s." % "; ".join(warn),
+            observed=lines + remote, expected=expected,
+            impact="Pro reads and writes its display cache, scratch files "
+                   "and project data all the time. On a hard disk or over "
+                   "USB every one of those waits longer, which shows as slow "
+                   "drawing and slow geoprocessing.",
+            fix="Move the display cache, the TEMP folder and the projects "
+                "being edited to an internal SSD. The cache folder is set in "
+                "Project > Options > Display. TEMP and ARCTMPDIR are Windows "
+                "environment variables; see PF-53.")
+    if info:
+        return dict(
+            cid="PF-44", category="Hardware", status="Info",
+            measured=read > 0, title=title,
+            result="Could not grade every drive: %s." % "; ".join(info),
+            observed=lines + remote, expected=expected,
+            impact="An unspecified disk type is normal on a virtual machine "
+                   "or a RAID set, so this is a fact for the case and not a "
+                   "fault.",
+            fix=by_hand)
+    return dict(
+        cid="PF-44", category="Hardware", status="Pass", title=title,
+        result="Every drive Pro uses is a solid-state disk.",
+        observed=lines + remote, expected=expected)
+
+
+def decide_temp(rows, default_temp, readable=True):
+    """PF-53. Where TEMP, TMP and ARCTMPDIR send Pro's scratch files.
+
+    rows: (name, source, raw, path, class, exists) for ARCTMPDIR, TMP and TEMP
+    in that order. source is user, machine, process or None when the variable
+    is set nowhere. exists is None when the folder was not tested: only a full
+    local path is tested, because testing a share can hang. default_temp is
+    the profile's own Temp folder, or None.
+
+    Esri's order is ARCTMPDIR, then TMP, then TEMP. A bad ARCTMPDIR is a
+    Warn, because Esri says Pro ignores it. A bad TMP or TEMP is only Info: a
+    missing folder can be a mapped letter this session cannot see. Esri is not
+    cited for any claim that a moved TEMP, or a scratch folder on a share,
+    slows Pro (UNCONFIRMED), so neither is called a fault.
+    """
+    title = "Temporary folder location"
+    expected = ("ARCTMPDIR unset, or an existing folder on a local drive, and "
+                "TEMP on a local drive.")
+    scope = {"user": "user setting", "machine": "system setting",
+             "process": "this process only"}
+    if not [r for r in rows if r[1]]:
+        return dict(
+            cid="PF-53", category="Cache", status="Info",
+            measured=bool(readable), title=title,
+            result="TEMP, TMP and ARCTMPDIR are not set, so Windows uses the "
+                   "profile's own Temp folder.",
+            observed="TEMP, TMP and ARCTMPDIR are set nowhere. Windows then "
+                     "uses %s." % (default_temp or "the profile Temp folder"),
+            expected=expected)
+    lines = []
+    warn = []
+    info = []
+    effective = None
+    for name, source, raw, path, cls, exists in rows:
+        if not source:
+            lines.append("%s = <not set>" % name)
+            continue
+        problem = folder_problem(path, exists)
+        lines.append("%s = %s  (%s; %s%s)"
+                     % (name, raw, scope[source], cls or "no class",
+                        "; " + problem if problem else ""))
+        if effective is None and path:
+            effective = (name, path)
+        if cls in ("NETWORK", "ONEDRIVE"):
+            warn.append("%s is %s" % (name, "on a network location"
+                                      if cls == "NETWORK" else
+                                      "inside a OneDrive folder"))
+        if problem:
+            (warn if name == "ARCTMPDIR" else info).append(
+                "%s %s" % (name, problem))
+        if name == "ARCTMPDIR" and source == "process":
+            info.append("ARCTMPDIR is set in this process only, not in "
+                        "Windows, so Pro started from the Start menu does "
+                        "not see it")
+        if (name != "ARCTMPDIR" and cls == "LOCAL" and not problem
+                and default_temp and not same_folder(path, default_temp)):
+            info.append("%s was moved from the profile default (%s)"
+                        % (name, default_temp))
+    by_name = dict([(r[0], r) for r in rows])
+    tmp, temp = by_name["TMP"], by_name["TEMP"]
+    if tmp[3] and temp[3] and not same_folder(tmp[3], temp[3]):
+        info.append("TMP and TEMP name different folders, and Windows uses "
+                    "TMP first")
+    if not temp[1] and not tmp[1]:
+        info.append("TEMP is not set, so Windows uses the profile default")
+    lines.append("Pro uses: %s" % (
+        "%s, from %s" % (effective[1], effective[0]) if effective else
+        "%s, the profile default" % (default_temp or "<unknown>")))
+    if warn:
+        return dict(
+            cid="PF-53", category="Cache", status="Warn", title=title,
+            result="Pro's temporary files are not on a usable local folder: "
+                   "%s." % "; ".join(warn),
+            observed=lines, expected=expected,
+            impact="Pro writes session and scratch files to this folder "
+                   "while it works. A folder that is missing is a failed "
+                   "write, and a folder on a share or in OneDrive adds that "
+                   "location's delay to every write.",
+            fix="Set ARCTMPDIR, TMP and TEMP to existing folders on a local "
+                "drive, in Windows environment variables (Settings > System "
+                "> About > Advanced system settings). Pro reads them at "
+                "sign-in, so sign out and back in afterwards.")
+    if info:
+        return dict(
+            cid="PF-53", category="Cache", status="Info", title=title,
+            result="Worth knowing about Pro's temporary folders: %s."
+                   % "; ".join(info),
+            observed=lines, expected=expected,
+            impact="Nothing here is a fault on its own. It is what to know "
+                   "when someone asks where Pro's scratch files are.")
+    return dict(
+        cid="PF-53", category="Cache", status="Pass", title=title,
+        result="Pro's temporary files go to an existing local folder.",
+        observed=lines, expected=expected)
+
+
+def decide_bitlocker(volumes, rows, reason):
+    """PF-58. Whether BitLocker protects the drives Pro uses. Never a Warn.
+
+    volumes: [(letter, [role])]. rows: {letter: (shell value, method)}, or
+    None with reason when the read failed. The shell value is File Explorer's
+    padlock; the method is known only to an elevated session.
+
+    BitLocker is a fact for the case, not a fault, so this is Info or Pass and
+    its text never suggests undoing the encryption. A value outside the known
+    set is unknown, and a drive of unknown state never lets a Pass through.
+    """
+    title = "BitLocker on Pro's drives"
+    expected = ("Nothing to change. Software encryption can cost some speed "
+                "on a fast SSD. Hardware encryption costs none.")
+    if rows is None or not volumes:
+        return dict(
+            cid="PF-58", category="Security", status="Info", measured=False,
+            title=title,
+            result="Could not check: BitLocker status was not read.",
+            observed="BitLocker status was not read: %s"
+                     % (reason if rows is None else
+                        "no local drive letter was found for Pro's folders"),
+            expected=expected)
+    lines = []
+    on = []
+    unknown = []
+    hardware = False
+    for letter, roles in volumes:
+        shell, method = rows.get(letter, (None, None))
+        if shell in BITLOCKER_ON:
+            on.append(letter)
+            if method is None:
+                how = "method not read (it needs administrator rights)"
+            elif method in ENCRYPTION_METHODS:
+                how = "method: %s" % ENCRYPTION_METHODS[method]
+                hardware = hardware or method == 5
+            else:
+                how = "method: unknown method"
+            state = "protection on; %s" % how
+        elif shell in BITLOCKER_OFF:
+            state = "protection off"
+        else:
+            unknown.append(letter)
+            state = "state unknown (value %s)" % (
+                "<none>" if shell is None else shell)
+        lines.append("%s  %s  %s" % (letter, ", ".join(roles), state))
+    if not on and unknown:
+        return dict(
+            cid="PF-58", category="Security", status="Info", measured=False,
+            title=title,
+            result="Could not check every drive: BitLocker state is unknown "
+                   "for %s." % ", ".join(unknown),
+            observed=lines, expected=expected,
+            fix="Compare with the padlock shown on each drive in File "
+                "Explorer > This PC.")
+    if on:
+        return dict(
+            cid="PF-58", category="Security", status="Info", title=title,
+            result="BitLocker protects %s.%s"
+                   % (", ".join(on),
+                      " One drive uses hardware encryption, which costs no "
+                      "speed." if hardware else
+                      " Software encryption can cost some speed on a fast "
+                      "SSD; this report does not measure that."),
+            observed=lines, expected=expected,
+            impact="Nothing to fix. It is recorded because it is a known "
+                   "difference between two workstations that otherwise look "
+                   "alike.")
+    return dict(
+        cid="PF-58", category="Security", status="Pass", title=title,
+        result="BitLocker protection is off on every drive Pro uses.",
+        observed=lines, expected=expected)
 
 
 # ------------------------------------------------ the causes added in 1.6
@@ -4477,6 +4896,92 @@ class Env(object):
             "$c = Get-CimInstance Win32_OfflineFilesCache; if ($null -eq $c) "
             "{ 'null' } else { ConvertTo-Json -Compress -InputObject "
             "@{Enabled = [bool]$c.Enabled; Active = [bool]$c.Active} }")
+    def _drives_json(self, script, letters):
+        """_powershell_json with the drive letters in $env:PROSTALL_DRIVES.
+
+        The letters travel in an environment variable, not in the script
+        text, so no value can be read as PowerShell. Only a letter and a
+        colon, such as "C:", gets through.
+        """
+        wanted = [l for l in letters if re.match(r"^[A-Z]:$", l)]
+        previous = os.environ.get("PROSTALL_DRIVES")
+        os.environ["PROSTALL_DRIVES"] = ",".join(wanted)
+        try:
+            return self._powershell_json(script)
+        finally:
+            if previous is None:
+                os.environ.pop("PROSTALL_DRIVES", None)
+            else:
+                os.environ["PROSTALL_DRIVES"] = previous
+
+    def physical_disks(self, letters):
+        """({"C:": [(media, bus), ...]}, None) or (None, reason).
+
+        Reads MSFT_PhysicalDisk through CIM, which answers whole numbers.
+        Get-PhysicalDisk answers enum names, and casting one to int throws.
+        Partitions are listed once, with no letter filter, because Get-Partition
+        throws for a letter that does not exist. A letter with partitions but
+        no disk that matches has an empty list, and a letter with no partition
+        is absent. No administrator rights are needed.
+        """
+        data, error = self._drives_json(
+            "$disks = @{}; "
+            "foreach ($d in Get-CimInstance -Namespace "
+            "root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk) { "
+            "$disks[[string]$d.DeviceId] = [pscustomobject]@{ "
+            "media = [int]$d.MediaType; bus = [int]$d.BusType } }; "
+            "$parts = @(); try { $parts = @(Get-Partition) } catch { }; "
+            "$out = @{}; "
+            "foreach ($l in ($env:PROSTALL_DRIVES -split ',')) { "
+            "$mine = @($parts | Where-Object { "
+            "($_.DriveLetter.ToString() + ':') -eq $l }); "
+            "if ($mine.Count -gt 0) { $list = @(); "
+            "foreach ($p in $mine) { $k = [string]$p.DiskNumber; "
+            "if ($disks.ContainsKey($k)) { $list += $disks[$k] } }; "
+            "$out[$l] = $list } }; "
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out", letters)
+        if error is not None:
+            return None, error
+        disks = normalize_physical_disks(data)
+        if disks is None:
+            return None, "the answer was not a map of drives"
+        return disks, None
+
+    def bitlocker(self, letters):
+        """({"C:": (shell value, method)}, None) or (None, reason).
+
+        The shell value is File Explorer's padlock, read without
+        administrator rights. The method comes from Win32_EncryptableVolume
+        and is read only when elevated: without it the class is refused, and
+        the method stays None. Get-BitLockerVolume is not used, because its
+        module is missing on Home and on a Server without the feature.
+        """
+        method = ""
+        if self.elevated():
+            method = (
+                "$m = @{}; try { foreach ($v in Get-CimInstance -Namespace "
+                "root\\CIMV2\\Security\\MicrosoftVolumeEncryption -ClassName "
+                "Win32_EncryptableVolume) { if ($v.DriveLetter -and "
+                "$null -ne $v.EncryptionMethod) { "
+                "$m[[string]$v.DriveLetter] = [int]$v.EncryptionMethod } } } "
+                "catch { }; foreach ($k in @($out.Keys)) { "
+                "if ($m.ContainsKey($k)) { $out[$k].method = $m[$k] } }; ")
+        data, error = self._drives_json(
+            "$shell = New-Object -ComObject Shell.Application; $out = @{}; "
+            "foreach ($l in ($env:PROSTALL_DRIVES -split ',')) { "
+            "$row = @{ shell = $null; method = $null }; "
+            "try { $ns = $shell.NameSpace($l); if ($ns) { "
+            "$v = $ns.Self.ExtendedProperty("
+            "'System.Volume.BitLockerProtection'); "
+            "if ($v -is [int] -or $v -is [uint32]) { $row.shell = [int]$v } } "
+            "} catch { }; $out[$l] = $row }; " + method +
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out", letters)
+        if error is not None:
+            return None, error
+        rows = normalize_bitlocker(data)
+        if rows is None:
+            return None, "the answer was not a map of drives"
+        return rows, None
 
     def events(self, log, query, count):
         """(XML text, None) or (None, reason) for one bounded event query.
@@ -5307,16 +5812,20 @@ def probe_rendering(env, facts):
 
 
 def cache_locations(env):
-    """(the cache folder Pro uses, the default cache folder).
+    """(the cache folder Pro uses, the default cache folder, configured).
 
-    Cache Path is read as typed and expanded: Pro lets the user type %VAR% in
-    it, and a path left unexpanded names a folder that does not exist.
+    Reads "Cache Path", the one value Esri documents for it, and expands any
+    %VAR% in it, because Esri says the path may be typed with variables. An
+    unexpanded one reads as a folder that does not exist. configured is True
+    when the folder came from that setting and False for the default.
+    LocalCachePath and DisplayCachePath sit beside it in the registry on a
+    current install, but no Esri page documents them, so they are never read.
     """
     default = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
                           "Local Caches")
-    path = expand_vars(env, env.reg(
-        r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path"))
-    return path or default, default
+    raw = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
+    path = expand_vars(env, "%s" % raw) if raw else ""
+    return path or default, default, bool(path)
 
 
 def scan_cache(env, path):
@@ -5337,8 +5846,10 @@ def scan_cache(env, path):
 
 
 def probe_caches(env, facts):
-    path, default = cache_locations(env)
+    path, default, configured = cache_locations(env)
     facts["cache_path"] = path
+    location = path_class(path, onedrive_roots(env), env.network_drives())
+    facts["cache_path_class"] = location
     other = None
     if (env.getenv("LOCALAPPDATA")
             and ntpath.normcase(ntpath.normpath(path))
@@ -5349,15 +5860,132 @@ def probe_caches(env, facts):
                  "newest": newest, "limited": limited}
         facts["default_cache"] = other
     if not env.isdir(path):
-        return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other)
+        return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other,
+                             location=location, configured=configured)
     (entries, files, total, newest, oldest, cache_files, stale,
      _limited, unreadable) = scan_cache(env, path)
     return note_unreadable(
         decide_caches(path, True, total, len(files), stamp(oldest),
                       cache_files, stale,
                       cache_problem(env, path, [x.name for x in entries]),
-                      other, newest),
+                      other, newest, location, configured),
         unreadable)
+
+
+def temp_variables(env):
+    """(name, source, raw, path) for ARCTMPDIR, TMP and TEMP.
+
+    Read from the user and system environment in the registry, because a
+    newly started Pro inherits those and not this process's variables. A user
+    value replaces the system value of the same name. The process value is
+    the fallback, marked "process", so a variable set only in the shell that
+    started prostall is not taken for one Pro will see. source is None when
+    the variable is set nowhere. path is the raw value with %VAR% expanded.
+    """
+    scopes = [(scope, dict([(k.upper(), v)
+                            for k, v in env.reg_values(key).items()]))
+              for scope, key in ENVIRONMENT_KEYS]
+    rows = []
+    for name in TEMP_VARIABLES:
+        source, raw = None, None
+        for scope, values in scopes:
+            if name in values:
+                source, raw = scope, "%s" % values[name]
+                break
+        if source is None and env.getenv(name) is not None:
+            source, raw = "process", env.getenv(name)
+        rows.append((name, source, raw,
+                     None if raw is None else expand_vars(env, raw).strip()))
+    return rows
+
+
+def temp_report(env, facts):
+    """temp_variables plus each folder's class and whether it exists.
+
+    Computed once per run. Only a full local path is tested with isdir: the
+    class already answers for a share or a OneDrive folder, and testing a
+    disconnected share can hang.
+    """
+    if "temp_rows" not in facts:
+        onedrive = onedrive_roots(env)
+        network = env.network_drives()
+        rows = []
+        for name, source, raw, path in temp_variables(env):
+            cls = path_class(path, onedrive, network) if path else None
+            testable = (cls == "LOCAL" and _FULL_PATH.match(path)
+                        and not _UNEXPANDED.search(path))
+            rows.append((name, source, raw, path, cls,
+                         env.isdir(path) if testable else None))
+        facts["temp_rows"] = rows
+    return facts["temp_rows"]
+
+
+def probe_temp(env, facts):
+    profile = (env.getenv("USERPROFILE") or "").rstrip("\\/")
+    default = (ntpath.join(profile, "AppData", "Local", "Temp")
+               if profile else None)
+    return decide_temp(temp_report(env, facts), default,
+                       env.registry_readable())
+
+
+def storage_roles(env, facts):
+    """([(letter, [role])], [(role, path)]): the drives Pro's folders sit on.
+
+    The roles are the system drive, the Pro install folder, the display cache,
+    the folders TEMP, TMP and ARCTMPDIR name, the conda root, and each recent
+    project on a local drive. Folders on a share have no local disk, so they
+    come back as the second list and are never asked about. A letter that
+    GetDriveTypeW calls a network drive is a share too. Computed once per run
+    and kept in facts, for PF-44 and PF-58.
+    """
+    if "storage_volumes" in facts:
+        return facts["storage_volumes"]
+    paths = []
+    system = env.getenv("SystemDrive")
+    if system:
+        paths.append(("system drive", system))
+    paths.append(("Pro install folder", env.reg(PRO_REG_KEY, "InstallDir")))
+    paths.append(("cache", facts.get("cache_path") or cache_locations(env)[0]))
+    for name, _source, _raw, path, _cls, _exists in temp_report(env, facts):
+        if path:
+            paths.append(("ARCTMPDIR" if name == "ARCTMPDIR" else "TEMP", path))
+    paths.append(("conda environments", env.reg(PRO_REG_KEY, "PythonCondaRoot")))
+    for path, _when, cls in (facts.get("recent") or []):
+        if cls == "LOCAL":
+            paths.append(("project", path))
+    network = [d.upper() for d in env.network_drives()]
+    order = []
+    roles = {}
+    remote = []
+    for role, path in paths:
+        root = path_root("%s" % path) if path else ""
+        if root.startswith("\\\\") or root.upper() in network:
+            remote.append((role, path))
+        elif re.match(r"^[A-Za-z]:$", root):
+            letter = root.upper()
+            if letter not in roles:
+                roles[letter] = []
+                order.append(letter)
+            if role not in roles[letter]:
+                roles[letter].append(role)
+    facts["storage_volumes"] = ([(l, roles[l]) for l in order], remote)
+    return facts["storage_volumes"]
+
+
+def probe_media(env, facts):
+    volumes, remote = storage_roles(env, facts)
+    if not volumes:
+        return decide_media(volumes, {}, None, remote)
+    disks, reason = env.physical_disks([letter for letter, _r in volumes])
+    return decide_media(volumes, disks, reason, remote)
+
+
+def probe_bitlocker(env, facts):
+    volumes, _remote = storage_roles(env, facts)
+    if not volumes:
+        return decide_bitlocker(volumes, {}, None)
+    rows, reason = env.bitlocker([letter for letter, _r in volumes])
+    return decide_bitlocker(volumes, rows, reason)
 
 
 def probe_index(env, facts):
@@ -5762,6 +6390,12 @@ def registrations(env, facts, opts):
          lambda: probe_addins(env, facts)),
         ("PF-56", "Storage", "Project and geodatabase path length", False,
          lambda: probe_path_length(env, facts)),
+        ("PF-44", "Hardware", "Disk type under Pro's folders", False,
+         lambda: probe_media(env, facts)),
+        ("PF-53", "Cache", "Temporary folder location", False,
+         lambda: probe_temp(env, facts)),
+        ("PF-58", "Security", "BitLocker on Pro's drives", False,
+         lambda: probe_bitlocker(env, facts)),
     ]
 
 
@@ -5873,6 +6507,8 @@ class FixRefused(Exception):
 def fix_cache_aside(env, checks, facts):
     """Rename the ESRI local cache folder aside so Pro rebuilds it."""
     path = facts.get("cache_path")
+    if facts.get("cache_path_class") in ("NETWORK", "ONEDRIVE"):
+        return None   # a rename would move the cache across the network
     if not path or not env.isdir(path):
         return None
     entries, _, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
@@ -6407,7 +7043,18 @@ _CACHE_PATH = (
     "    if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA "
     "'ESRI\\Local Caches' }\n"
     # a trailing backslash would put the dated folder inside the cache
-    "    $cache = $cache.TrimEnd('\\')\n")
+    "    $cache = $cache.TrimEnd('\\')\n"
+    # A rename or move across a share, or out of OneDrive, is not offered:
+    # $cache becomes $null and each script below skips it.
+    "    if ($cache -like '\\\\*' -or $cache -match '\\\\OneDrive( -|\\\\|$)' "
+    "-or\n"
+    "        ($cache -match '^[A-Za-z]:' -and (New-Object IO.DriveInfo "
+    "($cache.Substring(0, 1))).DriveType -eq 'Network')) {\n"
+    "        Write-Warning \"The cache is on the network or in OneDrive "
+    "($cache), so this script leaves it alone. Set a local cache folder in "
+    "Project > Options > Display.\"\n"
+    "        $cache = $null\n"
+    "    }\n")
 
 # Pro's cache folder is whatever the Cache Path setting names, so the same
 # refusal as cache_target_problem runs here, at the time the script runs. It
@@ -6435,7 +7082,8 @@ _CACHE_GUARD = (
     "'\\.(aprx|gdb|gdbtable|atbx)$' } | Select-Object -First 1\n"
     "        if ($held) { return \"it holds $($held.FullName)\" }\n"
     "    }\n"
-    "    $why = & $cacheUnsafe $cache\n" % (CACHE_SCAN_DEPTH - 1))
+    "    $why = if ($cache) { & $cacheUnsafe $cache }\n"
+    % (CACHE_SCAN_DEPTH - 1))
 
 # Each file moves on its own, so one that is locked is reported and left
 # where it was while the rest still go, and the count is of files moved.
@@ -6496,12 +7144,14 @@ _CACHE_REFUSED = ("    if ($why) { Write-Warning \"Not touching $cache because "
 
 def _gp_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _QUOTE + _CACHE_PATH
-            + _CACHE_GUARD + _CACHE_REFUSED + _GP_FILES + "}")
+            + "    if (-not $cache) { return }\n" + _CACHE_GUARD
+            + _CACHE_REFUSED + _GP_FILES + "}")
 
 
 def _whole_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + _CACHE_GUARD + _CACHE_REFUSED + "    $null = & $aside $cache\n}")
+            + _CACHE_GUARD + _CACHE_REFUSED
+            + "    if ($cache) { $null = & $aside $cache }\n}")
 
 
 def _everything_script():
@@ -6511,7 +7161,7 @@ def _everything_script():
             + "    $failed = 0\n"
             + "    if ($why) { Write-Warning \"Not touching $cache because "
               "$why.\"; $failed++ }\n"
-              "    elseif (-not (& $aside $cache)) { $failed++ }\n"
+              "    elseif ($cache -and -not (& $aside $cache)) { $failed++ }\n"
             + "".join(["    if (-not (& $aside (%s))) { $failed++ }\n"
                        % exprs[f] for f in ("index", "addins", "history")])
             + "    if ($failed) {\n"
@@ -7474,6 +8124,7 @@ class FakeEnv(Env):
         self.stat_calls = []
         self.written = []
         self.disk_timeouts = {}
+        self.asked = []
 
     def now(self):
         return self._clock
@@ -7641,6 +8292,13 @@ class FakeEnv(Env):
 
     def offline_files(self):
         return self._answer("offline_files")
+    def physical_disks(self, letters):
+        self.asked.append(("physical_disks", list(letters)))
+        return self._answer("physical_disks")
+
+    def bitlocker(self, letters):
+        self.asked.append(("bitlocker", list(letters)))
+        return self._answer("bitlocker")
 
     def events(self, log, query, count):
         return self._events.get(log, (None, "no such log on the stand-in "
@@ -7859,7 +8517,9 @@ def fake_healthy():
             "smb": ({"EnableMultiChannel": True,
                      "RequireSecuritySignature": False,
                      "DirectoryCacheLifetime": 10,
-                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None)},
+                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None),
+            "physical_disks": ({"C:": [(4, 17)]}, None),
+            "bitlocker": ({"C:": (2, None)}, None)},
         events=QUIET_LOGS,
         zips={projects + r"\Roads.aprx": (aprx_texts(".", "Roads.gdb", 0),
                                           False)})
@@ -7892,7 +8552,8 @@ def fake_sick():
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro"},
              # an ArcMap-era variable, and Pro pointed at a clone made under
              # 3.2: the two named causes of a cache rebuilt at every start
-             r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27\ArcGIS10.8\Lib"},
+             r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27\ArcGIS10.8\Lib",
+                                  "ARCTMPDIR": r"\\files\scratch"},
              PRO_USER_KEY: {"PythonCondaEnv": conda + r"\arcgispro-py3-clone"},
              r"HKCU\Software\ODBC\ODBC.INI\ODBC": {"Trace": "1"},
              PRO_REG_KEY + r"\Settings\Add-In Folders":
@@ -7971,7 +8632,9 @@ def fake_sick():
             "smb": ({"EnableMultiChannel": False,
                      "RequireSecuritySignature": True,
                      "DirectoryCacheLifetime": 10,
-                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None)},
+                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None),
+            "physical_disks": ({"C:": [(3, 11)]}, None),
+            "bitlocker": ({"C:": (1, None)}, None)},
         events={"Application": (event_xml(
                     ("Application Hang", 1002, "2026-09-02T14:31:07",
                      ["ArcGISPro.exe", "3.4.0.55405"], 2),
@@ -11267,6 +11930,7 @@ def _self_test_body():
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
         "DL-15": "Warn", "DL-16": "Warn", "PF-56": "Pass",
+        "PF-44": "Warn", "PF-53": "Warn", "PF-58": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -12287,6 +12951,11 @@ def _self_test_body():
     for name in ("defender_preferences", "nic_power", "smb_client",
                  "offline_files"):
         data, reason = getattr(live, name)()
+        check((data is None) != (reason is None),
+              "the %s read on this machine answers data or a reason" % name)
+    for name in ("physical_disks", "bitlocker"):
+        data, reason = getattr(live, name)(
+            [(os.environ.get("SystemDrive") or "C:").upper()])
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
     check(live.events("Prostall-No-Such/Log", "*", 1)[1],
@@ -14507,6 +15176,479 @@ def _self_test_body():
           and "reg delete" in applied_html,
           "every change --apply made is in the HTML report, with its undo "
           "and a Copy button")
+
+    # ------------------------------------------------ where Pro's files live
+    print("-" * 70)
+    print("where Pro's files live: disk type, temporary folders, BitLocker, "
+          "cache location")
+    st_home = r"C:\Users\editor"
+    st_temp = st_home + r"\AppData\Local\Temp"
+    st_user_env, st_machine_env = [key for _scope, key in ENVIRONMENT_KEYS]
+    st_cache_key = r"HKCU\Software\ESRI\ArcGISPro\Settings"
+
+    # PF-44: the disk type under each folder
+    st_ssd, st_hdd = (4, 17), (3, 11)
+    st_pair = [("C:", ["system drive"]), ("D:", ["cache"])]
+
+    def st_media(volumes, disks, network=()):
+        return make_check(**decide_media(volumes, disks, None, list(network)))
+
+    check(st_media(st_pair, {"C:": [st_ssd], "D:": [(5, 17)]})["status"]
+          == "Pass",
+          "every drive on an SSD or storage-class memory passes")
+    st_on_hdd = st_media(st_pair, {"C:": [st_ssd], "D:": [st_hdd]})
+    check(st_on_hdd["status"] == "Warn"
+          and "D: (cache) is on a hard disk" in st_on_hdd["result"],
+          "a cache on a hard disk warns and names its role")
+    check(st_media([("C:", ["TEMP"])], {"C:": [st_hdd]})["status"] == "Warn"
+          and st_media([("C:", ["ARCTMPDIR"])],
+                       {"C:": [st_hdd]})["status"] == "Warn",
+          "a hard disk under TEMP or ARCTMPDIR alone warns")
+    check(st_media([("C:", ["project"])], {"C:": [st_hdd]})["status"] == "Warn",
+          "and so does one under a project being edited")
+    st_listed = st_media([("C:", ["system drive", "Pro install folder"])],
+                         {"C:": [st_hdd]})
+    check(st_listed["status"] == "Info" and "hard disk" in st_listed["result"],
+          "a hard disk under the system drive or the install folder alone is "
+          "listed and not graded")
+    st_usb = st_media([("E:", ["project"])], {"E:": [(4, 7)]})
+    check(st_usb["status"] == "Warn" and "USB" in st_usb["result"],
+          "a USB bus warns even when the media type says SSD, because a USB "
+          "SSD still reports a USB bus  <-- pinned defect")
+    check(st_media([("E:", ["system drive"])], {"E:": [(4, 7)]})["status"]
+          == "Warn", "and it warns under any role, not only the graded ones")
+    st_virtual = st_media(st_pair, {"C:": [st_ssd], "D:": [(0, 17)]})
+    check(st_virtual["status"] == "Info" and st_virtual["measured"] is True
+          and "unspecified" in st_virtual["result"],
+          "media type 0, which a virtual machine reports, is Info and not a "
+          "verdict")
+    check(st_media(st_pair, {"C:": [st_ssd], "D:": [st_ssd, st_hdd]})["status"]
+          == "Warn",
+          "a volume over several disks takes its worst one, so one hard disk "
+          "warns")
+    st_missing = st_media(st_pair, {"C:": [st_ssd]})
+    check(st_missing["status"] == "Info" and "D:" in st_missing["result"]
+          and st_missing["measured"] is True,
+          "a drive letter no disk was matched to is Info and never Pass  "
+          "<-- pinned defect")
+    check(st_media(st_pair, {"C:": [st_ssd], "D:": []})["status"] == "Info"
+          and st_media(st_pair, {})["measured"] is False,
+          "an empty disk list is the same, and when no drive matched anything "
+          "nothing was measured")
+    check(st_media([("C:", ["cache"]), ("D:", ["project"])],
+                   {"C:": [st_hdd]})["status"] == "Warn",
+          "a warning stands even when another drive matched no disk")
+    st_blocked = make_check(**decide_media(st_pair, None,
+                                           "PowerShell is blocked", []))
+    check(st_blocked["status"] == "Info" and st_blocked["measured"] is False
+          and "PowerShell is blocked" in st_blocked["observed"],
+          "a disk read that failed is Info, not measured, and says why")
+    check(st_media([], {}, [("cache", r"\\fs01\c")])["measured"] is False,
+          "with no local drive there is nothing to measure")
+    st_net = st_media(st_pair, {"C:": [st_ssd], "D:": [st_ssd]},
+                      [("cache", r"\\fs01\cache")])
+    check(st_net["status"] == "Pass" and "on the network" in st_net["observed"],
+          "a folder on a share is listed as having no local disk, and does "
+          "not stop the local drives from passing")
+    check(normalize_physical_disks({"c:": {"media": 4, "bus": 17},
+                                    "D:": [{"media": 3, "bus": 11}]})
+          == {"C:": [(4, 17)], "D:": [(3, 11)]},
+          "the disk read accepts one disk bare or several listed, whatever "
+          "the case of the letter")
+    check(normalize_physical_disks({"C:": [{"media": "SSD", "bus": 17},
+                                           {"media": True, "bus": 17},
+                                           {"media": 4}, "junk"]})
+          == {"C:": []} and normalize_physical_disks([1]) is None,
+          "an entry that is not two whole numbers is dropped, because the "
+          "enum names Get-PhysicalDisk prints are not numbers  "
+          "<-- pinned defect")
+
+    st_roles_env = FakeEnv(
+        envvars={"SystemDrive": "C:", "USERPROFILE": st_home,
+                 "TEMP": st_temp, "LOCALAPPDATA": st_home + r"\AppData\Local"},
+        reg={PRO_REG_KEY: {"InstallDir": "C:\\Program Files\\ArcGIS\\Pro\\",
+                           "PythonCondaRoot": r"D:\Conda"},
+             st_cache_key: {"Cache Path": r"E:\Cache"},
+             st_user_env: {"ARCTMPDIR": r"Z:\Scratch", "TMP": r"F:\Temp",
+                           "TEMP": r"F:\Temp"}},
+        netdrives=["Z:"],
+        ps={"physical_disks": (dict([(d, [st_ssd]) for d in
+                                     ("C:", "E:", "F:", "D:", "G:")]), None),
+            "bitlocker": (dict([(d, (2, None)) for d in
+                                ("C:", "E:", "F:", "D:", "G:")]), None)})
+    st_roles_facts = {"recent": [(r"G:\Work\a.aprx", "t", "LOCAL"),
+                                 (r"Z:\Net\b.aprx", "t", "NETWORK"),
+                                 (r"\\fs01\p\c.aprx", "t", "NETWORK")]}
+    st_volumes, st_remote = storage_roles(st_roles_env, st_roles_facts)
+    check([v[0] for v in st_volumes] == ["C:", "E:", "F:", "D:", "G:"]
+          and st_volumes[0][1] == ["system drive", "Pro install folder"]
+          and st_volumes[2][1] == ["TEMP"],
+          "the drives are the system drive, the install folder, the cache, "
+          "TEMP, the conda root and each local project, once each, with "
+          "their roles")
+    check(st_remote == [("ARCTMPDIR", r"Z:\Scratch")],
+          "a scratch folder on a mapped drive is a share, and a project on "
+          "one is not a local project")
+    st_media_record = make_check(**probe_media(st_roles_env, st_roles_facts))
+    check(st_roles_env.asked == [("physical_disks",
+                                  ["C:", "E:", "F:", "D:", "G:"])]
+          and st_media_record["status"] == "Pass",
+          "only local letters are asked about: the mapped Z: never reaches "
+          "the disk read")
+    check(storage_roles(st_roles_env, st_roles_facts)
+          is st_roles_facts["storage_volumes"],
+          "the drive set is worked out once and kept in facts for PF-58")
+    check(make_check(**probe_media(FakeEnv(envvars={"SystemDrive": "C:"}),
+                                   {}))["measured"] is False,
+          "a stand-in with no disk read answers not measured, never a verdict")
+
+    # the disk and BitLocker reads: letters travel in the environment
+    st_seen = []
+
+    class SpyEnv(Env):
+        windows = True
+        answer = ({"C:": [{"media": 4, "bus": 17}], "D:": {"media": 3,
+                                                           "bus": 11}}, None)
+        admin = False
+
+        def elevated(self):
+            return self.admin
+
+        def _powershell_json(self, script):
+            st_seen.append((os.environ.get("PROSTALL_DRIVES"), script))
+            return self.answer
+
+    st_spy = SpyEnv()
+    os.environ["PROSTALL_DRIVES"] = "kept"
+    try:
+        st_disks = st_spy.physical_disks(["C:", "d:", "Q;calc", "D:", "Q:"])
+        check(st_seen[-1][0] == "C:,D:,Q:" and "Q:" not in st_seen[-1][1]
+              and st_disks == ({"C:": [(4, 17)], "D:": [(3, 11)]}, None),
+              "the drive letters go to PowerShell in an environment variable "
+              "and not in the script text, and only a letter and a colon "
+              "gets through  <-- pinned defect")
+        check(os.environ.get("PROSTALL_DRIVES") == "kept",
+              "and the variable that was there before is put back")
+    finally:
+        os.environ.pop("PROSTALL_DRIVES", None)
+    st_spy.physical_disks(["C:"])
+    check("PROSTALL_DRIVES" not in os.environ,
+          "when there was none before, none is left behind")
+    st_spy.answer = (None, "boom")
+    check(st_spy.physical_disks(["C:"]) == (None, "boom")
+          and st_spy.bitlocker(["C:"]) == (None, "boom"),
+          "a failed read passes its reason on")
+    st_spy.answer = ([1, 2], None)
+    check(st_spy.physical_disks(["C:"])[0] is None
+          and st_spy.bitlocker(["C:"])[0] is None,
+          "and an answer that is not a map of drives is a reason, not data")
+    st_spy.answer = ({"C:": {"shell": 1, "method": 6},
+                      "D:": {"shell": "", "method": None}}, None)
+    st_spy.bitlocker(["C:"])
+    st_plain_script = st_seen[-1][1]
+    st_spy.admin = True
+    st_rows = st_spy.bitlocker(["C:"])
+    check(st_rows == ({"C:": (1, 6), "D:": (None, None)}, None),
+          "the BitLocker read keeps whole numbers and turns an empty value "
+          "into unknown")
+    check("MicrosoftVolumeEncryption" not in st_plain_script
+          and "MicrosoftVolumeEncryption" in st_seen[-1][1]
+          and "Get-BitLockerVolume" not in st_seen[-1][1],
+          "the encryption method is asked for only when elevated, and not "
+          "through Get-BitLockerVolume, which Home and some servers lack")
+    st_off = Env()
+    st_off.windows = False
+    check(st_off.physical_disks(["C:"])[1] and st_off.bitlocker(["C:"])[1],
+          "off Windows both reads answer a reason")
+    check(normalize_bitlocker({"c:": {"shell": True, "method": "6"}})
+          == {"C:": (None, None)} and normalize_bitlocker(None) is None,
+          "a value that is not a whole number is unknown, and a bool is not "
+          "a number")
+
+    # PF-58: BitLocker, never a Warn
+    st_bl_vols = [("C:", ["system drive"]), ("D:", ["cache"])]
+    st_bl = lambda rows, vols=st_bl_vols: make_check(
+        **decide_bitlocker(vols, rows, None))
+    check(st_bl({"C:": (1, None), "D:": (2, None)})["status"] == "Info",
+          "protection on is Info")
+    check(st_bl({"C:": (2, None), "D:": (2, None)})["status"] == "Pass",
+          "protection off on every drive passes")
+    check(st_bl({"C:": (3, None), "D:": (5, None)})["status"] == "Info",
+          "values 3 and 5 also read as protection on")
+    st_unknown = st_bl({"C:": (9, None), "D:": (9, None)})
+    check(st_unknown["status"] == "Info" and st_unknown["measured"] is False,
+          "a value nobody can read is Info and not measured")
+    check(st_bl({"C:": (2, None), "D:": (None, None)})["status"] == "Info"
+          and st_bl({"C:": (2, None)})["measured"] is False,
+          "an off drive beside an unknown one is not a Pass, and a drive the "
+          "read left out is unknown  <-- pinned defect")
+    check(st_bl({"C:": (1, None), "D:": (9, None)})["measured"] is True,
+          "a drive on beside an unknown one is still a fact")
+    check("XTS-AES 128" in st_bl({"C:": (1, 6), "D:": (2, None)})["observed"],
+          "an elevated read shows the method")
+    st_hw = st_bl({"C:": (1, 5), "D:": (2, None)})
+    check("hardware encryption" in st_hw["observed"]
+          and "no speed" in st_hw["result"],
+          "method 5 is hardware encryption and costs no speed")
+    check("unknown method" in st_bl({"C:": (1, 99), "D:": (2, None)})["observed"],
+          "a method outside 0 to 7 is called unknown and does not raise")
+    check("administrator" in st_bl({"C:": (1, None), "D:": (2, None)})["observed"],
+          "without elevation the method is said to need it")
+    st_down = make_check(**decide_bitlocker(st_bl_vols, None, "COM is blocked"))
+    check(st_down["status"] == "Info" and st_down["measured"] is False
+          and "COM is blocked" in st_down["observed"],
+          "a read that failed is Info and not measured")
+    check(make_check(**decide_bitlocker([], {}, None))["measured"] is False,
+          "no local drive means nothing was read")
+    st_words = " ".join([" ".join(["%s" % v for v in rec.values()]).lower()
+                         for rec in [
+                             decide_bitlocker(st_bl_vols, rows, why)
+                             for rows, why in (
+                                 ({"C:": (1, 6), "D:": (2, None)}, None),
+                                 ({"C:": (1, 5), "D:": (2, None)}, None),
+                                 ({"C:": (2, None), "D:": (2, None)}, None),
+                                 ({"C:": (9, None), "D:": (None, None)}, None),
+                                 (None, "COM is blocked"))]])
+    check(not [w for w in ("turn off", "decrypt", "disable", "switch off")
+               if w in st_words],
+          "no BitLocker text suggests undoing the encryption")
+    check(st_bl({"C:": (1, 6), "D:": (1, 7)})["status"] != "Warn"
+          and "Warn" not in [decide_bitlocker(st_bl_vols, rows, None)["status"]
+                             for rows in ({"C:": (9, None)}, {"C:": (1, 0)})],
+          "BitLocker is never a Warn")
+    st_bl_probe = make_check(**probe_bitlocker(st_roles_env, st_roles_facts))
+    check(st_bl_probe["status"] == "Pass"
+          and st_roles_env.asked[-1] == ("bitlocker",
+                                         ["C:", "E:", "F:", "D:", "G:"]),
+          "the BitLocker probe asks about the same local drives as PF-44")
+
+    # PF-53: TEMP, TMP and ARCTMPDIR
+    def st_temp_env(user=None, machine=None, envvars=None, dirs=(), net=()):
+        base = {"USERPROFILE": st_home}
+        base.update(envvars or {})
+        return FakeEnv(envvars=base,
+                       reg={st_user_env: dict(user or {}),
+                            st_machine_env: dict(machine or {})},
+                       tree=dict([(d, []) for d in dirs]), netdrives=net)
+
+    def st_temp_rec(**kw):
+        return make_check(**probe_temp(st_temp_env(**kw), {}))
+
+    st_plain = {"TEMP": r"%USERPROFILE%\AppData\Local\Temp",
+                "TMP": r"%USERPROFILE%\AppData\Local\Temp"}
+    check(st_temp_rec(user=st_plain, dirs=[st_temp])["status"] == "Pass",
+          "TEMP and TMP at the profile default, expanded from %USERPROFILE%, "
+          "pass")
+    st_unc = st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"\\fs01\scratch"),
+                         dirs=[st_temp])
+    check(st_unc["status"] == "Warn" and "network" in st_unc["result"],
+          "ARCTMPDIR on a share warns")
+    check(st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"Z:\Scratch"),
+                      dirs=[st_temp], net=["Z:"])["status"] == "Warn",
+          "and so does one on a mapped drive")
+    st_gone = st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"D:\Scratch"),
+                          dirs=[st_temp])
+    check(st_gone["status"] == "Warn" and "does not exist" in st_gone["result"],
+          "ARCTMPDIR on a folder that does not exist warns")
+    st_here = st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"D:\Scratch"),
+                          dirs=[st_temp, r"D:\Scratch"])
+    check(st_here["status"] == "Pass"
+          and "D:\\Scratch, from ARCTMPDIR" in st_here["observed"],
+          "an existing local ARCTMPDIR passes, and wins over TMP and TEMP")
+    st_moved = st_temp_rec(user={"TEMP": r"D:\Temp", "TMP": r"D:\Temp"},
+                           dirs=[r"D:\Temp"])
+    check(st_moved["status"] == "Info" and "moved" in st_moved["result"]
+          and "Esri" not in st_moved["result"],
+          "TEMP moved to another local drive is Info, and does not say Esri "
+          "forbids it")
+    st_cloud = st_temp_rec(
+        user={"TEMP": st_home + r"\OneDrive\Temp",
+              "TMP": st_home + r"\OneDrive\Temp"},
+        envvars={"OneDrive": st_home + r"\OneDrive"},
+        dirs=[st_home + r"\OneDrive\Temp"])
+    check(st_cloud["status"] == "Warn" and "OneDrive" in st_cloud["result"],
+          "TEMP inside OneDrive warns")
+    for st_bad, st_why in (("", "is empty"), ("scratch", "not a full path"),
+                           (r"%NOPE%\x", "cannot expand")):
+        st_bad_rec = st_temp_rec(user=dict(st_plain, ARCTMPDIR=st_bad),
+                                 dirs=[st_temp])
+        check(st_bad_rec["status"] == "Warn" and st_why in st_bad_rec["result"],
+              "an ARCTMPDIR that %s warns" % st_why)
+    st_only = st_temp_rec(user=st_plain, envvars={"ARCTMPDIR": r"D:\Scratch"},
+                          dirs=[st_temp, r"D:\Scratch"])
+    check(st_only["status"] == "Info" and "this process only" in st_only["result"],
+          "an ARCTMPDIR set only in this process is Info, because Pro started "
+          "from the Start menu does not see it")
+    st_short = r"C:\Users\LONGNA~1\AppData\Local\Temp"
+    check(st_temp_rec(user={"TEMP": st_short, "TMP": st_short},
+                      envvars={"USERPROFILE": r"C:\Users\longname"},
+                      dirs=[st_short])["status"] == "Pass",
+          "an 8.3 short name for the profile Temp folder is local and is not "
+          "called a move  <-- pinned defect")
+    check(same_folder(r"C:\Users\LONGNA~1\x",
+                      "c:\\users\\longname\\x\\")
+          and not same_folder(r"C:\Users\LONGNA~1\x", r"C:\Users\other\x")
+          and not same_folder(r"C:\a", r"C:\a\b"),
+          "two folders are the same by case, trailing slash and 8.3 alias, "
+          "and by nothing looser")
+    st_differ = st_temp_rec(user={"TEMP": st_temp, "TMP": r"D:\Temp"},
+                            dirs=[st_temp, r"D:\Temp"])
+    check(st_differ["status"] == "Info" and "TMP and TEMP" in st_differ["result"],
+          "TMP and TEMP naming different folders is Info")
+    st_lost = st_temp_rec(user=st_plain, dirs=[])
+    check(st_lost["status"] == "Info" and "does not exist" in st_lost["result"],
+          "a TEMP folder that is missing is Info, not a warning: the drive "
+          "may be a mapped letter this session cannot see")
+    st_unset = st_temp_rec()
+    check(st_unset["status"] == "Info" and st_unset["measured"] is True
+          and make_check(**decide_temp(
+              [(n, None, None, None, None, None) for n in TEMP_VARIABLES],
+              None, readable=False))["measured"] is False,
+          "TEMP unset everywhere is Info, and not measured when the registry "
+          "cannot be read")
+    st_machine = {"TEMP": r"%SystemRoot%\TEMP", "TMP": r"%SystemRoot%\TEMP"}
+    st_sys_env = {"SystemRoot": r"C:\Windows"}
+    st_override = st_temp_rec(user=st_plain, machine=st_machine,
+                              envvars=st_sys_env, dirs=[st_temp])
+    check(st_override["status"] == "Pass"
+          and "user setting" in st_override["observed"],
+          "a user value replaces the system value of the same name  "
+          "<-- pinned defect")
+    check("system setting" in st_temp_rec(
+        machine=st_machine, envvars=st_sys_env,
+        dirs=[r"C:\Windows\TEMP"])["observed"],
+          "and the system value is read when the user sets none")
+    st_dir_calls = []
+
+    class DirSpy(FakeEnv):
+        def isdir(self, path):
+            st_dir_calls.append(path)
+            return FakeEnv.isdir(self, path)
+
+    st_spy_env = DirSpy(
+        envvars={"USERPROFILE": st_home},
+        reg={st_user_env: dict(st_plain, ARCTMPDIR=r"\\fs01\scratch")})
+    probe_temp(st_spy_env, {})
+    check(r"\\fs01\scratch" not in st_dir_calls,
+          "a folder on a share is never tested for existence, because that "
+          "test can hang on a disconnected share")
+
+    # PF-06: the class of the cache location
+    def st_cache_env(path, present=True, reg=None, envvars=None, net=()):
+        values = dict(reg or {})
+        if path:
+            values["Cache Path"] = path
+        base = {"LOCALAPPDATA": st_home + r"\AppData\Local"}
+        base.update(envvars or {})
+        return FakeEnv(
+            envvars=base, reg={st_cache_key: values}, netdrives=net,
+            tree={path: [("g1.cache", 2048, 2, 0, False)]}
+            if (path and present) else {})
+
+    def st_cache_rec(env, facts=None):
+        facts = {} if facts is None else facts
+        return make_check(**probe_caches(env, facts)), facts
+
+    st_local, st_local_facts = st_cache_rec(st_cache_env(r"D:\ArcGISProCache"))
+    check(st_local["status"] == "Pass"
+          and st_local_facts["cache_path_class"] == "LOCAL",
+          "a cache on a local drive keeps its verdict and is classed LOCAL")
+    st_share_env = st_cache_env(r"\\fs01\cache")
+    st_share, st_share_facts = st_cache_rec(st_share_env)
+    check(st_share["status"] == "Warn" and st_share["autofixable"] is False
+          and "network" in st_share["result"],
+          "a cache on a share warns and is not offered to the rename fix")
+    check(fix_cache_aside(st_share_env, [], st_share_facts) is None
+          and st_share_env.written == [],
+          "the fix itself refuses it, so nothing is renamed across the "
+          "network  <-- pinned defect")
+    st_cloud_cache, _f = st_cache_rec(st_cache_env(
+        st_home + r"\OneDrive\ESRI\Cache",
+        envvars={"OneDrive": st_home + r"\OneDrive"}))
+    check(st_cloud_cache["status"] == "Warn"
+          and "not an Esri statement" in st_cloud_cache["result"],
+          "a cache inside OneDrive warns, and says that reading is "
+          "prostall's own")
+    check(st_cache_rec(st_cache_env(r"Z:\Cache", net=["Z:"]))[0]["status"]
+          == "Warn", "a cache on a mapped drive warns")
+    st_absent, _f = st_cache_rec(st_cache_env(r"D:\Gone", present=False))
+    check(st_absent["status"] == "Info" and "falls back" in st_absent["result"],
+          "a configured cache folder that is missing is Info, and says Pro "
+          "falls back to the default")
+    check("falls back" not in st_cache_rec(
+        st_cache_env(None, present=False))[0]["result"],
+          "while a default cache that is simply not there yet says no such "
+          "thing")
+    st_expand_env = FakeEnv(
+        envvars={"LOCALAPPDATA": st_home + r"\AppData\Local"},
+        reg={st_cache_key: {"Cache Path": r"%LOCALAPPDATA%\X"}},
+        tree={st_home + r"\AppData\Local\X": [("g1.cache", 2048, 2, 0, False)]})
+    st_expanded, st_expand_facts = st_cache_rec(st_expand_env)
+    check(st_expanded["status"] == "Pass"
+          and st_expand_facts["cache_path"] == st_home + r"\AppData\Local\X",
+          "a cache path typed with %LOCALAPPDATA% is expanded, not reported "
+          "as a folder that is missing  <-- pinned defect")
+    st_other, st_other_facts = st_cache_rec(st_cache_env(
+        None, present=False, reg={"LocalCachePath": r"D:\ArcGISProCache"}))
+    check(st_other_facts["cache_path"].endswith(r"ESRI\Local Caches")
+          and st_other["status"] == "Info",
+          "LocalCachePath on its own is ignored, because no Esri page "
+          "documents it  <-- pinned defect")
+    st_big = make_check(**decide_caches(
+        r"D:\c", True, CACHE_BIG_BYTES + 1, 10, "s", 2.0, 0))
+    check(st_big["status"] == "Warn" and "is large" in st_big["result"]
+          and "mostly old" not in st_big["result"] and st_big["autofixable"],
+          "a large fresh cache on a local drive warns and keeps the rename "
+          "fix")
+    st_only_arc = st_temp_rec(user={"ARCTMPDIR": r"D:\Scratch"},
+                              dirs=[r"D:\Scratch"])
+    check(st_only_arc["status"] == "Info"
+          and "TEMP is not set" in st_only_arc["result"],
+          "TEMP and TMP unset beside a good ARCTMPDIR is Info: Windows falls "
+          "back to the profile Temp folder")
+    st_stale_net = make_check(**decide_caches(
+        r"\\fs01\cache", True, 4096 * 14, 14, "s", 14, 14,
+        location="NETWORK", configured=True))
+    check(st_stale_net["status"] == "Warn" and not st_stale_net["autofixable"]
+          and "never deletes" not in st_stale_net["fix"]
+          and "Project > Options > Display" in st_stale_net["fix"],
+          "a stale cache on a share is told to move to a local folder, and "
+          "not to run the rename")
+    check(apply_gate([make_check("PF-06", "c", "t", "Warn", "measured",
+                                 fix="f")], "PF-06", False)[0] is False,
+          "a Warn with no automatic fix is refused by the gate, so the note "
+          "does not claim the target is gone  <-- pinned defect")
+    st_net_run_env = fake_sick()
+    st_net_run_env._procs = []
+    st_net_run_env._reg[_norm(st_cache_key)]["Cache Path"] = r"\\fs01\cache"
+    st_net_run_env._tree[_norm(r"\\fs01\cache")] = (
+        r"\\fs01\cache", [("g%d.cache" % n, 4096, 700, 0, False)
+                          for n in range(14)])
+    st_net_run = run(st_net_run_env, opts_with(apply=True))
+    check(by_id(st_net_run["checks"], "PF-06")["status"] == "Warn"
+          and [n for n in st_net_run["notes"]
+               if n.startswith("skip [AP-01]") and "no automatic fix" in n]
+          and [w for w in st_net_run_env.written if w[0] == "rename"] == [],
+          "a whole --apply run leaves a cache on a share where it is: no "
+          "rename is made")
+    check("PF-06" not in st_net_run["fixable"],
+          "and the summary does not offer the fix")
+    check(not [t for t, w, code in cleanup_scripts(
+        by_id(st_net_run["checks"], "PF-06")) if "cache aside" in t],
+          "the step for a cache on a share offers no move-aside script")
+    st_scripts = dict([(t, code) for t, w, code in optional_scripts()])
+    st_cache_scripts = [code for code in st_scripts.values()
+                        if "Cache Path" in code]
+    check(len(st_cache_scripts) == 3
+          and all(["$cache = $null" in code and "on the network or in OneDrive"
+                   in code for code in st_cache_scripts]),
+          "every optional script that touches the cache refuses one on a "
+          "share or in OneDrive")
+    check("if (-not $cache) { return }" in st_scripts[
+              "Clear the geoprocessing cache files"]
+          and "if ($cache) { $null = & $aside $cache }" in st_scripts[
+              "Move the whole local cache aside"],
+          "and each skips the cache rather than running against nothing")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)

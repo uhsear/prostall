@@ -226,10 +226,11 @@ for the path. The reads that only exist on Windows are run twice, once with the 
 off, so each host walks the branch the other one takes and the count stays equal.
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
-for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
-`Get-SmbClientConfiguration`, `wevtutil qe` for the event logs, `tasklist` for the process list and
-`powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
-writes one.
+for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement`,
+`Get-SmbClientConfiguration`, `Get-CimInstance` and `Get-Partition` (the disk type under the drives
+Pro uses) and the `Shell.Application` object (BitLocker), `wevtutil qe` for the event logs,
+`tasklist` for the process list and `powercfg /getactivescheme` for the power plan. It reads a
+project file with `zipfile` and never writes one.
 
 ## The existing alternatives
 
@@ -336,7 +337,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-five checks. The fifteen that bear on lost edits run first and print first, because
+Thirty-eight checks. The fifteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -367,7 +368,7 @@ silent edit loss outranks every performance finding.
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
-| PF-06 | The local cache: size, and how much of it is orphaned. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. |
+| PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory. |
@@ -383,6 +384,9 @@ silent edit loss outranks every performance finding.
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
 | PF-56 | The length of each recent project's path, of the `.gdb` folders beside it, and of the files directly inside each `.gdb`, against this tool's 200-character margin and the 259-character file limit. |
+| PF-44 | The kind of disk (HDD, SSD or USB) under the drives Pro uses: the system drive, the install folder, the display cache, TEMP and ARCTMPDIR, the conda root and each local recent project. |
+| PF-53 | Where TEMP, TMP and ARCTMPDIR point, in Esri's order, and whether each folder is local and exists. |
+| PF-58 | Whether BitLocker protects the drives Pro uses. `Info` or `Pass`, never a `Warn`. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -404,6 +408,30 @@ recovery lead for the lost work into the performance section and out of the act-
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
+
+- **PF-44, disk type.** The media type and bus come from `MSFT_PhysicalDisk` through CIM, as whole
+  numbers. `Get-PhysicalDisk` prints enum names, and casting one to an integer throws. A hard disk
+  warns only under the cache, TEMP, ARCTMPDIR or a recent project. A USB bus warns under any role,
+  because a USB SSD still reports a USB bus. A drive with no matching disk, or one that reports
+  media type 0 (a virtual disk or a RAID set), is `Info`, never `Pass`. A folder on a share has no
+  local disk and is never asked about. `SpindleSpeed` is not read.
+- **PF-53, TEMP and ARCTMPDIR.** Read from the user and system environment in the registry, with a
+  user value replacing the system value, because a newly started Pro inherits those. A variable
+  set only in the shell that started prostall is `Info`. A bad ARCTMPDIR (a share, OneDrive, a
+  missing, empty, relative or unexpandable path) warns. A bad TMP or TEMP is `Info`, because a
+  missing folder can be a mapped letter this session cannot see. A share is never tested with
+  `isdir`, which can hang. A TEMP moved to another local drive is `Info`, and the text does not say
+  Esri forbids it: no Esri page found says so. An 8.3 name for the profile folder is not a move.
+- **PF-58, BitLocker.** The padlock value is the undocumented
+  `System.Volume.BitLockerProtection` shell property. 2 reads as off. 1, 3 and 5 read as on, which
+  is a community mapping and not confirmed. Any other value is unknown, and one unknown drive
+  beside an off drive stops a `Pass`. The encryption method needs an elevated session and is shown
+  only then. The text never suggests undoing the encryption.
+- **PF-06, cache location.** `Cache Path` is expanded, so a path typed with `%LOCALAPPDATA%` is not
+  reported as missing. `LocalCachePath` is never read: no Esri page documents it. A cache on a
+  share or in OneDrive warns and is not renamed by `--apply` or by the offered scripts. Esri allows
+  a share, and the OneDrive reasoning is this tool's own. A configured folder that does not exist
+  is `Info`, because Pro falls back to the default under local app data.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -524,13 +552,14 @@ command that undoes them.
 
 | Id | Acts on | What it does |
 |---|---|---|
-| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). PF-06 still warns about such a folder but offers no fix. |
+| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. Also refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). PF-06 still warns about such a folder but offers no fix. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro. |
 
 Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
-`Fail` (an `Info` check is refused as not determined, never called healthy), it must be marked
-auto-fixable (PF-06 is not when its folder is a drive root, a shell folder or holds project files),
-and a per-user fix is refused unless the session check (DL-00) is a `Pass`. A `Fail`, an `Info`, a
+`Fail` (an `Info` check is refused as not determined, never called healthy), it must carry an
+automatic fix (PF-06 does not when its folder is on a share or in OneDrive, is a drive root or a
+shell folder, or holds project files), and a per-user fix is refused unless the session check
+(DL-00) is a `Pass`. A `Fail`, an `Info`, a
 `Skipped` or a DL-00 turned off in `CHECKS_ENABLED` all refuse it. AP-01 also needs DL-12 to be a
 `Pass`: Pro running, or a process list nobody could read, refuses it. AP-01 asks again for the
 process list right before the rename, because the checks between DL-12 and the fix take time, and
@@ -646,7 +675,7 @@ each card. In "What to do next", each step also has:
 |---|---|---|
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
 | Leftover session folders (PF-07) | Move session folders older than 7 days aside | Previews first; `$Preview = $false` renames them to `<name>.aside-<time>` and prints the undo. Keeps any folder with a project file and any the report flagged. They still take their disk space until you remove them yourself |
-| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01 |
+| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01, and is not offered for a cache on a share or in OneDrive |
 | ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
 | Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop | Only writes the CSV |
 | Online-only OneDrive files (DL-07) | "Always keep on this device" for each project folder prostall inspected | Downloads the files. Never offered for a folder above `ArcGIS\Projects` |
