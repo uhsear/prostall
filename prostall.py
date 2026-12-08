@@ -3259,6 +3259,66 @@ def decide_aprx(pro_state, projects, omitted=0):
 # the whole diagnostic can be driven from a stand-in machine in the self-test.
 # =============================================================================
 
+LONG_PATH_PREFIX = "\\\\?\\"
+LONG_UNC_PREFIX = "\\\\?\\UNC\\"
+
+
+def to_long_path(path):
+    """The extended-length form of an absolute Windows path.
+
+    Windows stops at 260 characters unless the path starts with the
+    extended-length prefix, and LongPathsEnabled is off on a default install,
+    so a plain walk silently loses everything deeper than that. The prefix
+    switches path parsing off: only backslashes and absolute paths are legal
+    behind it, so the path is made absolute and normalised first. A path that
+    already starts with that prefix or with the device prefix is returned as
+    it is, never prefixed twice.
+    """
+    if path.startswith(LONG_PATH_PREFIX) or path.startswith("\\\\.\\"):
+        return path
+    full = ntpath.abspath(path)
+    if full.startswith("\\\\"):
+        return LONG_UNC_PREFIX + full[2:]
+    return LONG_PATH_PREFIX + full
+
+
+def from_long_path(path):
+    """Undo to_long_path. The UNC form maps back to a plain UNC path."""
+    if path.startswith(LONG_UNC_PREFIX):
+        return "\\\\" + path[len(LONG_UNC_PREFIX):]
+    if path.startswith(LONG_PATH_PREFIX):
+        return path[len(LONG_PATH_PREFIX):]
+    return path
+
+
+def note_unreadable(record, count, grades_on_walk=True):
+    """Say on a finished record that some entries were skipped.
+
+    A size or a count taken from a walk that skipped entries is a lower
+    bound, and the report has to say so instead of showing it as a total.
+    A Pass that rests on that walk is not a clean result, because the skipped
+    part could hold what the check looks for, so it becomes Info. A probe
+    whose Pass comes from somewhere else (the registry) passes
+    grades_on_walk=False and keeps it.
+
+    The wording must stay outside NOT_MEASURED: make_check refuses a
+    Pass or Warn whose Observed text says it measured nothing, and a note that
+    trips that turns a real finding into Skipped.
+    """
+    if not count:
+        return record
+    text = ("%d entries were skipped because they could not be opened, so "
+            "the sizes and counts are a lower bound." % count)
+    observed = record.get("observed") or []
+    if not isinstance(observed, (list, tuple)):
+        observed = [observed]
+    record["observed"] = list(observed) + [text]
+    record["result"] = "%s %s" % (record.get("result", ""), text)
+    if grades_on_walk and record.get("status") == "Pass":
+        record["status"] = "Info"
+    return record
+
+
 Entry = collections.namedtuple("Entry", "path name size mtime attrs isdir")
 
 # Files-On-Demand marks a dehydrated item with one of these attributes. Pro
@@ -3462,13 +3522,29 @@ class Env(object):
         """
         entries = []
         unreadable = []
-        if not self.isdir(root):
+        # Windows only: past 260 characters a plain path is silently skipped
+        # (LongPathsEnabled is off by default). The prefix is added here and
+        # stripped from every path handed back, so callers never see it.
+        walk_root = to_long_path(root) if os.name == "nt" and root else root
+        added = walk_root != root
+        shown = from_long_path if added else (lambda p: p)
+
+        def said(path, exc):
+            # The OSError text repeats the path, so it loses the prefix too.
+            if added and getattr(exc, "filename", None):
+                args = [exc.errno, exc.strerror, from_long_path(exc.filename)]
+                if getattr(exc, "winerror", None) is not None:
+                    args.append(exc.winerror)
+                exc = OSError(*args)
+            return "%s: %s" % (shown(path), exc)
+
+        if not self.isdir(walk_root):
             return entries, unreadable, False
-        base = root.rstrip("\\/").count(os.sep)
-        for folder, dirs, names in os.walk(root,
-                                           onerror=lambda e: unreadable.append(
-                                               "%s: %s" % (getattr(e, "filename",
-                                                                   root), e))):
+        base = walk_root.rstrip("\\/").count(os.sep)
+        for folder, dirs, names in os.walk(
+                walk_root,
+                onerror=lambda e: unreadable.append(
+                    said(getattr(e, "filename", None) or walk_root, e))):
             children = list(dirs)
             # The names are captured BEFORE the prune. Clearing dirs is what
             # stops os.walk descending, and it also empties the list this loop
@@ -3483,9 +3559,9 @@ class Env(object):
                 try:
                     st = os.stat(path)
                 except OSError as exc:
-                    unreadable.append("%s: %s" % (path, exc))
+                    unreadable.append(said(path, exc))
                     continue
-                entries.append(Entry(path, name, st.st_size, st.st_mtime,
+                entries.append(Entry(shown(path), name, st.st_size, st.st_mtime,
                                      getattr(st, "st_file_attributes", 0),
                                      os.path.isdir(path)))
         return entries, unreadable, False
@@ -3493,7 +3569,7 @@ class Env(object):
     def read_text(self, path):
         """File contents, or None. Never called on a connection file."""
         try:
-            handle = open(path, "rb")
+            handle = open(to_long_path(path) if os.name == "nt" else path, "rb")
         except (OSError, IOError):
             return None
         try:
@@ -4389,6 +4465,7 @@ def probe_pro_running(env, facts):
 def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
+    unreadable = 0
     for name in env.subdirs(temp):
         low_name = name.lower()
         if not low_name.startswith("arcgisprotemp"):
@@ -4397,7 +4474,8 @@ def probe_protemp(env, facts):
         if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
         root = ntpath.join(temp, name)
-        entries, _, _ = env.scan(root, depth=4, limit=4000)
+        entries, bad, _ = env.scan(root, depth=4, limit=4000)
+        unreadable += len(bad)
         size = 0
         newest = 0.0
         projects = 0
@@ -4416,7 +4494,8 @@ def probe_protemp(env, facts):
         folders.append((name, stamp(newest or env.now()), size, projects,
                         tables))
     folders.sort(key=lambda row: row[1], reverse=True)
-    return decide_protemp(folders, temp or "<TEMP unset>")
+    return note_unreadable(decide_protemp(folders, temp or "<TEMP unset>"),
+                           unreadable)
 
 
 def probe_pro_version(env, facts):
@@ -4451,9 +4530,9 @@ def cache_locations(env):
 
 def scan_cache(env, path):
     """(entries, files, total_bytes, newest, oldest, cache_files, stale,
-    hit_limit) of a cache. Only .cache files count as stale."""
-    entries, _, truncated = env.scan(path, depth=CACHE_SCAN_DEPTH,
-                                     limit=30000)
+    hit_limit, unreadable) of a cache. Only .cache files count as stale."""
+    entries, unreadable, truncated = env.scan(path, depth=CACHE_SCAN_DEPTH,
+                                              limit=30000)
     files = [e for e in entries if not e.isdir]
     now = env.now()
     cache_files = [e for e in files if e.name.lower().endswith(".cache")]
@@ -4462,7 +4541,8 @@ def scan_cache(env, path):
     return (entries, files, sum([e.size for e in files]),
             max([e.mtime for e in files]) if files else None,
             min([e.mtime for e in files]) if files else now,
-            len(cache_files), stale, truncated or len(entries) >= 30000)
+            len(cache_files), stale, truncated or len(entries) >= 30000,
+            len(unreadable))
 
 
 def probe_caches(env, facts):
@@ -4472,27 +4552,30 @@ def probe_caches(env, facts):
     if (env.getenv("LOCALAPPDATA")
             and ntpath.normcase(ntpath.normpath(path))
             != ntpath.normcase(ntpath.normpath(default))):
-        _e, old, size, newest, _o, _c, _s, limited = scan_cache(env, default)
+        (_e, old, size, newest, _o, _c, _s, limited,
+         _u) = scan_cache(env, default)
         other = {"path": default, "bytes": size, "files": len(old),
                  "newest": newest, "limited": limited}
         facts["default_cache"] = other
     if not env.isdir(path):
         return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other)
     (entries, files, total, newest, oldest, cache_files, stale,
-     _limited) = scan_cache(env, path)
-    return decide_caches(path, True, total, len(files), stamp(oldest),
-                         cache_files, stale,
-                         cache_problem(env, path, [x.name for x in entries]),
-                         other, newest)
+     _limited, unreadable) = scan_cache(env, path)
+    return note_unreadable(
+        decide_caches(path, True, total, len(files), stamp(oldest),
+                      cache_files, stale,
+                      cache_problem(env, path, [x.name for x in entries]),
+                      other, newest),
+        unreadable)
 
 
 def probe_index(env, facts):
     root = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI", "Index")
-    entries, _, _ = env.scan(ntpath.join(root, "ResourceIndex"), depth=4,
-                          limit=30000)
+    entries, unreadable, _ = env.scan(ntpath.join(root, "ResourceIndex"),
+                                      depth=4, limit=30000)
     files = [e for e in entries if not e.isdir]
-    conn_entries, _, _ = env.scan(ntpath.join(root, "Connections"), depth=2,
-                               limit=2000)
+    conn_entries, conn_unreadable, _ = env.scan(
+        ntpath.join(root, "Connections"), depth=2, limit=2000)
     connections = len([e for e in conn_entries
                        if not e.isdir and e.name.lower().endswith(".sde")])
     status_file = ntpath.join(root, "Config", "Status.cfg")
@@ -4502,8 +4585,10 @@ def probe_index(env, facts):
         for e in found:
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
-    return decide_index(sum([e.size for e in files]), len(files), connections,
-                        status_stamp, facts.get("settings"))
+    return note_unreadable(
+        decide_index(sum([e.size for e in files]), len(files), connections,
+                     status_stamp, facts.get("settings")),
+        len(unreadable) + len(conn_unreadable))
 
 
 def probe_gpu_preference(env, facts):
@@ -4579,7 +4664,8 @@ def probe_portal(env, facts, opts):
 
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
-    entries, _, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
+    entries, unreadable, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4,
+                                      limit=20000)
     files = [e for e in entries if not e.isdir]
     roaming = None
     profile = (env.getenv("USERPROFILE") or "").rstrip("\\/").lower()
@@ -4589,7 +4675,10 @@ def probe_roaming(env, facts):
         if image and expand_vars(env, image).rstrip("\\/").lower() == profile:
             roaming = bool(env.reg("%s\\%s" % (root, sid), "CentralProfile"))
             break
-    return decide_roaming(roaming, sum([e.size for e in files]), len(files))
+    # The roaming Pass comes from the registry, not from the walk.
+    return note_unreadable(
+        decide_roaming(roaming, sum([e.size for e in files]), len(files)),
+        len(unreadable), grades_on_walk=False)
 
 
 def probe_symbology(env, facts):
@@ -4623,14 +4712,17 @@ def probe_geoprocessing(env, facts):
         entries, _, _ = env.scan(meta, depth=1, limit=5000)
         clones.append((name, arcpy_version([e.name for e in entries])))
     history = None
+    history_bad = []
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
     if appdata and env.isdir(folder):
-        entries, _, _ = env.scan(folder, depth=1, limit=100000)
+        entries, history_bad, _ = env.scan(folder, depth=1, limit=100000)
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
-    return decide_geoprocessing(env.reg(PRO_REG_KEY, "Version"), cache,
-                                gp_files, python_vars, active, clones, history)
+    return note_unreadable(
+        decide_geoprocessing(env.reg(PRO_REG_KEY, "Version"), cache, gp_files,
+                             python_vars, active, clones, history),
+        len(history_bad))
 
 
 def probe_odbc(env, facts, opts):
@@ -7925,6 +8017,189 @@ def _self_test_body():
                            "X: 1 dump (5 B), newest 1970-01-01"),
           "helper lines follow the dump list when there are Pro dumps")
 
+    # P11: a walk that skipped entries says so instead of showing a total.
+    local_root = r"C:\Users\editor\AppData\Local"
+    cache_dirs = [("a", 0, 0, 0, True), ("b", 0, 0, 0, True)]
+    blind_cache = probe_caches(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={cache_root: cache_dirs, cache_root + "\\a": [],
+                      cache_root + "\\b": []},
+                unreadable=[cache_root + "\\a", cache_root + "\\b"]), {})
+    check("2 entries were skipped" in blind_cache["result"]
+          and "2 entries were skipped" in _join(blind_cache["observed"]),
+          "a cache walk that could not open two folders says so in both the "
+          "result and the evidence  <-- pinned defect")
+    check(blind_cache["status"] == "Info",
+          "and its size is a lower bound, so a normal-size Pass becomes Info "
+          "instead of a verdict on a folder that was not fully measured  "
+          "<-- pinned defect")
+    stale_blind = probe_caches(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree=dict([(cache_root, [("s%d.cache" % n, 1024, 700, 0, False)
+                                         for n in range(14)] + cache_dirs),
+                           (cache_root + "\\a", []), (cache_root + "\\b", [])]),
+                unreadable=[cache_root + "\\a"]), {})
+    check(stale_blind["status"] == "Warn"
+          and "1 entries were skipped" in stale_blind["result"],
+          "a Warn found in what could be read stays a Warn, and still says "
+          "that part of the folder was not read")
+    check(probe_caches(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={cache_root: [("new.cache", 1024, 1, 0, False)]}),
+        {})["status"] == "Pass",
+          "a fully read, normal-size cache is still a Pass")
+    plain = {"result": "r", "observed": "line", "status": "Pass"}
+    check(note_unreadable(plain, 0) is plain and plain["result"] == "r",
+          "no unreadable entries leaves the record untouched")
+    check(note_unreadable({"result": "r", "observed": "line"}, 3)["observed"]
+          == ["line", "3 entries were skipped because they could not be opened, "
+                      "so the sizes and counts are a lower bound."],
+          "a text observed line is kept and the note is added after it")
+    check(note_unreadable({"result": "r"}, 1)["observed"][-1].startswith(
+        "1 entries"), "a record with no observed lines still gets the note")
+    temp_root = r"C:\Users\editor\AppData\Local\Temp"
+    scratch = temp_root + "\\ArcGISProTemp1"
+    blind_temp = probe_protemp(
+        FakeEnv(envvars={"TEMP": temp_root},
+                tree={temp_root: [("ArcGISProTemp1", 0, 0, 0, True)],
+                      scratch: [("sub", 0, 0, 0, True)], scratch + "\\sub": []},
+                unreadable=[scratch + "\\sub"]), {})
+    check("1 entries were skipped" in blind_temp["result"],
+          "a leftover session folder with an unreadable part says so, because "
+          "a project file inside it could be the unsaved work  "
+          "<-- pinned defect")
+    index_root = local_root + "\\ESRI\\Index"
+    blind_index = probe_index(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={index_root + "\\ResourceIndex": [("x", 0, 0, 0, True)],
+                      index_root + "\\ResourceIndex\\x": [],
+                      index_root + "\\Connections": [("y", 0, 0, 0, True)],
+                      index_root + "\\Connections\\y": []},
+                unreadable=[index_root + "\\ResourceIndex\\x",
+                            index_root + "\\Connections\\y"]), {})
+    check("2 entries were skipped" in blind_index["result"],
+          "the index sizes count unreadable entries from both folders it "
+          "walks")
+    roaming_root = r"C:\Users\editor\AppData\Roaming\ESRI"
+    blind_roaming = probe_roaming(
+        FakeEnv(envvars={"APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                tree={roaming_root: [("x", 0, 0, 0, True)], roaming_root
+                      + "\\x": []}, unreadable=[roaming_root + "\\x"]), {})
+    check("1 entries were skipped" in blind_roaming["result"],
+          "the roaming folder size says when part of it was not read")
+    history_dir = (r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro"
+                   r"\ArcToolbox\History")
+    blind_history = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check("1 entries were skipped" in blind_history["result"],
+          "the geoprocessing history count says when its folder was not read")
+
+    # The note goes through add_check in a real run, and the probe tests above
+    # never did: a note that says "could not be read" turned every one of
+    # these into a Skipped check, because make_check refuses that phrase.
+    def recorded(record):
+        return add_check([], **record)
+
+    check(not says_unmeasured(note_unreadable({"observed": "x"}, 1)
+                              ["observed"][-1]),
+          "the note about skipped entries is not worded as an unmeasured "
+          "check, so it cannot trip the gate  <-- pinned defect")
+    check(recorded(stale_blind)["status"] == "Warn"
+          and recorded(stale_blind)["id"] == "PF-06",
+          "a stale-cache Warn on a partly read folder survives add_check "
+          "instead of becoming Skipped  <-- pinned defect")
+    work_temp = probe_protemp(
+        FakeEnv(envvars={"TEMP": temp_root},
+                tree={temp_root: [("ArcGISProTemp1", 0, 0, 0, True)],
+                      scratch: [("a.aprx", 10, 0, 0, False),
+                                ("sub", 0, 0, 0, True)],
+                      scratch + "\\sub": []},
+                unreadable=[scratch + "\\sub"]), {})
+    check(recorded(work_temp)["status"] == "Warn"
+          and recorded(work_temp)["dataloss"] is True
+          and "1 entries were skipped" in recorded(work_temp)["result"],
+          "a leftover project file plus one unreadable subfolder stays a "
+          "data-loss Warn, because the recovery lead must not vanish when a "
+          "walk was partial  <-- pinned defect")
+    net_index = probe_index(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={index_root + "\\ResourceIndex": [("x", 0, 0, 0, True)],
+                      index_root + "\\ResourceIndex\\x": []},
+                unreadable=[index_root + "\\ResourceIndex\\x"]),
+        {"settings": {"IndexNetworkConnections": "True"}})
+    check(recorded(net_index)["status"] == "Warn"
+          and recorded(blind_index)["status"] == "Info",
+          "the search index Warn survives add_check, and an Info stays Info")
+    profile_list = (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                    r"\ProfileList")
+    home_dir = r"C:\Users\editor"
+    for central, want in ((None, "Pass"), (1, "Warn")):
+        roamed = probe_roaming(
+            FakeEnv(envvars={"APPDATA": r"C:\Users\editor\AppData\Roaming",
+                             "USERPROFILE": home_dir},
+                    reg={profile_list + "\\S-1": dict(
+                        [("ProfileImagePath", home_dir)]
+                        + ([("CentralProfile", central)] if central else []))},
+                    subkeys={profile_list: ["S-1"]},
+                    tree={roaming_root: [("x", 0, 0, 0, True)],
+                          roaming_root + "\\x": []},
+                    unreadable=[roaming_root + "\\x"]), {})
+        check(recorded(roamed)["status"] == want
+              and "1 entries were skipped" in roamed["result"],
+              "the roaming %s survives add_check and keeps its status when "
+              "a subfolder was skipped, because the registry decides it, not "
+              "the size  <-- pinned defect" % want)
+    gp_probe = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                reg={PRO_REG_KEY: {"Version": "3.4"}},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check(recorded(gp_probe)["status"] == "Info",
+          "a geoprocessing Pass whose history count came from a skipped "
+          "folder is Info, not a clean result  <-- pinned defect")
+    gp_warn = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                reg={PRO_REG_KEY: {"Version": "3.4"},
+                     r"HKCU\Environment": {"PYTHONHOME": r"C:\py"}},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check(recorded(gp_warn)["status"] == "Warn"
+          and recorded(gp_warn)["id"] == "PF-30",
+          "a geoprocessing Warn found elsewhere survives add_check when the "
+          "history folder was skipped  <-- pinned defect")
+    check(note_unreadable({"result": "r", "status": "Pass"}, 2)["status"]
+          == "Info"
+          and note_unreadable({"result": "r", "status": "Warn"}, 2)["status"]
+          == "Warn"
+          and note_unreadable({"result": "r", "status": "Pass"}, 2,
+                              grades_on_walk=False)["status"] == "Pass",
+          "a Pass on a skipped walk becomes Info, a Warn stays, and a Pass "
+          "that does not rest on the walk is kept")
+
+    # P11: the extended-length path form, as strings, so it runs anywhere.
+    check(to_long_path(r"C:\Users\editor\x") == "\\\\?\\C:\\Users\\editor\\x",
+          "a drive path gets the extended-length prefix  <-- pinned defect")
+    check(to_long_path("C:/Users/editor/x") == "\\\\?\\C:\\Users\\editor\\x",
+          "forward slashes are made backslashes first, because nothing "
+          "behind the prefix is normalised")
+    check(to_long_path("\\\\srv\\share\\a") == "\\\\?\\UNC\\srv\\share\\a",
+          "a UNC root becomes the UNC form of the prefix and not a "
+          "prefixed double-backslash path  <-- pinned defect")
+    for done in ("\\\\?\\C:\\x", "\\\\?\\UNC\\srv\\share\\a", "\\\\.\\C:\\x"):
+        check(to_long_path(done) == done,
+              "a path that already carries a prefix is not prefixed twice")
+    check(from_long_path("\\\\?\\UNC\\srv\\share\\a") == "\\\\srv\\share\\a",
+          "the UNC form maps back to a plain UNC path")
+    check(from_long_path("\\\\?\\C:\\x") == "C:\\x",
+          "the drive form loses only the prefix")
+    check(from_long_path("C:\\x") == "C:\\x",
+          "a path with no prefix is returned as it was")
+
     # ------------------------------------------------------- the decisions
     print("-" * 70)
     print("every decision, on both sides of its branch")
@@ -10336,6 +10611,47 @@ def _self_test_body():
               "a file is read")
         check(live.read_text(os.path.join(root, "nope")) is None,
               "and a missing one reads as None rather than raising")
+
+        # P11: a tree deeper than 260 characters, for real. Windows only,
+        # because the limit and the prefix exist only there.
+        if os.name == "nt":
+            long_root = tempfile.mkdtemp(prefix="prostall-long-")
+            try:
+                leaf = long_root
+                for _ in range(5):
+                    leaf = os.path.join(leaf, "d" * 60)
+                os.makedirs(to_long_path(leaf))
+                deep_file = os.path.join(leaf, "deep.txt")
+                handle = io.open(to_long_path(deep_file), "w")
+                handle.write(u"deep")
+                handle.close()
+                deep, deep_bad, _ = live.scan(long_root, depth=10)
+                check(len(deep_file) > 300,
+                      "the test tree is longer than 300 characters")
+                check(len(deep) == 6 and deep_bad == [],
+                      "a walk reaches every entry of a tree past 260 "
+                      "characters and none is unreadable  <-- pinned defect")
+                check([e.path for e in deep if e.name == "deep.txt"]
+                      == [deep_file]
+                      and not [e for e in deep if e.path.startswith("\\\\?\\")],
+                      "and the paths it hands back carry no prefix  "
+                      "<-- pinned defect")
+                check(live.read_text(deep_file) == "deep",
+                      "a file past 260 characters is read through the "
+                      "prefix  <-- pinned defect")
+                check(live.scan(to_long_path(long_root), depth=10)[0][0].path
+                      .startswith("\\\\?\\"),
+                      "a root that already carries the prefix keeps it in "
+                      "the paths, because only an added prefix is stripped")
+                check(live.scan(long_root, depth=2)[0][-1].isdir
+                      and len(live.scan(long_root, depth=2)[0]) == 2,
+                      "the depth bound counts from the real root, not from "
+                      "the prefix")
+            finally:
+                shutil.rmtree(to_long_path(long_root), ignore_errors=True)
+        else:
+            check(True, "the long-path walk is Windows only, so it is skipped "
+                        "on this system")
 
         live.rename(sub, sub + "-aside")
         check(live.isdir(sub + "-aside") and not live.isdir(sub),
