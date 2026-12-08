@@ -22,9 +22,10 @@ changes machine state, every applied change prints its own undo, and nothing
 here deletes anything. The network probes are opt-in: without --sde-server and
 --portal no host is contacted. With --portal, PF-40 also contacts the hosts
 the portal's certificate names for revocation, and PF-35 fetches a PAC script.
-The one exception is a project folder that already lives on a share: reading
-it crosses the network, as Pro does when it opens the project, and PF-03
-times one listing of it.
+The one exception is a folder Pro already uses that lives on a share: a
+project, an add-in folder, TEMP, the cache or the log folder. Reading it
+crosses the network, as Pro does, and PF-03 times one listing of a project
+folder there.
 
     python prostall.py --self-test
     python prostall.py
@@ -23997,6 +23998,11 @@ def _self_test_body():
         out.split()) and "--no-open" in out,
         "the --report help says --html writes too, and that the page opens "
         "unless --no-open is given  <-- pinned defect")
+    for told in (" ".join(out.split()), " ".join(__doc__.split())):
+        check("an add-in folder, TEMP, the cache or the log folder" in told,
+              "the help and the module docstring name every folder on a share "
+              "that is read unasked, not only a project folder  "
+              "<-- pinned defect")
 
     # A name that never resolved says nothing about the server.
     real_getaddrinfo = socket.getaddrinfo
@@ -31727,9 +31733,10 @@ def _parse(argv):
                     "never report a finding the machine did not produce.",
         epilog="Check by default. Without --apply nothing on the machine "
                "changes, and without --sde-server or --portal no host is "
-               "contacted, apart from reading a project folder that already "
-               "lives on a share. Connection files are recorded by path and "
-               "never opened.")
+               "contacted, apart from reading a folder Pro already uses that "
+               "lives on a share (a project, an add-in folder, TEMP, the "
+               "cache or the log folder). Connection files are recorded by "
+               "path and never opened.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     ap.add_argument("--verbose", action="store_true",

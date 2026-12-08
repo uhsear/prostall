@@ -6,8 +6,8 @@ not produce. Read-only by default: nothing changes, and no host is contacted unl
 Three flags write: `--report` creates three new files in a folder you name, `--html` writes one web
 page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click.
 
-One read crosses the network without being asked: a project folder that already lives on a share.
-Pro reads that folder too when it opens the project.
+Reads cross the network without being asked only for a folder Pro already uses that lives on a
+share: a project, an add-in folder, TEMP, the cache or the log folder. Pro reads those folders too.
 
 An editor tells you Pro takes five minutes to open, that it hangs for two or three minutes in the
 middle of an edit, and that sometimes the work they saved before the hang is gone afterwards. There
@@ -334,7 +334,8 @@ python prostall.py
 ```
 
 That reads the machine and prints the report. Nothing is written and no setting is changed. No
-host is contacted, apart from reading a recent project folder that already sits on a share.
+host is contacted, apart from reading a folder Pro already uses that sits on a share (a project, an
+add-in folder, TEMP, the cache or the log folder).
 
 ```
 python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Temp\properf
