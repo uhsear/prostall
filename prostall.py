@@ -488,11 +488,13 @@ OVERLAY_BETTER_BATTERY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
 IDLE_PRIORITY_CLASS = 0x40          # what Efficiency mode sets
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 
-# PF-46. Pro 3.8's published floor: Windows 11, or Windows Server 2019 and
-# later with Desktop Experience. 4 logical processors is this tool's reading of
+# PF-46. The published floor of Pro 3.6, 3.7 and 3.8: Windows 11, or Windows
+# Server 2019 and later with Desktop Experience. The 3.5 page still lists
+# Windows 10 and Server 2016, and WebView2 117 (read 2026-12-08). 4 logical processors is this tool's reading of
 # Esri's "2 cores with SMT". AVX and AVX2 are read only on builds new enough
 # to know the constants; 14393 (Windows 10 1607) is UNCONFIRMED as the minimum.
-PRO_OS_RELEASE = (3, 8)
+PRO_OS_RELEASE = (3, 6)
+UNREADABLE_PROFILE_LINES = 10     # DL-00 lists this many, then a total
 MIN_CLIENT_BUILD = 22000
 MIN_SERVER_BUILD = 17763
 MIN_LOGICAL_CPUS = 4
@@ -674,7 +676,7 @@ WEBVIEW2_KEYS = (
              r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
 )
 WEBVIEW2_MIN_MAJOR = 132
-WEBVIEW2_MIN_PRO = (3, 8)
+WEBVIEW2_MIN_PRO = (3, 6)
 
 # Variables that point PROJ, GDAL, a CA bundle or conda at another install.
 GIS_ENV_VARIABLES = ("PROJ_LIB", "PROJ_DATA", "GDAL_DATA", "GDAL_DRIVER_PATH")
@@ -1519,9 +1521,15 @@ def decide_session(me, profile, current_has_data, others, unreadable,
              "Profile folder: %s" % (profile or "<unknown>")]
     for name in others:
         lines.append("Other profile carrying ArcGIS Pro user data: %s" % name)
-    for name in unreadable:
+    for name in unreadable[:UNREADABLE_PROFILE_LINES]:
         lines.append("Profile this account could not open: %s"
                      % name)
+    if len(unreadable) > UNREADABLE_PROFILE_LINES:
+        lines.append("... and %d more profiles this account could not open"
+                     % (len(unreadable) - UNREADABLE_PROFILE_LINES))
+    if unreadable:
+        lines.append("Profiles this account could not open, in all: %d"
+                     % len(unreadable))
     if current_has_data is None:
         return dict(
             cid="DL-00", category="Session", dataloss=True, status="Info",
@@ -1561,8 +1569,12 @@ def decide_session(me, profile, current_has_data, others, unreadable,
                 "More than one profile on this computer has ArcGIS Pro data, "
                 "so prostall cannot tell which one the editor uses."
                 if others else
-                "Some profiles on this computer could not be read from this "
-                "account, so another one may hold the ArcGIS Pro data."),
+                "%d profile(s) on this computer could not be read from this "
+                "account, so another one may hold the ArcGIS Pro data.%s"
+                % (len(unreadable), " The running profile does hold ArcGIS "
+                   "Pro data, as on a shared host where a standard user "
+                   "cannot open another user's profile."
+                   if current_has_data else "")),
             observed=lines,
             expected="Only the running profile carries ArcGIS Pro user data, "
                      "and every other profile could be read.",
@@ -4477,8 +4489,8 @@ def decide_platform(build, installation_type, pro_release, cpu):
     build: Windows build number or None. installation_type: Client, Server,
     Server Core, Nano Server, or None. pro_release: the installed Pro release
     or None. cpu: dict with logical, physical, avx, avx2 and native (each None
-    when not read), or None. The OS list applies only from Pro 3.8, because
-    that is the page that was read. Every check below is a number or an enum
+    when not read), or None. The OS list applies only from Pro 3.6, because
+    the 3.5 page still lists Windows 10. Every check below is a number or an enum
     name, never Windows text.
     """
     title = "Windows, processor and architecture"
@@ -4510,7 +4522,8 @@ def decide_platform(build, installation_type, pro_release, cpu):
         if installation_type == "Client" and build < MIN_CLIENT_BUILD:
             warns.append("Windows build %s is Windows 10, which Pro %s does "
                          "not list. Pro needs Windows 11." % (build, release))
-        elif installation_type != "Client" and build < MIN_SERVER_BUILD:
+        elif (installation_type and installation_type != "Client"
+              and build < MIN_SERVER_BUILD):
             warns.append("Windows build %s is older than Windows Server 2019, "
                          "which Pro %s needs." % (build, release))
     if installation_type in ("Server Core", "Nano Server"):
@@ -4536,6 +4549,7 @@ def decide_platform(build, installation_type, pro_release, cpu):
                                      ("the installation type",
                                       installation_type),
                                      ("the logical processor count", logical),
+                                     ("the physical core count", physical),
                                      ("the architecture", native),
                                      ("AVX", avx), ("AVX2", avx2))
             if value is None]
@@ -6520,8 +6534,9 @@ def decide_runtimes(problem, frameworks, roll_forward, installed, roots,
 
     Pro names the runtimes it was built for in its runtimeconfig, and a newer
     major version never stands in for them: Esri says .NET 11 does not satisfy
-    10. Pro 3.8 and later also needs WebView2 132 or later, and a per-machine
-    Pro needs a per-machine WebView2.
+    10. Pro 3.6 and later also needs WebView2 132 or later (Pro 3.5 needs 117,
+    which this check does not grade), and a per-machine Pro needs a
+    per-machine WebView2.
 
     problem: a sentence saying why the runtimeconfig gave no frameworks, or
     None. frameworks:
@@ -6547,7 +6562,7 @@ def decide_runtimes(problem, frameworks, roll_forward, installed, roots,
                            % (".".join([str(n) for n in max(
                                [v for _s, v in valid])]), WEBVIEW2_MIN_MAJOR))
     elif not valid:
-        wv_info.append("no WebView2 runtime is registered. Pro 3.8 and later "
+        wv_info.append("no WebView2 runtime is registered. Pro 3.6 and later "
                        "needs %d or later, and a Fixed Version runtime has no "
                        "registry key" % WEBVIEW2_MIN_MAJOR)
     if per_machine and valid and not [s for s, _v in valid
@@ -6974,7 +6989,14 @@ def decide_remote_session(session, counts, real_gpus):
     observed.append("real graphics adapters: %s" % (
         "not assessed" if real_gpus is None else real_gpus))
     findings = []
-    if server and counts is not None and counts[0] > 1:
+    if edition == "serverrdsh" and counts is not None and counts[0] > 1:
+        # Esri's position on multi-session client editions was not checked.
+        findings.append((
+            "Info", "This multi-session Windows 11 host has %d active "
+            "sessions. Whether Esri supports several concurrent Pro sessions "
+            "on it was not checked, so ask who is signed in." % counts[0],
+            "Ask IT how many people run Pro on this host."))
+    elif server and counts is not None and counts[0] > 1:
         findings.append((
             "Warn", "This Windows Server may be multi-session: %d sessions "
             "are active. Esri does not support several concurrent Pro "
@@ -11466,7 +11488,10 @@ def documents_path(env, name="Personal"):
 def protected_folders(env):
     """The folders a cache must never be, or contain: where a person's work lives."""
     return [f for f in ([documents_path(env), documents_path(env, "Desktop"),
-                         env.getenv("USERPROFILE")] + onedrive_roots(env)) if f]
+                         env.getenv("USERPROFILE"), env.getenv("LOCALAPPDATA"),
+                         env.getenv("APPDATA"), env.getenv("ProgramData"),
+                         (env.getenv("SystemDrive") or "C:") + "\\Users"]
+                        + onedrive_roots(env)) if f]
 
 
 def cache_problem(env, path, names):
@@ -14662,7 +14687,8 @@ def render(document, verbose=False):
             lines.extend(_wrap("- [%s] %s" % (record["id"], record["what"]),
                                "  ", "    "))
             lines.append("    Result:  %s" % record["result"])
-            lines.append("    To undo: %s" % record["undo"])
+            lines.append("    To undo (paste into PowerShell): %s"
+                         % record["undo"])
 
     unsure = [c for c in document["checks"] if undetermined(c)]
     if unsure:
@@ -14894,7 +14920,9 @@ _UNDO_GP = (
     "New-Item -ItemType Directory -Path $rebuilt -Force -ErrorAction Stop | "
     "Out-Null; Move-Item -LiteralPath $now -Destination $rebuilt "
     "-ErrorAction Stop }; Move-Item -LiteralPath $f.FullName -Destination "
-    "$now -ErrorAction Stop } } catch { Write-Warning ('Undo stopped: ' + "
+    "$now -ErrorAction Stop }; if (-not (Get-ChildItem -LiteralPath @DEST@ "
+    "-Force | Select-Object -First 1)) { Remove-Item -LiteralPath @DEST@ "
+    "-ErrorAction Stop } } catch { Write-Warning ('Undo stopped: ' + "
     "$_.Exception.Message) }")
 
 
@@ -14907,11 +14935,24 @@ def _undo_aside_command(original, aside):
             .replace("@LEAF@", _ps_quote(leaf)))
 
 
-_PRO_CLOSED = ("    if (Get-Process ArcGISPro -ErrorAction SilentlyContinue) {\n"
+# Only a Pro in this logon session counts: on a shared host another user's Pro
+# does not block the script.
+_PRO_CLOSED = ("    if (Get-Process ArcGISPro -ErrorAction SilentlyContinue | "
+               "Where-Object SessionId -eq (Get-Process -Id $PID).SessionId) "
+               "{\n"
                "        Write-Warning 'Close ArcGIS Pro first, then run this "
                "again.'; return\n"
                "    }\n")
 
+
+# The Desktop folder, from the registry as _CACHE_GUARD reads its shell
+# folders: Constrained Language Mode blocks [Environment]::GetFolderPath.
+_DESKTOP = (
+    "    $desktop = (Get-ItemProperty -LiteralPath "
+    "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+    "User Shell Folders' -ErrorAction SilentlyContinue).Desktop\n"
+    "    if (-not $desktop -and $env:USERPROFILE) { $desktop = Join-Path "
+    "$env:USERPROFILE 'Desktop' }\n")
 
 # -- the optional clean-up scripts ------------------------------------------
 # Each moves a folder aside with a dated name and prints the command that puts
@@ -15014,12 +15055,15 @@ _CACHE_GUARD = (
     "'^\\\\\\\\[^\\\\]+\\\\[^\\\\]+$') { return 'it is a drive or share root' }\n"
     # The shell folders come from the registry and the prefix test from -eq,
     # which ignores case: Constrained Language Mode blocks
-    # [Environment]::GetFolderPath and [StringComparison].
+    # [Environment]::GetFolderPath. [StringComparison]::OrdinalIgnoreCase is
+    # allowed there, but -eq already does the job.
     "        $known = Get-ItemProperty -LiteralPath "
     "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
     "User Shell Folders' -ErrorAction SilentlyContinue\n"
     "        $shell = @($known.Desktop, $known.Personal, $env:USERPROFILE, "
-    "$env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer) |\n"
+    "$env:LOCALAPPDATA, $env:APPDATA, $env:ProgramData, "
+    "($env:SystemDrive + '\\Users'), $env:OneDrive, "
+    "$env:OneDriveCommercial, $env:OneDriveConsumer) |\n"
     "                 Where-Object { $_ }\n"
     "        foreach ($s in $shell) {\n"
     "            $s = $s.TrimEnd('\\')\n"
@@ -15167,6 +15211,14 @@ _SOFT_RESET = (
     "        Write-Host 'Nothing changed. Set $Preview = $false to reset.'\n"
     "        return\n"
     "    }\n"
+    + _DESKTOP +
+    "    if (-not $desktop -or -not (Test-Path -LiteralPath $desktop "
+    "-PathType Container)) {\n"
+    "        Write-Warning 'The Desktop folder could not be found, so the "
+    "registry backup could not be saved. Nothing was changed.'; return\n"
+    "    }\n"
+    "    $backup = Join-Path $desktop ('ArcGISPro-settings-{0}.reg' -f "
+    "$stamp)\n"
     "    $failed = 0\n"
     "    foreach ($f in $folders) { if (-not (& $aside $f)) { $failed++ } }\n"
     "    if ($failed) {\n"
@@ -15176,8 +15228,6 @@ _SOFT_RESET = (
     "this again.\"; return\n"
     "    }\n"
     "    if (Test-Path -LiteralPath $key) {\n"
-    "        $backup = Join-Path ([Environment]::GetFolderPath('Desktop')) "
-    "('ArcGISPro-settings-{0}.reg' -f $stamp)\n"
     "        reg export 'HKCU\\Software\\ESRI\\ArcGISPro' \"$backup\" /y | "
     "Out-Null\n"
     "        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "
@@ -15268,25 +15318,30 @@ def _check_scripts(check):
                 "user account and prints each old value so it can be put "
                 "back. A variable set for the whole computer needs IT.",
                 "& {\n" + _QUOTE +
+                "    $user = 'HKCU:\\Environment'\n"
+                "    $machine = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\"
+                "Session Manager\\Environment'\n"
                 "    foreach ($name in 'PYTHONPATH', 'PYTHONHOME', "
                 "'PYTHONSTARTUP') {\n"
-                "        $value = [Environment]::GetEnvironmentVariable($name, "
-                "'User')\n"
+                "        $value = (Get-ItemProperty -LiteralPath $user -Name "
+                "$name -ErrorAction SilentlyContinue).$name\n"
                 "        if ($value) {\n"
                 "            try {\n"
-                "                [Environment]::SetEnvironmentVariable($name, "
-                "$null, 'User')\n"
+                "                reg delete 'HKCU\\Environment' /v $name /f | "
+                "Out-Null\n"
+                "                if ($LASTEXITCODE -ne 0) { throw \"reg delete "
+                "exit code $LASTEXITCODE\" }\n"
                 "            } catch {\n"
                 "                Write-Warning \"Could not remove ${name}: "
                 "$($_.Exception.Message)\"; continue\n"
                 "            }\n"
                 "            Write-Host \"Removed $name (it was $value).\"\n"
-                "            Write-Host (\"  To undo: [Environment]::"
-                "SetEnvironmentVariable(\" + (& $q $name) + ', ' + (& $q "
-                "$value) + \", 'User')\")\n"
+                "            Write-Host (\"  To undo: Set-ItemProperty "
+                "-LiteralPath 'HKCU:\\Environment' -Name \" + (& $q $name) + "
+                "' -Value ' + (& $q $value))\n"
                 "        }\n"
-                "        if ([Environment]::GetEnvironmentVariable($name, "
-                "'Machine')) {\n"
+                "        if ((Get-ItemProperty -LiteralPath $machine -Name "
+                "$name -ErrorAction SilentlyContinue).$name) {\n"
                 "            Write-Warning \"$name is also set for the whole "
                 "computer. Ask IT to remove it.\"\n"
                 "        }\n"
@@ -15312,14 +15367,27 @@ def _check_scripts(check):
                 "    if (-not (Test-Path -LiteralPath $swap)) {\n"
                 "        Write-Warning \"proswap.bat is not at $swap.\"; return\n"
                 "    }\n"
+                "    $was = (Get-ItemProperty -LiteralPath "
+                "'HKCU:\\Software\\ESRI\\ArcGISPro' -Name PythonCondaEnv "
+                "-ErrorAction SilentlyContinue).PythonCondaEnv\n"
+                "    if (-not $was) { $was = (Get-ItemProperty -LiteralPath "
+                "'HKLM:\\SOFTWARE\\ESRI\\ArcGISPro' -Name PythonCondaEnv "
+                "-ErrorAction SilentlyContinue).PythonCondaEnv }\n"
                 "    & $swap arcgispro-py3\n"
                 "    if ($LASTEXITCODE -ne 0) {\n"
                 "        Write-Warning \"proswap.bat failed (exit code "
                 "$LASTEXITCODE), so Pro's Python environment was not "
                 "changed.\"; return\n"
                 "    }\n"
-                "    Write-Host 'Pro uses arcgispro-py3 from its next start. To "
-                "go back, pick the clone in Pro: Settings > Package Manager.'\n"
+                "    Write-Host 'Pro uses arcgispro-py3 from its next start.'\n"
+                "    if ($was) {\n"
+                "        Write-Host \"  To undo, pick the environment Pro used "
+                "before in Pro (Settings > Package Manager): $was\"\n"
+                "    } else {\n"
+                "        Write-Host '  The environment Pro used before could "
+                "not be read, so pick the clone in Pro: Settings > Package "
+                "Manager.'\n"
+                "    }\n"
                 "}"))
         out.append(by_title["Clear the geoprocessing cache files"])
         if re.search(r"ArcToolbox\\History  \d+ log", check["observed"]):
@@ -15497,8 +15565,13 @@ def cleanup_scripts(check):
             "Copies Pro's crash files into one zip on the Desktop, ready to "
             "attach to an Esri support case. The originals are not touched.",
             "& {\n"
-            "    $zip = Join-Path ([Environment]::GetFolderPath('Desktop')) "
-            "('ArcGISPro-crash-files-{0:yyyyMMdd}.zip' -f (Get-Date))\n"
+            + _DESKTOP +
+            "    if (-not $desktop) {\n"
+            "        Write-Warning 'The Desktop folder could not be found, so "
+            "no zip was made.'; return\n"
+            "    }\n"
+            "    $zip = Join-Path $desktop "
+            "('ArcGISPro-crash-files-{0:yyyyMMdd-HHmmss}.zip' -f (Get-Date))\n"
             "    $dumps = @(Get-ChildItem -LiteralPath (Join-Path "
             "$env:LOCALAPPDATA 'ESRI\\ErrorReports') -Recurse -File -Filter "
             "'*.dmp' -ErrorAction SilentlyContinue) +\n"
@@ -15516,7 +15589,7 @@ def cleanup_scripts(check):
             "return }\n"
             "    try {\n"
             "        Compress-Archive -LiteralPath $dumps.FullName "
-            "-DestinationPath $zip -Force -ErrorAction Stop\n"
+            "-DestinationPath $zip -ErrorAction Stop\n"
             "    } catch {\n"
             "        Write-Warning \"Could not write $($zip): "
             "$($_.Exception.Message)\"; return\n"
@@ -15534,18 +15607,29 @@ def cleanup_scripts(check):
             "from the last %d days to a CSV file on the Desktop, for a "
             "support case." % EVENT_WINDOW_DAYS,
             "& {\n"
-            "    $csv = Join-Path ([Environment]::GetFolderPath('Desktop')) "
+            + _DESKTOP +
+            "    if (-not $desktop) {\n"
+            "        Write-Warning 'The Desktop folder could not be found, so "
+            "no spreadsheet was made.'; return\n"
+            "    }\n"
+            "    $csv = Join-Path $desktop "
             "('ArcGISPro-events-{0:yyyyMMdd}.csv' -f (Get-Date))\n"
             "    $queries = @(\n"
             + "".join(["        @{Log=%s; XPath=%s}\n"
                        % (_ps_quote(log), _ps_quote(query))
                        for log, query in event_queries()]) +
             "    )\n"
+            "    $unread = 0\n"
             "    $events = foreach ($query in $queries) {\n"
+            "        $logErr = $null\n"
             "        Get-WinEvent -LogName $query.Log -FilterXPath "
-            "$query.XPath -ErrorAction SilentlyContinue |\n"
+            "$query.XPath -ErrorAction SilentlyContinue "
+            "-ErrorVariable logErr |\n"
             "            Where-Object { $_.LogName -ne 'Application' -or "
             "$_.Message -match 'ArcGISPro' }\n"
+            # An empty log is not a failure: Get-WinEvent reports it as an error.
+            "        if (@($logErr | Where-Object { $_.FullyQualifiedErrorId "
+            "-notlike 'NoMatchingEventsFound*' }).Count) { $unread++ }\n"
             "    }\n"
             "    try {\n"
             "        @($events) | Sort-Object TimeCreated -Descending |\n"
@@ -15558,7 +15642,12 @@ def cleanup_scripts(check):
             "        Write-Warning \"Could not write $($csv): "
             "$($_.Exception.Message)\"; return\n"
             "    }\n"
-            "    Write-Host \"Saved to $csv\"\n"
+            "    if ($unread) {\n"
+            "        Write-Host \"Saved to $csv, but $unread log(s) could not be "
+            "read (run as administrator), so it may lack events.\"\n"
+            "    } else {\n"
+            "        Write-Host \"Saved to $csv\"\n"
+            "    }\n"
             "}"))
     elif cid == "DL-07" and [p for p in paths if is_projects_root(p)]:
         # Only the project folders the check measured, quoted whole. A
@@ -15581,12 +15670,37 @@ def cleanup_scripts(check):
             "            Write-Warning \"There is no folder at $Folder, so "
             "nothing was pinned.\"; continue\n"
             "        }\n"
+            # What was pinned already is kept in the undo. The free-space
+            # test only warns: it counts files that are already local.
+            "        $pre = @(@(Get-Item -LiteralPath $Folder -Force) + "
+            "@(Get-ChildItem -LiteralPath $Folder -Recurse -Force "
+            "-ErrorAction SilentlyContinue) |\n"
+            "               Where-Object { ($_.Attributes -band 0x80000) -ne 0 "
+            "} | ForEach-Object { $_.FullName })\n"
+            "        $need = (Get-ChildItem -LiteralPath $Folder -Recurse -File "
+            "-Force -ErrorAction SilentlyContinue | Measure-Object Length "
+            "-Sum).Sum\n"
+            "        $free = (Get-PSDrive -Name $Folder.Substring(0, 1) "
+            "-PSProvider FileSystem -ErrorAction SilentlyContinue).Free\n"
+            "        if ($Folder -match '^[A-Za-z]:' -and $null -ne $free -and "
+            "$free -lt $need) {\n"
+            "            Write-Warning \"$Folder holds $([math]::Round($need / "
+            "1GB, 1)) GB but its drive has only $([math]::Round($free / 1GB, "
+            "1)) GB free, so keeping it all on this computer may fill the "
+            "drive.\"\n"
+            "        }\n"
             "        attrib +P -U \"$Folder\"\n"
             "        $top = $LASTEXITCODE\n"
             "        attrib +P -U \"$Folder\\*\" /S /D\n"
             "        $under = $LASTEXITCODE\n"
             "        $undo = 'attrib -P ' + (& $q $Folder) + '; attrib -P ' + "
             "(& $q ($Folder + '\\*')) + ' /S /D'\n"
+            # attrib -P clears every pin under the folder, so the ones that
+            # were there first are put back by the same line.
+            "        foreach ($p in @($pre | Select-Object -First 25)) { "
+            "$undo += '; attrib +P -U ' + (& $q $p) }\n"
+            "        if (@($pre).Count -gt 25) { $undo += ' # ' + "
+            "(@($pre).Count - 25) + ' more earlier pins are not restored' }\n"
             "        if ($top -ne 0 -or $under -ne 0) {\n"
             "            Write-Warning \"attrib could not pin everything under "
             "$Folder (exit codes $top and $under), so some files may still "
@@ -16053,8 +16167,8 @@ def render_html(document):
         out.append('<div class="box"><p><b>Changed by --apply:</b></p><ul>')
         for record in document["applied"]:
             eid = ids.next()
-            out.append('<li>[%s] %s<br>Result: <code>%s</code><br>To undo: '
-                       '<code id="%s">%s</code> <button class="copy" '
+            out.append('<li>[%s] %s<br>Result: <code>%s</code><br>To undo (paste into '
+                       'PowerShell): <code id="%s">%s</code> <button class="copy" '
                        'type="button" data-for="%s" data-label="Copy">Copy'
                        '</button></li>'
                        % (_h(record["id"]), _h(record["what"]),
@@ -18426,6 +18540,18 @@ def _self_test_body():
           and "could not be read" in blind["result"],
           "a profile this account could not open is Info, never the Pass "
           "that says no other account has Pro data  <-- pinned defect")
+    shared = decide_session("jsmith", "jsmith", True, [],
+                            ["u%d" % n for n in range(400)], False)
+    shared_empty = decide_session("jsmith", "jsmith", False, [], ["u1"],
+                                  False)
+    check(shared["status"] == "Info"
+          and len(shared["observed"]) <= 14
+          and "400 profile(s)" in shared["result"]
+          and "running profile does hold" in shared["result"]
+          and "in all: 400" in _join(shared["observed"])
+          and "does hold" not in shared_empty["result"],
+          "with 400 unreadable profiles DL-00 lists a capped number of them "
+          "and names the total  <-- pinned defect")
     unknown_me = decide_session("jsmith", "", None, [], [], False)
     check(unknown_me["status"] == "Info" and unknown_me["measured"] is False
           and make_check(**unknown_me)["status"] == "Info"
@@ -20429,17 +20555,20 @@ def _self_test_body():
           "below it, where the processor read is not trusted  "
           "<-- pinned defect")
     unknown_pro = plat(19045, pro=None)
-    check(plat(19045, pro="3.6.2")["status"] == "Pass"
-          and unknown_pro["status"] == "Pass",
-          "and the same build with Pro 3.6, or an unknown Pro, has no OS "
-          "verdict: the list was read for 3.8")
+    check(plat(19045, pro="3.5.2")["status"] == "Pass"
+          and unknown_pro["status"] == "Pass"
+          and plat(19045, pro="3.6.2")["status"] == "Warn"
+          and plat(19045, pro="3.7.0")["status"] == "Warn",
+          "and the same build with Pro 3.5, or an unknown Pro, has no OS "
+          "verdict, while Pro 3.6 and 3.7 list Windows 11 only, as the 3.8 "
+          "page does  <-- pinned defect")
     check("Windows build 19045" not in unknown_pro["result"]
           and "Pro release is unknown" in unknown_pro["result"]
           and "The Windows list was not applied." in unknown_pro["observed"]
           and "Windows build 26100" in plat()["result"]
           and "The Windows list was not applied."
           not in plat()["observed"]
-          and "Pro 3.8 and later" in plat(19045, pro="3.6.2")["result"],
+          and "Pro 3.6 and later" in plat(19045, pro="3.5.2")["result"],
           "a Pass that skipped the Windows list does not claim the build "
           "meets the requirements  <-- pinned defect")
     check(plat(21999)["status"] == "Warn" and plat(22000)["status"] == "Pass",
@@ -20473,7 +20602,7 @@ def _self_test_body():
     check(plat(avx=False, avx2=False)["status"] == "Warn"
           and "Hypervisors can mask AVX" in plat(avx=False)["result"],
           "no AVX warns and says a hypervisor can mask it")
-    old_build = plat(10240, "Client", pro="3.6", physical=2, avx=False,
+    old_build = plat(10240, "Client", pro="3.5", physical=2, avx=False,
                      avx2=False)
     check(old_build["status"] == "Info" and old_build["measured"] is False
           and "AVX" in old_build["result"]
@@ -20490,10 +20619,19 @@ def _self_test_body():
           == "Warn",
           "but a measured core count still warns without the build")
     unseen_cores = plat(physical=None)
-    check(unseen_cores["status"] == "Pass"
+    check(unseen_cores["status"] == "Info"
+          and "the physical core count" in unseen_cores["result"]
+          and "meet" not in unseen_cores["result"]
           and "Physical cores = <not read>" in unseen_cores["observed"],
-          "an unread physical core count is not guessed from the logical "
-          "one, and no Info is made of it")
+          "pf-46 gives no pass when the physical core count was not read, "
+          "and the count is not guessed from the logical one  "
+          "<-- pinned defect")
+    unread_old = plat(17134, None, pro="3.8.0")
+    check(unread_old["status"] == "Info"
+          and "Windows Server 2019" not in unread_old["result"]
+          and plat(17134, "Client", pro="3.8.0")["status"] == "Warn",
+          "pf-46 does not call an unread installation type a server  "
+          "<-- pinned defect")
     nothing_read = make_check(**decide_platform(None, None, None, None))
     check(nothing_read["status"] == "Info"
           and nothing_read["measured"] is False,
@@ -24329,12 +24467,16 @@ def _self_test_body():
     check("Changed by --apply:" in applied_text
           and "- [AP-02]" in applied_text,
           "the report names every change that was made")
-    check("To undo: reg delete" in applied_text,
+    check("To undo (paste into PowerShell): reg delete" in applied_text,
           "and prints the undo for each one beside it")
     applied_html = render_html(applied_run)
     check("Changed by --apply:" in applied_html
-          and "To undo:" in applied_html and 'data-label="Copy"' in applied_html,
+          and "To undo (paste into PowerShell):" in applied_html
+          and 'data-label="Copy"' in applied_html,
           "the web page lists each change with its undo and a copy button")
+    check("To undo (paste into PowerShell): " in applied_text
+          and "To undo (paste into PowerShell): <code" in applied_html,
+          "the applied undo names the shell it needs  <-- pinned defect")
     check(applying.isdir(cache_record["result"].split(" -> ")[1]),
           "the renamed folder is still there afterwards, with its contents")
     check(not applying.isdir(cache_record["result"].split(" -> ")[0]),
@@ -28095,7 +28237,7 @@ def _self_test_body():
                               if c["autofixable"]],
           "Windows 10 under Pro 3.8 and Pro in Efficiency mode warn in a "
           "whole run, bear on no lost edit, and offer no fix to apply")
-    check(probe_platform(powered, {"pro_release": "3.6.1"})["status"] == "Pass"
+    check(probe_platform(powered, {"pro_release": "3.5.1"})["status"] == "Pass"
           and probe_platform(powered, {})["status"] == "Warn",
           "the release the version check published wins over the registry "
           "one, and the registry one is the fallback")
@@ -28601,7 +28743,9 @@ def _self_test_body():
     every_script = [code for c in sick_doc["checks"]
                     for t, w, code in cleanup_scripts(c)]
     check(every_script and not [code for code in every_script
-                                if "Remove-Item" in code or " del " in code],
+                                if "Remove-Item" in code.replace(
+                                    _ps_quote(_UNDO_GP), "")
+                                or " del " in code],
           "no offered script deletes a file outright")
     check(all([code.startswith("& {") and code.rstrip().endswith("}")
                for code in every_script if "\n" in code]),
@@ -28742,8 +28886,8 @@ def _self_test_body():
           "every clean-up script is one block that first checks Pro is "
           "closed")
     check(not [code for t, w, code in optional
-               if "Remove-Item" in code or " del " in code
-               or "DeleteDirectory" in code],
+               if "Remove-Item" in code.replace(_ps_quote(_UNDO_GP), "")
+               or " del " in code or "DeleteDirectory" in code],
           "no clean-up script deletes anything: each moves folders aside and "
           "prints the undo  <-- pinned defect")
     check(all(["To undo" in code for t, w, code in optional]),
@@ -28839,6 +28983,10 @@ def _self_test_body():
             with io.open(os.path.join(real_root, "Roads", "a.txt"),
                          "w") as handle:
                 handle.write(u"x")
+            early = os.path.join(real_root, "Roads", "b.txt")
+            with io.open(early, "w") as handle:
+                handle.write(u"x")
+            run_child(["attrib", "+P", "-U", early], timeout=60)
             gone_root = os.path.join(pin_box, "gone", "ArcGIS", "Projects")
             pin_run = cleanup_scripts(make_check(**decide_placeholders(
                 [gone_root, real_root], 9, ["x"])))[0][2]
@@ -28868,9 +29016,12 @@ def _self_test_body():
                      undo_line[0] if undo_line else "exit 1"], timeout=120)
                 check(len(undo_line) == 1
                       and not pinned(real_root)
-                      and not pinned(os.path.join(real_root, "Roads", "a.txt")),
+                      and not pinned(os.path.join(real_root, "Roads", "a.txt"))
+                      and pinned(early),
                       "and against a real folder it pins it and prints an "
-                      "undo that clears the pin on the folder and its files")
+                      "undo that clears the pin on the folder and its files "
+                      "but keeps a pin that was there before  "
+                      "<-- pinned defect")
         finally:
             shutil.rmtree(pin_box, ignore_errors=True)
 
@@ -28971,6 +29122,17 @@ def _self_test_body():
           "a shell folder, a folder that holds one, and the profile are "
           "refused, whatever the case or the slashes, and a sibling that only "
           "shares the prefix is not  <-- pinned defect")
+    cache_env = fake_healthy()
+    cache_env._env["ProgramData"] = r"C:\ProgramData"
+    local_data = cache_env.getenv("LOCALAPPDATA")
+    check(all([cache_problem(cache_env, folder, []) is not None
+               for folder in (local_data, cache_env.getenv("APPDATA"),
+                              r"C:\ProgramData", r"C:\Users")])
+          and cache_problem(cache_env, local_data + r"\ESRI\Local Caches",
+                            []) is None,
+          "a cache set to the local app data folder is refused, and so are "
+          "the roaming, ProgramData and Users folders, but a folder inside "
+          "them is not  <-- pinned defect")
     check([cache_target_problem(r"D:\GIS", [], [n]) is not None
            for n in ("Roads.APRX", "Parcels.gdb", "a00000001.gdbtable",
                      "Tools.atbx")] == [True] * 4
@@ -29238,11 +29400,16 @@ def _self_test_body():
     check(all(["catch" in code for code in scripts_all
                if state_cmdlets.search(code)]),
           "and each such script catches the error and says what failed")
+    # The one Remove-Item is the g*.cache undo's, which has no -Recurse and
+    # runs only when the aside folder it names is already empty.
     check(not [code for code in scripts_all
                if "DeleteDirectory" in code or "VisualBasic" in code
-               or "SendToRecycleBin" in code or "Remove-Item" in code],
-          "no script anywhere deletes: not through Remove-Item, and not "
-          "through the shell's Recycle Bin call  <-- pinned defect")
+               or "SendToRecycleBin" in code
+               or "Remove-Item" in code.replace(_ps_quote(_UNDO_GP), "")
+               or "-Recurse" in _UNDO_GP],
+          "no script anywhere deletes: not through Remove-Item, except the "
+          "undo that removes the empty folder it emptied, and not through "
+          "the shell's Recycle Bin call  <-- pinned defect")
     old_undo_text = ("'$(Join-Path", "-NewName '$leaf'", "Move-Item -Path '$dest",
                      "'$name', '$value'", "-NewName 'ArcGISPro'")
     check(not [code for code in scripts_all for text in old_undo_text
@@ -29251,7 +29418,8 @@ def _self_test_body():
           "quotes at run time  <-- pinned defect")
     check(all(["$q = {" in code for code in scripts_all
                if "& $undoLine" in code or "$undoGp" in code
-               or "SetEnvironmentVariable(" in code]),
+               or "To undo: Set-ItemProperty" in code
+               and "(& $q $name)" in code]),
           "every script that prints an undo defines the quote doubler first")
     check("(& $q $value)" in py_vars[0][2],
           "the Python-variable undo quotes the old value too, which can hold "
@@ -29260,6 +29428,43 @@ def _self_test_body():
                                          if t.startswith("Switch Pro")][0],
           "the environment switch checks proswap's exit code before it says "
           "Pro will use the new one")
+    sick_scripts = [code for c in sick_doc["checks"]
+                    for t, w, code in cleanup_scripts(c)]
+    all_cleanup = (scripts_all + sick_scripts + [crash, events, pin_code,
+                                                 _SOFT_RESET])
+    check(len(all_cleanup) > 20
+          and not [code for code in all_cleanup
+                   if "[Environment]::" in code or "[Text.Encoding]" in code],
+          "no clean-up script calls [Environment]:: or [Text.Encoding], which "
+          "Constrained Language Mode blocks  <-- pinned defect")
+    check(in_order(_SOFT_RESET, "$backup = Join-Path $desktop",
+                   "foreach ($f in $folders) { if (-not (& $aside $f))",
+                   "reg export")
+          and "Desktop folder could not be found" in _SOFT_RESET
+          and _SOFT_RESET.index("return", _SOFT_RESET.index("$desktop -or"))
+          < _SOFT_RESET.index("& $aside $f"),
+          "the soft reset finds where its registry copy goes before it moves "
+          "the first folder, and stops there if it cannot  <-- pinned defect")
+    check("Where-Object SessionId -eq (Get-Process -Id $PID).SessionId"
+          in _PRO_CLOSED
+          and all(["SessionId" in _PRO_CLOSED for code in all_cleanup
+                   if _PRO_CLOSED in code]),
+          "the scripts count only Pro in the same logon session  "
+          "<-- pinned defect")
+    check("-ErrorVariable logErr" in events and "$unread++" in events
+          and "could not be read (run as administrator)" in events
+          and in_order(events, "$unread = 0", "$unread++", "Saved to $csv, but"),
+          "the events script says when a log was unreadable  "
+          "<-- pinned defect")
+    check("Compress-Archive" in crash and "-Force" not in crash
+          and "HHmmss" in crash,
+          "the crash zip never overwrites an earlier zip  <-- pinned defect")
+    check("Get-PSDrive" in pin_code and "GB free" in pin_code
+          and "$pre = " in pin_code and "0x80000" in pin_code
+          and "'; attrib +P -U ' + (& $q $p)" in pin_code
+          and in_order(pin_code, "$pre = ", 'attrib +P -U "$Folder"'),
+          "the pin script warns when the drive has less room than the folder "
+          "and its undo pins again what was pinned before  <-- pinned defect")
     gp_script = [code for t, w, code in optional if "geoprocessing cache" in t
                  and "Clear" in t][0]
     check("Moved $moved of $($files.Count)" in gp_script
@@ -29380,7 +29585,7 @@ def _self_test_body():
                   and gp_text(gp_cache, "g5.cache") == u"old5"
                   and gp_text(gp_cache, "keep.txt") == u"keep"
                   and gp_text(box, "gp", gp_kept[0], "g0.cache") == u"rebuilt0"
-                  and not os.listdir(gp_aside),
+                  and not os.path.exists(gp_aside),
                   "run in PowerShell, the g*.cache undo moves a file Pro "
                   "rebuilt aside before it puts the old one back, so the "
                   "rebuilt one is kept and nothing is overwritten  "
@@ -29554,6 +29759,296 @@ def _self_test_body():
         finally:
             shutil.rmtree(box, ignore_errors=True)
         ran(ps_start, 20, "the PowerShell script block")
+
+    # The generated scripts that touch the registry or the Desktop, run
+    # against a sandbox. The registry keys are throwaway keys this block makes
+    # and deletes under HKCU\Software: the script text is rewritten to name
+    # them, and the block stops if a real ESRI key name is still in it.
+    if not ps_exe:
+        skip(9, "the soft reset, the Python-variable script, proswap, the "
+                "crash zip and the cache guard are run only where "
+                "powershell.exe is found")
+    else:
+        import winreg
+        run2_start = tally()
+        sbox = tempfile.mkdtemp(prefix="prostall-ps2-")
+        hive = winreg.HKEY_CURRENT_USER
+        stem = "prostall-selftest-%d" % os.getpid()
+        clm = ("$ExecutionContext.SessionState.LanguageMode = "
+               "'ConstrainedLanguage'\n")
+
+        def ps_out(code, env=None):
+            done = run_child([ps_exe, "-NoProfile", "-NonInteractive",
+                              "-Command", code], timeout=180, env=env)
+            return done.stdout + done.stderr
+
+        def reg_dump(sub):
+            found = []
+
+            def walk(path):
+                try:
+                    handle = winreg.OpenKey(hive, path)
+                except OSError:
+                    return
+                with handle:
+                    n = 0
+                    while True:
+                        try:
+                            name, data, kind = winreg.EnumValue(handle, n)
+                        except OSError:
+                            break
+                        found.append((path[len(sub):], name, kind, data))
+                        n += 1
+                    n = 0
+                    while True:
+                        try:
+                            child = winreg.EnumKey(handle, n)
+                        except OSError:
+                            break
+                        walk(path + "\\" + child)
+                        n += 1
+            walk(sub)
+            return sorted(found, key=repr)
+
+        def reg_wipe(path):
+            try:
+                handle = winreg.OpenKey(hive, path)
+            except OSError:
+                return
+            with handle:
+                children = []
+                n = 0
+                while True:
+                    try:
+                        children.append(winreg.EnumKey(handle, n))
+                    except OSError:
+                        break
+                    n += 1
+            for child in children:
+                reg_wipe(path + "\\" + child)
+            winreg.DeleteKey(hive, path)
+
+        def reg_make(sub, values):
+            with winreg.CreateKeyEx(hive, sub) as handle:
+                for name, kind, data in values:
+                    winreg.SetValueEx(handle, name, 0, kind, data)
+
+        def file_tree(*roots):
+            found = []
+            for root in roots:
+                for here, dirs, files in os.walk(root):
+                    found.append(os.path.relpath(here, sbox))
+                    for leaf in files:
+                        with io.open(os.path.join(here, leaf)) as handle:
+                            found.append((os.path.relpath(
+                                os.path.join(here, leaf), sbox),
+                                handle.read()))
+            return sorted(found, key=repr)
+
+        def undo_lines(text):
+            return [line.split("run: ", 1)[1] for line in text.splitlines()
+                    if "To undo, close Pro and run: " in line]
+
+        try:
+            # PF-06 and the other cache scripts: LOCALAPPDATA, APPDATA and
+            # ProgramData are never a cache.
+            def guard_run(folder, **variables):
+                code = ("& {\n    $cache = %s\n" % _ps_quote(folder)
+                        + _CACHE_GUARD + "    Write-Output \"WHY=$why\"\n}")
+                return ps_out(code, dict(os.environ, **variables)).strip()
+            shared = {}
+            for name in ("Local", "Roaming", "ProgData"):
+                shared[name] = os.path.join(sbox, name)
+                os.makedirs(shared[name])
+            said = [guard_run(shared["Local"], LOCALAPPDATA=shared["Local"]),
+                    guard_run(shared["Roaming"], APPDATA=shared["Roaming"]),
+                    guard_run(shared["ProgData"],
+                              ProgramData=shared["ProgData"])]
+            check([s.startswith("WHY=it is, or holds, ") for s in said]
+                  == [True, True, True]
+                  and guard_run(os.path.join(shared["Local"], "ESRI", "Cache"),
+                                LOCALAPPDATA=shared["Local"]) == "WHY=",
+                  "a cache set to the local app data folder is refused, and "
+                  "so are the roaming and ProgramData folders, but a folder "
+                  "inside them is not  <-- pinned defect")
+
+            # The g*.cache undo removes the aside folder it emptied.
+            gp_cache = os.path.join(sbox, "gp", "Local Caches")
+            gp_aside = gp_cache + ".gp-aside-1"
+            for folder in (gp_cache, gp_aside):
+                os.makedirs(folder)
+            with io.open(os.path.join(gp_aside, "g0.cache"), "w") as handle:
+                handle.write(u"old")
+            ps_out(_UNDO_GP
+                   .replace("@REBUILT@", _ps_quote(gp_cache + ".gp-rebuilt-"))
+                   .replace("@DEST@", _ps_quote(gp_aside))
+                   .replace("@CACHE@", _ps_quote(gp_cache)))
+            check(os.path.isfile(os.path.join(gp_cache, "g0.cache"))
+                  and not os.path.exists(gp_aside),
+                  "the geoprocessing undo removes its empty aside folder  "
+                  "<-- pinned defect")
+
+            # The soft reset and its undo.
+            desk = os.path.join(sbox, "desktop")
+            local = os.path.join(sbox, "lc")
+            roaming = os.path.join(sbox, "rm")
+            for folder, text in ((os.path.join(local, "ESRI", "ArcGISPro"),
+                                  u"local"),
+                                 (os.path.join(local, "ESRI",
+                                               "ArcGISPro-3.8", "sub"),
+                                  u"other"),
+                                 (os.path.join(roaming, "ESRI", "ArcGISPro"),
+                                  u"roaming"), (desk, None)):
+                os.makedirs(folder)
+                if text:
+                    with io.open(os.path.join(folder, "f.txt"), "w") as handle:
+                        handle.write(text)
+            # Nested so that the key's own name is ArcGISPro, as Pro's is: the
+            # script names the renamed key from that leaf.
+            soft_key = "Software\\" + stem + "-soft\\ESRI\\ArcGISPro"
+            reg_make(soft_key, [
+                ("Text", winreg.REG_SZ, u"a b"),
+                ("Num", winreg.REG_DWORD, 7),
+                ("Bin", winreg.REG_BINARY, b"\x00\x01\xff"),
+                ("Multi", winreg.REG_MULTI_SZ, [u"x", u"y z"]),
+                ("Expand", winreg.REG_EXPAND_SZ, u"%TEMP%\\x")])
+            reg_make(soft_key + "\\Settings",
+                     [("Cache Path", winreg.REG_SZ, u"q")])
+            soft = (_SOFT_RESET.replace("$Preview = $true",
+                                        "$Preview = $false")
+                    .replace(_PRO_CLOSED, "")
+                    .replace(_DESKTOP, "    $desktop = %s\n" % _ps_quote(desk))
+                    .replace("HKCU:\\Software\\ESRI\\ArcGISPro",
+                             "HKCU:\\" + soft_key)
+                    .replace("HKCU\\Software\\ESRI\\ArcGISPro",
+                             "HKCU\\" + soft_key))
+            if "Software\\ESRI" in soft or _DESKTOP in soft:
+                raise SystemExit("self-test: the soft reset still names the "
+                                 "real ESRI key or Desktop")
+            sandbox_env = dict(os.environ, LOCALAPPDATA=local, APPDATA=roaming)
+            guarded = ("if ($env:LOCALAPPDATA -ne %s -or $env:APPDATA -ne %s) "
+                       "{ 'UNSAFE'; exit 3 }\n"
+                       % (_ps_quote(local), _ps_quote(roaming)))
+            files_before = file_tree(local, roaming)
+            reg_before = reg_dump(soft_key)
+            done = ps_out(guarded + soft, sandbox_env)
+            lines = undo_lines(done)
+            files_mid = file_tree(local, roaming)
+            reg_mid = reg_dump(soft_key)
+            saved = [f for f in os.listdir(desk) if f.endswith(".reg")]
+            ps_out("\n".join(lines), sandbox_env)
+            check("UNSAFE" not in done and len(lines) == 4 and len(saved) == 1
+                  and files_mid != files_before and reg_mid == []
+                  and file_tree(local, roaming) == files_before
+                  and reg_dump(soft_key) == reg_before and reg_before,
+                  "the soft reset undo restores folders and registry values "
+                  "after the reset moved them, and the registry copy was "
+                  "saved to the Desktop  <-- pinned defect")
+
+            # The same reset in Constrained Language Mode completes.
+            done = ps_out(clm + guarded + soft, sandbox_env)
+            check("UNSAFE" not in done and len(undo_lines(done)) == 4
+                  and "MethodInvocationNotSupported" not in done
+                  and reg_dump(soft_key) == []
+                  and len(os.listdir(os.path.join(local, "ESRI"))) == 2,
+                  "the soft reset runs to the end in Constrained Language "
+                  "Mode  <-- pinned defect")
+
+            # The Desktop lookup finds a real folder in that mode.
+            found = ps_out(clm + _DESKTOP + "    Write-Output ('DESK=' + "
+                           "(Test-Path -LiteralPath $desktop -PathType "
+                           "Container))\n")
+            check("DESK=True" in found and "MethodInvocation" not in found,
+                  "the Desktop lookup needs no .NET call and finds the "
+                  "folder in Constrained Language Mode")
+
+            # The Python-variable script, against a throwaway Environment key.
+            env_key = "Software\\" + stem + "-env"
+            reg_make(env_key, [("PYTHONPATH", winreg.REG_SZ, u"C:\\x y'z"),
+                               ("OTHER", winreg.REG_SZ, u"keep")])
+            py_code = [c for t, w, c in cleanup_scripts(
+                {"id": "PF-30", "detail": "",
+                 "observed": "PYTHONPATH = C:\\x"})][0]
+            py_code = (py_code.replace("HKCU:\\Environment",
+                                       "HKCU:\\" + env_key)
+                       .replace("HKCU\\Environment", "HKCU\\" + env_key))
+            if "HKCU:\\Environment" in py_code or "HKCU\\Environment" in py_code:
+                raise SystemExit("self-test: the Python-variable script still "
+                                 "names the real Environment key")
+            env_before = reg_dump(env_key)
+            done = ps_out(clm + py_code)
+            gone = reg_dump(env_key)
+            undo = [line.split("To undo: ", 1)[1] for line in done.splitlines()
+                    if "To undo: " in line]
+            ps_out("\n".join(undo))
+            check(len(undo) == 1 and "MethodInvocation" not in done
+                  and [r[1] for r in gone] == ["OTHER"]
+                  and reg_dump(env_key) == env_before,
+                  "the Python-variable script runs in Constrained Language "
+                  "Mode, removes only the variable, and its undo puts the "
+                  "value back  <-- pinned defect")
+
+            # proswap: the undo names the environment Pro used before.
+            pro = os.path.join(sbox, "pro")
+            scripts = os.path.join(pro, "bin", "Python", "Scripts")
+            os.makedirs(scripts)
+            with io.open(os.path.join(scripts, "proswap.bat"), "w") as handle:
+                handle.write(u"@echo off\r\necho %1> %~dp0swapped.txt\r\n")
+            swap_key = "Software\\" + stem + "-swap"
+            clone = "C:\\Conda\\envs\\my-clone"
+            reg_make(swap_key, [("InstallDir", winreg.REG_SZ, pro),
+                                ("PythonCondaEnv", winreg.REG_SZ, clone)])
+            swap = [c for t, w, c in cleanup_scripts(
+                {"id": "PF-30", "detail": "", "observed": "<older release>"})
+                    if t.startswith("Switch Pro")][0]
+            swap = (swap.replace(_PRO_CLOSED, "")
+                    .replace("HKLM:\\SOFTWARE\\ESRI\\ArcGISPro",
+                             "HKCU:\\" + swap_key)
+                    .replace("HKCU:\\Software\\ESRI\\ArcGISPro",
+                             "HKCU:\\" + swap_key))
+            if "ESRI\\ArcGISPro" in swap:
+                raise SystemExit("self-test: the proswap script still names "
+                                 "the real ESRI key")
+            done = ps_out(swap)
+            swapped = os.path.join(scripts, "swapped.txt")
+            check(os.path.isfile(swapped) and "arcgispro-py3" in done
+                  and clone in done and "To undo" in done,
+                  "the proswap script runs, and its undo names the "
+                  "environment Pro used before the swap  <-- pinned defect")
+
+            # The crash zip is never written over.
+            lcl = os.path.join(sbox, "lcl")
+            os.makedirs(os.path.join(lcl, "ESRI", "ErrorReports"))
+            with io.open(os.path.join(lcl, "ESRI", "ErrorReports", "a.dmp"),
+                         "w") as handle:
+                handle.write(u"dump")
+            zip_desk = os.path.join(sbox, "zipdesk")
+            os.makedirs(zip_desk)
+            crash_code = [c for t, w, c in cleanup_scripts(
+                {"id": "DL-09", "detail": "", "observed": "", "paths": []})
+                if "crash" in t][0].replace(
+                    _DESKTOP, "    $desktop = %s\n" % _ps_quote(zip_desk))
+            crash_env = dict(os.environ, LOCALAPPDATA=lcl)
+            ps_out(crash_code, crash_env)
+            def zip_bytes(names):
+                if not names:
+                    return b""
+                with open(os.path.join(zip_desk, names[0]), "rb") as handle:
+                    return handle.read()
+            first = sorted(os.listdir(zip_desk))
+            first_bytes = zip_bytes(first)
+            time.sleep(1.1)
+            ps_out(crash_code, crash_env)
+            again_bytes = zip_bytes(first)
+            check(len(first) == 1 and len(os.listdir(zip_desk)) == 2
+                  and first_bytes == again_bytes and "-Force" not in crash_code,
+                  "the crash zip never overwrites an earlier zip  "
+                  "<-- pinned defect")
+        finally:
+            for tail in ("soft", "env", "swap"):
+                reg_wipe("Software\\%s-%s" % (stem, tail))
+            shutil.rmtree(sbox, ignore_errors=True)
+        ran(run2_start, 9, "the registry and Desktop script block")
 
     # ------------------------------ Pro 3.8 settings: names and sources
     print("-" * 70)
@@ -31808,9 +32303,13 @@ def _self_test_body():
         check(ses(server, (4, 0))["status"] == "Warn"
               and "multi-session" in ses(server, (4, 0))["result"],
               "a server with four active sessions may be multi-session and warns")
-        check(ses(sess(install="Client", edition="ServerRdsh"), (2, 0))["status"]
-              == "Warn",
-              "a multi-session edition with two sessions warns")
+        rdsh = ses(sess(install="Client", edition="ServerRdsh"), (3, 0))
+        check(rdsh["status"] == "Info"
+              and "multi-session Windows 11" in rdsh["result"]
+              and "This Windows Server" not in rdsh["result"]
+              and "Windows Server" not in rdsh["result"],
+              "a multi-session Windows 11 host with three sessions is Info "
+              "and is never called a Windows Server  <-- pinned defect")
         check(ses(server, (1, 0))["status"] == "Pass"
               and ses(server, (1, 3))["status"] == "Pass"
               and "3 disconnected" in ses(server, (1, 3))["observed"],
@@ -32520,7 +33019,7 @@ def _self_test_body():
           "a card with nothing to expand has no empty details block")
     applied_html = render_html(applied_run)
     check("Changed by --apply:" in applied_html
-          and "To undo: <code" in applied_html
+          and "To undo (paste into PowerShell): <code" in applied_html
           and "reg delete" in applied_html,
           "every change --apply made is in the HTML report, with its undo "
           "and a Copy button")
@@ -32666,14 +33165,19 @@ def _self_test_body():
           and dotnet(webview={0: "132.0.1.0"})["status"] == "Pass"
           and dotnet(webview={0: "0.0.0.0"})["status"] == "Warn",
           "WebView2 131 and 0.0.0.0 warn on Pro 3.8, and exactly 132 passes")
-    check(dotnet(webview={0: "131.0.2903.9"}, release="3.6.0")["status"]
-          == "Pass",
-          "an old WebView2 does not warn for a Pro release below 3.8")
+    check(dotnet(webview={0: "131.0.2903.9"}, release="3.5.0")["status"]
+          == "Pass"
+          and all(dotnet(webview={0: "131.0.2903.9"}, release=r)["status"]
+                  == "Warn" for r in ("3.6.0", "3.7.0")),
+          "an old WebView2 warns on Pro 3.6 and 3.7, whose requirements "
+          "pages also say 132, and not on 3.5, which says 117  "
+          "<-- pinned defect")
     check(dotnet(webview={0: None})["status"] == "Warn"
           and "Fixed Version" in dotnet(webview={0: None})["result"]
-          and dotnet(webview={0: None}, release="3.6.0")["status"] == "Info",
-          "no registered WebView2 warns on 3.8 and says a Fixed Version "
-          "runtime would not show; below 3.8 it is Info")
+          and dotnet(webview={0: None}, release="3.7.0")["status"] == "Warn"
+          and dotnet(webview={0: None}, release="3.5.0")["status"] == "Info",
+          "no registered WebView2 warns from 3.6 and says a Fixed Version "
+          "runtime would not show; below 3.6 it is Info")
     def drop_release(env):
         env._reg[_norm(PRO_REG_KEY)].pop("RealVersion")
         env._reg[_norm(PRO_REG_KEY)].pop("Version")
@@ -34061,21 +34565,21 @@ def _self_test_body():
     check("valid before Pro 3.7" in verdict("3.6", "PF-36")[1]
           and "unknown" in verdict("an unknown release", "PF-36")[1],
           "and the Info says why: valid on 3.6, not judged when unknown")
-    for label, want in (("3.6", "Pass"), ("3.7", "Pass"), ("3.8", "Warn"),
+    for label, want in (("3.6", "Warn"), ("3.7", "Warn"), ("3.8", "Warn"),
                         ("3.8 Patch 1", "Warn"),
                         ("an unknown release", "Pass")):
         status, result, observed = verdict(label, "PF-46")
         check(status == want and (("Windows 10" in result) == (want == "Warn"))
               and ("Windows list was not applied" in observed)
               == (want == "Pass"),
-              "a Windows 10 build on %s is %s: the OS list is a 3.8 rule"
+              "a Windows 10 build on %s is %s: the OS list is a 3.6 and later rule"
               % (label, want))
-    for label, want in (("3.6", "Info"), ("3.7", "Info"), ("3.8", "Warn"),
+    for label, want in (("3.6", "Warn"), ("3.7", "Warn"), ("3.8", "Warn"),
                         ("3.8 Patch 1", "Warn"),
                         ("an unknown release", "Info")):
         status, result, _o = verdict(label, "PF-39")
         check(status == want and "WebView2" in result,
-              "a missing WebView2 on %s is %s: it is a 3.8 requirement"
+              "a missing WebView2 on %s is %s: it is a 3.6 and later requirement"
               % (label, want))
     for label in ("3.6", "3.7"):
         status, result, _o = verdict(label, "DL-16")
