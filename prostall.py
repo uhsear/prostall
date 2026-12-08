@@ -21755,6 +21755,20 @@ def _self_test_body():
           "a share that answers is measured, the project folder and its "
           ".gdb each under the deadline")
 
+    class GdbStalls(FakeEnv):
+        def share_scan(self, root, depth=3, limit=5000):
+            if root.lower().endswith(".gdb"):
+                return None
+            return FakeEnv.share_scan(self, root, depth, limit)
+    pl_gdb = make_check(**probe_path_length(
+        GdbStalls(tree={live_home: [("Proj.aprx", 1, 1, 0, False),
+                                    ("P.gdb", 0, 1, 0, True)]}), {
+            "recent": [(live_home + r"\Proj.aprx", "x", "NETWORK")]}))
+    check(pl_gdb["status"] == "Info" and r"P.gdb: the share did not answer"
+          in pl_gdb["observed"],
+          "a .gdb on a share that stops answering is named and makes PF-56 "
+          "Info")
+
     # ------------------------------------------------------ end to end, sick
     print("-" * 70)
     print("a whole run against a stand-in workstation")
