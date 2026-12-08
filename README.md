@@ -354,7 +354,7 @@ silent edit loss outranks every performance finding.
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
-| DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. The SMB log is read only by an elevated run; an unelevated run says so and decides from the Application and System logs. |
+| DL-13 | The event timeline for the last 14 days: Pro crashes and hangs (including .NET Runtime 1026 for Pro), dirty shutdowns, display driver resets (Display 4101), low virtual memory events (Resource-Exhaustion-Detector 2004), disk and file system errors (disk 7, 51 and 153, Ntfs 55 and 98, storage driver 129), and SMB client connectivity warnings. SMB events alone are `Info`; any of the others makes it `Warn`. The SMB log is read only by an elevated run; an unelevated run says so and decides from the Application and System logs. |
 | DL-14 | Whether Controlled Folder Access, a Defender setting, has blocked Pro from writing in the last 14 days. A logged block of a Pro process under block mode is `Fail`. With no block logged, it is `Warn` only when a project folder is protected and Pro is not shown as allowed, worded as "might". Off, audit-only, and Defender not being the active scanner are `Pass` or `Info`. |
 | PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. |
 
@@ -369,7 +369,7 @@ silent edit loss outranks every performance finding.
 | PF-06 | The local cache: size, and how much of it is orphaned. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
-| PF-12 | Installed and free memory. |
+| PF-12 | Installed and free memory, the system commit charge against the commit limit, the page file setting, and the low virtual memory events DL-13 found. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`, graded only while Defender is the active scanner. In passive, EDR block, not running or not installed it is `Info` and names the product Windows Security Center shows as on. Other antivirus products beside a working Defender are named and never change the verdict. |
@@ -415,10 +415,28 @@ recovery lead for the lost work into the performance section and out of the act-
   is `Info` and stays out of the act-first list: a laptop off the VPN raises them without any Pro
   hang. If the Application log, which holds the Pro crash and hang events, cannot be read and no
   crash, freeze or dirty shutdown was found in the logs that were read, the check is `Info` and
-  unmeasured. A crash, freeze or dirty shutdown found in another log still makes it `Warn`.
+  unmeasured. A crash, freeze or dirty shutdown found in another log still makes it `Warn`. Each
+  source has its own query and its own 200-event cap, so one noisy provider (disk 7 can repeat
+  hundreds of times) cannot hide a Kernel-Power 41. Event ids repeat across providers, so each is
+  matched on both: Hyper-V also writes a 129, and Ntfs 98 is usually level 4 ("volume is healthy"),
+  so it counts only at level 3 or worse. `wevtutil` rejects the XPath `starts-with` ("This operator
+  is unsupported"), so the storage drivers behind event 129 (`storahci`, `stornvme`, `storport`,
+  `iaStorA`, `iaStorAC`, `iaStorAVC`) are listed by name. That list, the provider that writes Ntfs
+  98 and the casing of the `Process_N_Name` field in event 2004 are UNCONFIRMED. Disk events are not
+  tied to a drive, because the drive is in message text that Windows translates. Event 2004 is a
+  record of a past low-memory condition, not a current fault.
 - **DL-03, PF-05 and PF-08, user.config.** A `user.config` that cannot be read or is not XML
   leaves these checks `Info` and unmeasured, instead of reporting settings nobody saw. A setting
   missing from a readable file prints as `<absent>` and is not called "off".
+- **PF-12, commit and page file.** The commit limit is never compared with the installed memory:
+  a system-managed page file puts it above RAM on a healthy machine (1.39 times on the test
+  workstation). The commit figures come from `GetPerformanceInfo`, not from the page-file fields
+  of `GlobalMemoryStatusEx`, which hold the smaller of the system and the calling process. Two
+  verdicts are this tool's proposed thresholds (UNCONFIRMED): no page file at all, and commit
+  charge at 90% of the limit. The 90% rule applies only to a fixed-size page file: on a
+  system-managed one, 90% is where Windows grows the file by design, so only the DL-13 count of
+  event 2004 speaks there. A page file setting, commit figure or event count that could not be
+  read is shown as unknown or not read, never as zero or as a Pass.
 - **PF-02 and PF-03, SMB and share latency.** Multichannel is on by default in Windows. Off, it
   warns only when a recent project is on a share. The listing time is graded at 400 ms (Warn) and
   1500 ms (Fail). Those are this tool's allowances, not a published figure. Only the first two
@@ -793,6 +811,18 @@ Every Windows, Esri and Defender behaviour the newer checks rely on, and where i
   [wevtutil](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/wevtutil).
 - Kernel-Power 41 and EventLog 6008:
   [Event ID 41](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/event-id-41-restart).
+- Ntfs 55 and 98 as corruption signals, and Ntfs 98 as usually level 4:
+  [data corruption and disk errors](https://learn.microsoft.com/en-us/troubleshoot/windows-server/backup-and-storage/troubleshoot-data-corruption-and-disk-errors)
+  and [Event ID 55](https://learn.microsoft.com/en-us/archive/blogs/askcore/event-id-55-when-good-bits-go-bad).
+  The pages on Display 4101, event 129 and event 153 were not fetched, so what those ids mean is
+  UNCONFIRMED here.
+- Commit charge and commit limit:
+  [PERFORMANCE_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-performance_information).
+  The 90% growth point and the no-page-file limit:
+  [page file size for 64-bit Windows](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size-for-64-bit-versions-of-windows).
+  Event 2004 is documented only for Server 2008, as "a normal condition":
+  [event 2004](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2008-r2-and-2008/cc774731(v=ws.10)).
+  That it is unchanged on Windows 10, 11 and Server 2016 and later is UNCONFIRMED.
 - `AllowComputerToTurnOffDevice` values `Unsupported`, `Disabled`, `Enabled`:
   [MSFT_NetAdapterPowerManagementSettingData](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/hh872363(v=vs.85)),
   an archived 2015 page. The current

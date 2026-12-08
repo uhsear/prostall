@@ -133,6 +133,10 @@ PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
 MEMORY_RESERVED_GB = 1.0        # usable memory reads this far under installed
 LOW_FREE_MEMORY_GB = 2.0
+# Commit charge at or over this share of the commit limit, on a fixed-size
+# page file, is a Warn. A proposed prostall threshold (UNCONFIRMED): Microsoft
+# documents 0.90 only as the point where a system-managed page file grows.
+COMMIT_WARN_RATIO = 0.90
 MIN_FREE_DISK_GB = 20.0
 MIN_FREE_DISK_PCT = 10.0
 CACHE_BIG_BYTES = 2 * 1024 ** 3
@@ -149,7 +153,7 @@ INDEX_MANY_CONNECTIONS = 10
 PLACEHOLDER_SCAN_LIMIT = 3000
 
 # The event timeline reads this many days back, and at most this many events
-# per log. A log that hits the cap is reported as capped, not as complete.
+# per query. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
 EVENT_MAX = 200
 
@@ -280,6 +284,11 @@ ENVIRONMENT_KEYS = (
      r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
 )
 PYTHON_VARIABLES = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")
+
+# PagingFiles (REG_MULTI_SZ) lists the page files. The key and value name
+# are the ones the Windows System Properties dialog writes.
+MEMORY_MGMT_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control"
+                   r"\Session Manager\Memory Management")
 
 # Each installed ODBC driver is one subkey here. ODBC tracing writes every
 # database call to a log file, and is switched on per user or per machine.
@@ -1845,12 +1854,92 @@ def decide_gpu_preference(exe, value, readable=True):
         autofixable=True)
 
 
-def decide_memory(total_gb, free_gb):
-    """PF-12. Installed and free memory.
+def parse_paging_files(value):
+    """How Windows is set to page: none, managed, fixed, or None if unread.
+
+    value is the PagingFiles registry value: a list of "path [initial max]"
+    entries. "?:\\pagefile.sys", a path alone, or sizes of 0 0 let Windows
+    size the file. Any managed entry makes the answer managed, because that
+    file can still grow. Absent (None) is unknown, never "none": a missing
+    key is not a machine with no page file.
+    """
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return None
+    entries = [e.strip() for e in value if isinstance(e, str) and e.strip()]
+    if not entries:
+        return "none"
+    for entry in entries:
+        parts = entry.rsplit(None, 2)
+        sizes = parts[1:] if len(parts) == 3 else []
+        if (entry.startswith("?:") or not sizes
+                or not [n for n in sizes if n.isdigit() and int(n) != 0]):
+            return "managed"
+    return "fixed"
+
+
+def commit_note(commit):
+    """The commit-charge lines for PF-12, and the ratio (None when unread)."""
+    if not commit or not commit.get("commit_limit"):
+        return ["Commit charge: unknown (Windows gave no figure)."], None
+    gib = float(1024 ** 3)
+    limit = commit["commit_limit"]
+    ratio = commit["commit_total"] / float(limit)
+    return ["Commit charge %.1f GiB of a %.1f GiB limit (%.0f%%); peak since "
+            "boot %.1f GiB (%.0f%% of the current limit)."
+            % (commit["commit_total"] / gib, limit / gib, ratio * 100,
+               commit["commit_peak"] / gib,
+               commit["commit_peak"] * 100.0 / limit)], ratio
+
+
+def memory_pressure(commit, paging, low_vm):
+    """(observed lines, warnings, fix steps) from commit, page file, 2004.
+
+    Thresholds are proposed ones (UNCONFIRMED): no page file, and commit
+    charge at COMMIT_WARN_RATIO of the limit on a fixed-size page file. On a
+    system-managed file that ratio is where Windows grows the file by design,
+    so only the low-memory events speak there.
+    """
+    lines, ratio = commit_note(commit)
+    lines.append("Page file: %s." % {
+        "none": "none configured", "managed": "system-managed",
+        "fixed": "fixed size", None: "not read"}[paging])
+    lines.append("Low virtual memory events (Resource-Exhaustion-Detector "
+                 "2004) in the last %d days: %s." % (
+                     EVENT_WINDOW_DAYS,
+                     "not read" if low_vm is None else low_vm))
+    warns = []
+    fixes = []
+    if paging == "none":
+        warns.append("No page file is set, so the commit limit is slightly "
+                     "less than the installed memory and a crash leaves no "
+                     "dump")
+        fixes.append("Ask IT to turn the page file back on (System Properties "
+                     "> Advanced > Performance > Virtual memory).")
+    if paging == "fixed" and ratio is not None and ratio >= COMMIT_WARN_RATIO:
+        warns.append("Memory is committed to %.0f%% of a fixed-size limit"
+                     % (ratio * 100))
+        fixes.append("Ask IT to let Windows manage the page file size, or "
+                     "to raise the fixed size.")
+    if low_vm:
+        warns.append("Windows logged %d low virtual memory event(s), "
+                     "evidence of a past low-memory event" % low_vm)
+        fixes.append("Close other large programs while a big job runs.")
+    return lines, warns, fixes
+
+
+def decide_memory(total_gb, free_gb, commit=None, paging=None, low_vm=None):
+    """PF-12. Installed and free memory, commit pressure and page file.
 
     Without the unread guard a failed read computed zero and rendered as
     "Fail, total 0 GB" - a hardware verdict off a value nobody read, telling
-    the operator to replace memory that is probably fine.
+    the operator to replace memory that is probably fine. The commit limit
+    is never compared with the installed memory: a system-managed page file
+    puts it well above RAM on a healthy machine, and a "limit under 1.5x
+    RAM" rule would fail that machine. commit: dict of bytes from
+    Env.perf_info, or None. paging: parse_paging_files. low_vm: the DL-13
+    count of event 2004, or None when DL-13 did not read it.
 
     The total is the installed memory when Windows reports it, else the usable
     memory, which firmware and an integrated GPU keep a gigabyte or so below
@@ -1886,18 +1975,32 @@ def decide_memory(total_gb, free_gb):
         status = "Pass"
         result = ("%.1f GB of memory, %.1f GB free." % (total_gb, free_gb))
         fix = ""
+    impact = ("" if status == "Pass" else
+              "When memory runs short Windows swaps to disk, which makes Pro "
+              "slow to open and freeze while drawing.")
+    lines, warns, fixes = memory_pressure(commit, paging, low_vm)
+    if warns:
+        # Fail stays Fail: the extension only ever raises a Pass to a Warn.
+        result = (("%s %s." % (result, "; ".join(warns))) if status != "Pass"
+                  else "%s." % "; ".join(warns))
+        status = "Fail" if status == "Fail" else "Warn"
+        impact = (impact + " Large geoprocessing jobs fail or stall when "
+                  "Windows cannot promise more memory.").strip()
+        fix = " ".join([fix] + fixes).strip()
     return dict(
         cid="PF-12", category="Hardware", status=status,
         title=title, result=result,
-        observed="Total %.1f GB; free %.1f GB at the time of the check, which "
-                 "is a live snapshot and not a specification."
-                 % (total_gb, free_gb),
+        observed=["Total %.1f GB; free %.1f GB at the time of the check, "
+                  "which is a live snapshot and not a specification."
+                  % (total_gb, free_gb)] + lines,
         expected="At least %.0f GB for enterprise editing; %.0f GB comfortable."
                  % (MIN_MEMORY_GB, MIN_MEMORY_GB * 2),
-        impact="" if status == "Pass" else
-               "When memory runs short Windows swaps to disk, which makes Pro "
-               "slow to open and freeze while drawing.",
-        fix=fix)
+        impact=impact,
+        fix=fix,
+        detail="The commit limit is not compared with the installed memory. "
+               "A fixed-size page file at %.0f%% commit charge, and no page "
+               "file at all, are proposed prostall thresholds (UNCONFIRMED), "
+               "not Microsoft figures." % (COMMIT_WARN_RATIO * 100))
 
 
 def decide_disk(volumes):
@@ -2470,11 +2573,48 @@ def decide_nic(adapters, error):
         expected="Disabled or unsupported on every adapter that is up.")
 
 
-# The timeline row text that marks an SMB client event. decide_events tells
-# these rows from a Pro hang or a dirty shutdown by this prefix.
+# The timeline row text that marks each kind of event. decide_events tells
+# an SMB event, a GPU reset, a low-memory event and a disk error from a Pro
+# hang or a dirty shutdown by these prefixes, and counts each kind itself.
 SMB_EVENT_PREFIX = "SMB client connectivity event"
 SMB_EVENT_LOG = "Microsoft-Windows-SMBClient/Connectivity"
 SMB_NEEDS_ADMIN = "SMB connectivity events need an elevated run"
+GPU_EVENT_PREFIX = "Display driver stopped responding"
+LOW_VM_EVENT_PREFIX = "Windows ran low on virtual memory"
+DISK_EVENT_PREFIX = "Disk or file system error"
+
+# Providers and ids for the system-level events. Event ids repeat across
+# providers, so every one is matched on both.
+LOW_VM_PROVIDER = "Microsoft-Windows-Resource-Exhaustion-Detector"
+LOW_VM_EVENT_ID = 2004
+DISK_EVENT_IDS = (7, 51, 153)
+# Which provider writes Ntfs 98 is UNCONFIRMED, so both names are accepted.
+NTFS_PROVIDERS = ("Ntfs", "Microsoft-Windows-Ntfs")
+# Event 129 names the storage driver that timed out. The driver list is
+# UNCONFIRMED, and the names are listed in full: wevtutil rejects the XPath
+# function starts-with ("This operator is unsupported by this
+# implementation of the filter"), so a prefix cannot be asked for. Hyper-V
+# also writes a 129, so the provider is always part of the match.
+STORAGE_PROVIDERS = ("storahci", "stornvme", "storport", "iaStorA",
+                     "iaStorAC", "iaStorAVC")
+# Levels 1, 2 and 3 are critical, error and warning. Ntfs 98 is usually
+# level 4, "volume is healthy", and must not count.
+PROBLEM_LEVELS = (1, 2, 3)
+
+# .NET Runtime 1026 holds every field in one unnamed block, whose first line
+# names the program. The label in front of it may be localized, so the match
+# is on the program name alone.
+PRO_EXE_PATTERN = re.compile(r"(?<![\w.-])arcgispro\.exe\b", re.I)
+# Resource-Exhaustion-Detector 2004 lists the biggest memory users as Data
+# fields. The exact casing of the name is UNCONFIRMED.
+PROCESS_NAME_PATTERN = re.compile(r"^Process_\d+_Name$", re.I)
+
+
+def low_vm_processes(event):
+    """The process names an event 2004 lists, as bare file names."""
+    return [ntpath.basename(value or "")
+            for name, value in event.get("named", {}).items()
+            if PROCESS_NAME_PATTERN.match(name)]
 
 
 def classify_event(log, event):
@@ -2487,6 +2627,12 @@ def classify_event(log, event):
     provider = event["provider"]
     eid = event["id"]
     if log == "Application":
+        if provider == ".NET Runtime" and eid == 1026:
+            if [d for d in event["data"]
+                    if PRO_EXE_PATTERN.search((d or "").strip().split("\n")[0])]:
+                return ("ArcGIS Pro crashed on an unhandled .NET exception "
+                        "(.NET Runtime 1026)")
+            return None
         if not [d for d in event["data"]
                 if ntpath.basename(d or "").lower() == "arcgispro.exe"]:
             return None
@@ -2500,6 +2646,23 @@ def classify_event(log, event):
             return "Windows restarted without a clean shutdown (Kernel-Power 41)"
         if provider == "EventLog" and eid == 6008:
             return "the previous shutdown was unexpected (EventLog 6008)"
+        if provider == "Display" and eid == 4101:
+            return "%s and was reset (Display 4101)" % GPU_EVENT_PREFIX
+        if provider == LOW_VM_PROVIDER and eid == LOW_VM_EVENT_ID:
+            named = ""
+            if [n for n in low_vm_processes(event)
+                    if n.lower() == "arcgispro.exe"]:
+                named = "; ArcGISPro.exe was one of the processes it listed"
+            return ("%s (Resource-Exhaustion-Detector 2004)%s"
+                    % (LOW_VM_EVENT_PREFIX, named))
+        if provider == "disk" and eid in DISK_EVENT_IDS:
+            return "%s (disk %d)" % (DISK_EVENT_PREFIX, eid)
+        if provider in NTFS_PROVIDERS and (
+                eid == 55 or (eid == 98 and event["level"] in PROBLEM_LEVELS)):
+            return "%s (Ntfs %d)" % (DISK_EVENT_PREFIX, eid)
+        if eid == 129 and provider in STORAGE_PROVIDERS:
+            return ("%s (%s 129, the storage driver reset the device)"
+                    % (DISK_EVENT_PREFIX, provider))
         return None
     if event["level"] in (1, 2, 3):
         return ("%s %d, level %d, uninterpreted"
@@ -2539,8 +2702,48 @@ def parse_events(text):
             "level": level,
             "when": when[:19].replace("T", " "),
             "data": [d.text or "" for d in node.iter(EVENT_NS + "Data")],
+            "named": dict([(d.get("Name"), d.text or "")
+                           for d in node.iter(EVENT_NS + "Data")
+                           if d.get("Name")]),
         })
     return out
+
+
+def event_kind(what):
+    """Which kind of timeline row this is: smb, gpu, lowvm, disk or pro."""
+    for kind, prefix in (("smb", SMB_EVENT_PREFIX), ("gpu", GPU_EVENT_PREFIX),
+                         ("lowvm", LOW_VM_EVENT_PREFIX),
+                         ("disk", DISK_EVENT_PREFIX)):
+        if what.startswith(prefix):
+            return kind
+    return "pro"
+
+
+# Per kind of serious event: how it is counted in the result, what it means,
+# and what to do. A Pro hang or a dirty shutdown is "pro".
+EVENT_KIND_TEXT = (
+    ("pro", "%d Pro crash, freeze or unexpected shutdown event(s)",
+     "These times show when a Pro session ended without saving. A freeze "
+     "closed from Task Manager leaves no crash file (DL-09), but it does "
+     "leave one of these events.",
+     "Compare the times listed under DL-13 with when the editor lost work, "
+     "and include them in any support case."),
+    ("gpu", "%d display driver reset(s)",
+     "Windows reset the graphics driver after it stopped answering, which "
+     "can blank or close a map in the middle of drawing.",
+     "Install the graphics driver from the card maker's website, not the "
+     "older one Windows Update offers."),
+    ("lowvm", "%d low virtual memory event(s) (past, not current)",
+     "Windows ran out of memory it could promise to programs. Large "
+     "geoprocessing is the first thing to fail then, even with free RAM.",
+     "Close other large programs while a big job runs, and let Windows "
+     "manage the page file (PF-12 shows the commit limit)."),
+    ("disk", "%d disk or file system error event(s)",
+     "Windows could not read or write a disk reliably. Files saved around "
+     "those times can be damaged, and a project on that drive is at risk.",
+     "Back up the project now, then ask IT to check the drive's health. The "
+     "event text in Event Viewer names the drive."),
+)
 
 
 def decide_events(rows, unreadable, queried, capped, needs_admin=()):
@@ -2564,7 +2767,7 @@ def decide_events(rows, unreadable, queried, capped, needs_admin=()):
         lines.append("%s: capped at %d events, so older ones are not shown"
                      % (log, EVENT_MAX))
     lines.extend(needs_admin)
-    serious = [r for r in rows if not r[1].startswith(SMB_EVENT_PREFIX)]
+    serious = [r for r in rows if event_kind(r[1]) != "smb"]
     if rows:
         ordered = sorted(rows, reverse=True)
         lines.extend(["%s  %s" % pair for pair in ordered[:40]])
@@ -2576,24 +2779,29 @@ def decide_events(rows, unreadable, queried, capped, needs_admin=()):
                   "the editor waits out leaves no event, and the incident may "
                   "be older than the window.")
     if serious:
+        kinds = [event_kind(r[1]) for r in serious]
+        found = [entry for entry in EVENT_KIND_TEXT if entry[0] in kinds]
         return dict(
             cid="DL-13", category="System", dataloss=True, status="Warn",
             title=title,
-            result="The event log records %d Pro crash, freeze or unexpected "
-                   "shutdown event(s) in the last %d days."
-                   % (len(serious), EVENT_WINDOW_DAYS),
+            result="The event log records %s in the last %d days."
+                   % (", ".join([entry[1] % kinds.count(entry[0])
+                                 for entry in found]), EVENT_WINDOW_DAYS),
             observed=lines,
-            expected="No ArcGIS Pro crash or hang, and no unexpected shutdown, "
-                     "during editing hours.",
-            impact="These times show when a Pro session ended without "
-                   "saving. A freeze closed from Task Manager leaves no crash "
-                   "file (DL-09), but it does leave one of these events.",
-            fix="Compare the times listed under DL-13 with when the editor "
-                "lost work, and include them in any support case.",
+            expected="No ArcGIS Pro crash or hang, no unexpected shutdown, no "
+                     "display driver reset, no low virtual memory event and "
+                     "no disk error.",
+            impact=" ".join([entry[2] for entry in found]),
+            fix=" ".join([entry[3] for entry in found]),
             detail="Sources: Application (Application Error 1000, Application "
-                   "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
-                   "41, EventLog 6008); SMB client connectivity warnings and "
-                   "errors, ids printed uninterpreted.")
+                   "Hang 1002, .NET Runtime 1026, all naming ArcGISPro.exe); "
+                   "System (Kernel-Power 41, EventLog 6008, Display 4101, "
+                   "Resource-Exhaustion-Detector 2004, disk 7, 51 and 153, "
+                   "Ntfs 55 and 98, storage driver 129); SMB client "
+                   "connectivity warnings and errors, ids printed "
+                   "uninterpreted. Disk events are not tied to a drive here, "
+                   "because the drive is in message text that Windows "
+                   "translates.")
     if len(unreadable) == queried:
         return dict(
             cid="DL-13", category="System", dataloss=True, status="Info",
@@ -4079,6 +4287,48 @@ class Env(object):
         except Exception:
             return None, None
 
+    def perf_info(self):
+        """The system commit figures in bytes, or None when unreadable.
+
+        GetPerformanceInfo, not the page-file fields of GlobalMemoryStatusEx:
+        those are the smaller of the system and the calling process.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PerformanceInfo(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("CommitTotal", ctypes.c_size_t),
+                            ("CommitLimit", ctypes.c_size_t),
+                            ("CommitPeak", ctypes.c_size_t),
+                            ("PhysicalTotal", ctypes.c_size_t),
+                            ("PhysicalAvailable", ctypes.c_size_t),
+                            ("SystemCache", ctypes.c_size_t),
+                            ("KernelTotal", ctypes.c_size_t),
+                            ("KernelPaged", ctypes.c_size_t),
+                            ("KernelNonpaged", ctypes.c_size_t),
+                            ("PageSize", ctypes.c_size_t),
+                            ("HandleCount", wintypes.DWORD),
+                            ("ProcessCount", wintypes.DWORD),
+                            ("ThreadCount", wintypes.DWORD)]
+
+            func = ctypes.WinDLL("kernel32").K32GetPerformanceInfo
+            func.argtypes = [ctypes.POINTER(PerformanceInfo), wintypes.DWORD]
+            func.restype = wintypes.BOOL
+            info = PerformanceInfo()
+            if not func(ctypes.byref(info), ctypes.sizeof(info)):
+                return None
+            page = info.PageSize
+            return {"commit_total": info.CommitTotal * page,
+                    "commit_limit": info.CommitLimit * page,
+                    "commit_peak": info.CommitPeak * page,
+                    "physical_total": info.PhysicalTotal * page}
+        except Exception:
+            return None
+
     def disk(self, root):
         """(total_bytes, free_bytes) for a volume, or None."""
         try:
@@ -4889,7 +5139,9 @@ def probe_gpu_preference(env, facts):
 
 def probe_memory(env, facts):
     total, free = env.memory()
-    return decide_memory(total, free)
+    paging = parse_paging_files(env.reg(MEMORY_MGMT_KEY, "PagingFiles"))
+    return decide_memory(total, free, env.perf_info(), paging,
+                         facts.get("low_vm_events"))
 
 
 def probe_disk(env, facts):
@@ -5038,12 +5290,35 @@ def event_queries():
     """(log, XPath) for the timeline. Filtered by id here, by provider later."""
     since = ("TimeCreated[timediff(@SystemTime) <= %d]"
              % (EVENT_WINDOW_DAYS * 86400000))
+    # One query per source, so a log that is full of one noisy event (disk 7
+    # can repeat hundreds of times) cannot use up the cap and hide the rest.
+    # Every query names the provider as well as the id.
     return [
         ("Application",
          "*[System[Provider[@Name='Application Error' or "
          "@Name='Application Hang'] and (EventID=1000 or EventID=1002) and "
          "%s]]" % since),
+        ("Application",
+         "*[System[Provider[@Name='.NET Runtime'] and EventID=1026 and "
+         "%s]]" % since),
         ("System", "*[System[(EventID=41 or EventID=6008) and %s]]" % since),
+        ("System",
+         "*[System[Provider[@Name='Display'] and EventID=4101 and %s]]"
+         % since),
+        ("System",
+         "*[System[Provider[@Name='%s'] and EventID=%d and %s]]"
+         % (LOW_VM_PROVIDER, LOW_VM_EVENT_ID, since)),
+        ("System",
+         "*[System[Provider[@Name='disk'] and (%s) and %s]]"
+         % (" or ".join(["EventID=%d" % n for n in DISK_EVENT_IDS]), since)),
+        ("System",
+         "*[System[(%s) and (EventID=55 or (EventID=98 and (%s))) and %s]]"
+         % (" or ".join(["Provider[@Name='%s']" % n for n in NTFS_PROVIDERS]),
+            " or ".join(["Level=%d" % n for n in PROBLEM_LEVELS]), since)),
+        ("System",
+         "*[System[EventID=129 and (%s) and %s]]"
+         % (" or ".join(["Provider[@Name='%s']" % n
+                         for n in STORAGE_PROVIDERS]), since)),
         (SMB_EVENT_LOG,
          "*[System[(Level=1 or Level=2 or Level=3) and %s]]" % since),
     ]
@@ -5054,27 +5329,40 @@ def probe_events(env, facts):
     unreadable = []
     capped = []
     needs_admin = []
-    queries = event_queries()
-    for log, query in list(queries):
+    logs = []
+    low_vm_read = False
+    low_vm = 0
+    for log, query in event_queries():
         # Only administrators may read this channel (wevtutil gl: its access
         # is O:BAG:SYD:(A;;0x5;;;BA)). Decided by elevation, never by the
         # localized "Access is denied" text.
         if log == SMB_EVENT_LOG and not env.elevated():
-            needs_admin.append(SMB_NEEDS_ADMIN)
-            queries.remove((log, query))
+            if SMB_NEEDS_ADMIN not in needs_admin:
+                needs_admin.append(SMB_NEEDS_ADMIN)
+            continue
+        if log not in logs:
+            logs.append(log)
+        if log in [name for name, _reason in unreadable]:
             continue
         text, error = env.events(log, query, EVENT_MAX)
         found = None if error else parse_events(text)
         if found is None:
             unreadable.append((log, error or "the reply was not XML"))
             continue
-        if len(found) >= EVENT_MAX:
+        if len(found) >= EVENT_MAX and log not in capped:
             capped.append(log)
+        if "EventID=%d" % LOW_VM_EVENT_ID in query:
+            low_vm_read = True
         for event in found:
             what = classify_event(log, event)
             if what:
                 rows.append((event["when"], what))
-    return decide_events(rows, unreadable, len(queries), capped, needs_admin)
+                low_vm += event_kind(what) == "lowvm"
+    if low_vm_read:
+        # PF-12 reads this. Left unset when the 2004 query was not read, so
+        # PF-12 says "not read" and never a count of zero.
+        facts["low_vm_events"] = low_vm
+    return decide_events(rows, unreadable, len(logs), capped, needs_admin)
 
 
 def probe_smb(env, facts):
@@ -6990,7 +7278,8 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None, blobs=None):
+                 dns=None, blobs=None, perf=None):
+        self._perf = perf
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -7139,6 +7428,9 @@ class FakeEnv(Env):
     def memory(self):
         return self._mem
 
+    def perf_info(self):
+        return self._perf
+
     def disk(self, root):
         return self._disks.get(_norm(root))
 
@@ -7175,8 +7467,19 @@ class FakeEnv(Env):
         return self._answer("smb")
 
     def events(self, log, query, count):
-        return self._events.get(log, (None, "no such log on the stand-in "
-                                            "machine"))
+        answer = self._events.get(log, (None, "no such log on the stand-in "
+                                              "machine"))
+        text, error = answer
+        wanted = re.findall(r"EventID=(\d+)", query)
+        chunks = re.findall(r"<Event .*?</Event>", text or "", re.S)
+        if error or not wanted or not chunks:
+            return answer
+        # What wevtutil does with the XPath: each query gets only the events
+        # whose id it names, so several queries on one log do not each
+        # return the whole fixture.
+        kept = [c for c in chunks
+                if re.search(r"<EventID>(\d+)</EventID>", c).group(1) in wanted]
+        return "<Events>\r\n%s</Events>\r\n" % "".join(kept[:count]), None
 
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
         return self._listing.get(_norm(path),
@@ -8386,7 +8689,7 @@ def _self_test_body():
           "plenty installed but nearly none free warns")
     check(decide_memory(32.0, 12.0)["status"] == "Pass", "and a healthy box passes")
     mem = decide_memory(32.0, 12.0)
-    check("Total 32.0 GB; free 12.0 GB" in mem["observed"]
+    check("Total 32.0 GB; free 12.0 GB" in _join(mem["observed"])
           and "32.0 GB of memory" in mem["result"],
           "the Found line and the Result line print memory to one decimal  "
           "<-- pinned defect")
@@ -8406,6 +8709,117 @@ def _self_test_body():
           "under it warns")
     check("1.9 GB of 32.0 GB" in decide_memory(32.0, 1.9)["result"],
           "the free-memory warning prints the total with one decimal too")
+
+    # PF-12: commit limit, page file and low-memory events.
+    gib = 1024 ** 3
+
+    def commit_of(total, limit, peak=None):
+        return {"commit_total": int(total * gib),
+                "commit_limit": int(limit * gib),
+                "commit_peak": int((peak or total) * gib),
+                "physical_total": int(31.73 * gib)}
+
+    check([parse_paging_files(v) for v in (
+        None, [], [""], ["?:\\pagefile.sys"], ["C:\\pagefile.sys 0 0"],
+        ["C:\\pagefile.sys"], ["C:\\pagefile.sys 4096 8192"],
+        ["C:\\pagefile.sys 4096 8192", "D:\\pagefile.sys 0 0"],
+        "C:\\pagefile.sys 4096 8192", 7)]
+        == [None, "none", "none", "managed", "managed", "managed", "fixed",
+            "managed", "fixed", None],
+        "the page file setting is read as unknown, none, managed or fixed, "
+        "and a missing value is unknown, never none  <-- pinned defect")
+    managed = decide_memory(31.73, 12.0, commit_of(24.78, 44.23, 26.0),
+                            "managed", 0)
+    check(managed["status"] == "Pass" and managed["fix"] == ""
+          and "44.2 GiB limit (56%)" in _join(managed["observed"])
+          and "system-managed" in _join(managed["observed"]),
+          "a system-managed page file with a commit limit of 1.39 times the "
+          "memory is a Pass: a limit under 1.5 times RAM was never a fault "
+          "<-- pinned defect")
+    check("Total 31.7 GB" in _join(managed["observed"])
+          and "peak since boot 26.0 GiB (59% of the current limit)"
+          in _join(managed["observed"]),
+          "and the base reading and the peak commit are still shown")
+    check(decide_memory(31.73, 12.0, commit_of(95, 100), "managed",
+                        0)["status"] == "Pass",
+          "commit at 95% on a system-managed page file is no Warn: Windows "
+          "grows the file at 90% by design")
+    fixed_hot = decide_memory(31.73, 12.0, commit_of(95, 100), "fixed", 0)
+    check(fixed_hot["status"] == "Warn" and "95%" in fixed_hot["result"]
+          and "fixed-size" in fixed_hot["result"]
+          and "UNCONFIRMED" in fixed_hot["detail"],
+          "commit at 95% on a fixed-size page file warns, and the detail "
+          "says the threshold is proposed")
+    check(decide_memory(31.73, 12.0, commit_of(90, 100), "fixed",
+                        0)["status"] == "Warn"
+          and decide_memory(31.73, 12.0, commit_of(89.9, 100), "fixed",
+                            0)["status"] == "Pass",
+          "the 90% boundary is a Warn at 90 and a Pass just under")
+    check(decide_memory(31.73, 12.0, commit_of(95, 100), None,
+                        0)["status"] == "Pass",
+          "a page file setting that was not read gives no ratio verdict")
+    nopage = decide_memory(31.73, 12.0, commit_of(10, 31), "none", 0)
+    check(nopage["status"] == "Warn" and "No page file" in nopage["result"]
+          and "slightly less than" in nopage["result"]
+          and "dump" in nopage["result"] and "page file" in nopage["fix"],
+          "no page file warns, and says the limit is slightly under the "
+          "installed memory")
+    check(decide_memory(31.73, 12.0, None, None, None)["status"] == "Pass"
+          and "unknown" in _join(decide_memory(
+              31.73, 12.0, None, None, None)["observed"])
+          and "Page file: not read" in _join(decide_memory(
+              31.73, 12.0, None, None, None)["observed"]),
+          "an unreadable commit figure and page file leave the base verdict "
+          "and say unknown")
+    check(decide_memory(31.73, 12.0, {"commit_limit": 0}, "fixed",
+                        0)["status"] == "Pass",
+          "a commit limit of zero is no ratio, not a division by zero")
+    two_events = decide_memory(31.73, 12.0, commit_of(10, 44), "managed", 2)
+    check(two_events["status"] == "Warn"
+          and "2 low virtual memory event(s)" in two_events["result"]
+          and "evidence of a past low-memory event" in two_events["result"],
+          "two low-memory events warn, worded as a past event")
+    check("Low virtual memory events (Resource-Exhaustion-Detector 2004) in "
+          "the last 14 days: 2." in _join(two_events["observed"]),
+          "and the count is shown")
+    unread = decide_memory(31.73, 12.0, commit_of(10, 44), "managed", None)
+    check(unread["status"] == "Pass" and "14 days: not read."
+          in _join(unread["observed"]),
+          "a count DL-13 never wrote reads not read, never zero  "
+          "<-- pinned defect")
+    check("14 days: 0." in _join(decide_memory(
+        31.73, 12.0, commit_of(10, 44), "managed", 0)["observed"]),
+        "while a count of zero reads zero")
+    stays_fail = decide_memory(8.0, 4.0, commit_of(10, 44), "none", 3)
+    check(stays_fail["status"] == "Fail"
+          and "page file" in stays_fail["result"]
+          and "at least 16 GB" in stays_fail["result"],
+          "a machine that fails on memory stays Fail and also lists the "
+          "pressure findings")
+    low_free = decide_memory(32.0, 1.0, commit_of(10, 44), "managed", 1)
+    check(low_free["status"] == "Warn" and "Only 1.0 GB" in low_free["result"]
+          and "low virtual memory" in low_free["result"],
+          "low free memory and a past event are both stated")
+    check(decide_memory(None, None, commit_of(95, 100), "none", 5)["status"]
+          == "Info", "memory that was not read stays Info whatever else was "
+          "read")
+    pf_env = FakeEnv(mem=(31.73, 12.0), perf=commit_of(95, 100), reg={
+        MEMORY_MGMT_KEY: {"PagingFiles": ["C:\\pagefile.sys 4096 8192"]}})
+    check(probe_memory(pf_env, {})["status"] == "Warn"
+          and probe_memory(pf_env, {"low_vm_events": 0})["status"] == "Warn",
+          "probe_memory reads the commit figures and the page file setting")
+    check(probe_memory(FakeEnv(mem=(31.73, 12.0)), {})["status"] == "Pass"
+          and probe_memory(FakeEnv(mem=(31.73, 12.0), reg={
+              MEMORY_MGMT_KEY: {"PagingFiles": [""]}}), {})["status"]
+          == "Warn",
+          "no registry value is unknown and Pass, an empty one is no page "
+          "file and Warn")
+    check(probe_memory(FakeEnv(mem=(31.73, 12.0)), {"low_vm_events": 2}
+                       )["status"] == "Warn",
+          "and the DL-13 count reaches PF-12 through the facts")
+    class_off = type("OffEnv", (FakeEnv,), {"windows": False})
+    check(Env.perf_info(class_off()) is None,
+          "off Windows no commit figure is read")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
     check(decide_disk([("C:\\", 500 * 1024 ** 3,
@@ -8514,8 +8928,16 @@ def _self_test_body():
                                      ["ArcGISPro.exe"], 2)))
     check(parsed == [{"provider": "Application Hang", "id": 1002, "level": 2,
                       "when": "2026-09-02 14:31:07",
-                      "data": ["ArcGISPro.exe"]}],
+                      "data": ["ArcGISPro.exe"], "named": {}}],
           "an event is read for its provider, id, level, UTC time and data")
+    named = parse_events(event_xml(("Microsoft-Windows-Resource-Exhaustion-"
+                                    "Detector", 2004, "2026-09-02T14:31:07",
+                                    [("Process_0_Name", "chrome.exe"),
+                                     "unnamed"], 3)))[0]
+    check(named["named"] == {"Process_0_Name": "chrome.exe"}
+          and named["data"] == ["chrome.exe", "unnamed"],
+          "a Data field with a Name is also kept by name, and the plain "
+          "data list is unchanged")
     odd = ("<Events><Event xmlns='http://schemas.microsoft.com/win/2004/08/"
            "events/event'><EventData/></Event><Event xmlns='http://schemas."
            "microsoft.com/win/2004/08/events/event'><System><EventID>x"
@@ -8605,13 +9027,14 @@ def _self_test_body():
           in _join(garbled_record["observed"]),
           "a reply that does not parse is reported as unreadable by name")
     flood = FakeEnv(events={"System": (event_xml(*[
-        ("EventLog", 6006, "2026-09-01T00:00:00", [], 4)] * EVENT_MAX),
-        None)})
+        ("Microsoft-Windows-Kernel-Power", 41, "2026-09-01T00:00:00", [],
+         1)] * EVENT_MAX), None)})
     check("System: capped" in _join(probe_events(flood, {})["observed"]),
           "two hundred events in one log is the cap, so older ones are said "
           "to be missing rather than absent")
     check(len([q for _log, q in event_queries()
-               if "timediff(@SystemTime) <= 1209600000" in q]) == 3,
+               if "timediff(@SystemTime) <= 1209600000" in q])
+          == len(event_queries()),
           "every query is bounded to fourteen days, in milliseconds")
     check("@Name='Application Hang'" in event_queries()[0][1],
           "and the Application query names the providers, not only the ids")
@@ -8677,6 +9100,230 @@ def _self_test_body():
           "the note is a line of its own and is left out of the count of "
           "logs asked")
 
+    # DL-13: GPU resets, low virtual memory, disk errors, .NET crashes.
+    xpaths = " ".join([q for _log, q in event_queries()])
+    check("EventID=4101" in xpaths and "EventID=2004" in xpaths
+          and "EventID=1026" in xpaths and "@Name='Display'" in xpaths
+          and "@Name='.NET Runtime'" in xpaths,
+          "the queries ask for Display 4101, Resource-Exhaustion-Detector "
+          "2004 and .NET Runtime 1026, each with its provider")
+    check("EventID=129 and (Provider[@Name='storahci']" in xpaths
+          and "Provider[@Name='iaStorAVC'])" in xpaths,
+          "event 129 is asked for only with a storage provider name: "
+          "Hyper-V writes a 129 that is not a storage event  "
+          "<-- pinned defect")
+    check("starts-with" not in xpaths,
+          "and no query uses starts-with, which wevtutil rejects with "
+          "'This operator is unsupported' and which made the whole System "
+          "log read as unreadable on a real machine  <-- pinned defect")
+    check("EventID=98 and (Level=1 or Level=2 or Level=3)" in xpaths,
+          "Ntfs 98 is asked for at warning level or worse only")
+    check(len([1 for log, _q in event_queries() if log == "System"]) > 1
+          and len([1 for log, _q in event_queries()
+                   if log == "Application"]) == 2,
+          "each source has its own query, so one noisy provider cannot use "
+          "up the cap of another")
+    pro_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+    dotnet_blob = ("Application: %s\r\nFramework Version: v10.0.0\r\n"
+                   "Description: The process was terminated due to an "
+                   "unhandled exception." % pro_exe)
+    check("crashed" in classify_event("Application", ev(
+        ".NET Runtime", 1026, [dotnet_blob], level=2)) and ".NET" in
+        classify_event("Application", ev(".NET Runtime", 1026, [dotnet_blob])),
+        "a .NET Runtime 1026 whose first line names ArcGISPro.exe is a Pro "
+        "crash")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, [dotnet_blob.replace("Application: ",
+                                                   "Anwendung: ")])) is not
+        None, "and the label in front of the program name may be translated")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, ["Application: RemotePlay.exe\r\nFramework "
+                               "Version: v4.0"])) is None,
+        "a .NET 1026 for another program is not counted")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, ["Application: RemotePlay.exe\r\nStack: "
+                               "ArcGISPro.exe"])) is None,
+        "and only the first line of the block is searched")
+    check(classify_event("Application", ev(
+        "Some-Other-Provider", 1026, [dotnet_blob])) is None
+        and classify_event("Application", ev(
+            ".NET Runtime", 1000, [dotnet_blob])) is None,
+        "a 1026 from another provider, or another .NET event, is not counted")
+    check(classify_event("System", ev("Display", 4101)) is not None
+          and GPU_EVENT_PREFIX in classify_event("System",
+                                                  ev("Display", 4101)),
+          "a display driver reset is read from Display 4101")
+    check(classify_event("System", ev("Foo", 4101)) is None
+          and classify_event("Application", ev("Display", 4101)) is None,
+          "and only from that provider in the System log")
+    low_vm = ev(LOW_VM_PROVIDER, 2004, level=3)
+    low_vm["named"] = {"Process_0_Name": r"C:\Windows\System32\chrome.exe",
+                       "process_1_name": "ArcGISPro.exe", "Other": "x"}
+    low_vm_row = classify_event("System", low_vm)
+    check(LOW_VM_EVENT_PREFIX in low_vm_row
+          and "ArcGISPro.exe was one of the processes" in low_vm_row,
+          "a low virtual memory event names ArcGISPro.exe when it lists it, "
+          "whatever the case of the field name")
+    low_vm["named"] = {"Process_0_Name": r"C:\Windows\System32\chrome.exe"}
+    check(LOW_VM_EVENT_PREFIX in classify_event("System", low_vm)
+          and "ArcGISPro" not in classify_event("System", low_vm),
+          "and still counts when Pro is not among the processes, naming none")
+    check(classify_event("System", ev(LOW_VM_PROVIDER, 2004)) is not None
+          and classify_event("System", ev("Foo", 2004)) is None
+          and classify_event("System", ev(LOW_VM_PROVIDER, 2003)) is None,
+          "event 2004 is matched on its provider and its id")
+    for disk_id in (7, 51, 153):
+        check(DISK_EVENT_PREFIX in (classify_event(
+            "System", ev("disk", disk_id, level=2)) or ""),
+            "disk event %d is a disk error" % disk_id)
+    check(classify_event("System", ev("disk", 11)) is None
+          and classify_event("System", ev("Foo", 51)) is None,
+          "other disk ids, and another provider's 51, are not")
+    check(DISK_EVENT_PREFIX in (classify_event("System", ev(
+        "Ntfs", 55, level=2)) or "")
+        and DISK_EVENT_PREFIX in (classify_event("System", ev(
+            "Microsoft-Windows-Ntfs", 55, level=2)) or ""),
+        "Ntfs 55 is a file system error under either provider name")
+    for level, counted in ((1, True), (2, True), (3, True), (4, False),
+                           (0, False)):
+        check((classify_event("System", ev("Ntfs", 98, level=level))
+               is not None) is counted
+              and (classify_event("System", ev(
+                  "Microsoft-Windows-Ntfs", 98, level=level))
+                   is not None) is counted,
+              "Ntfs 98 at level %d is %s: the usual one is level 4, which "
+              "says the volume is healthy  <-- pinned defect"
+              % (level, "counted" if counted else "left out"))
+    check(classify_event("System", ev("Foo", 98, level=2)) is None
+          and classify_event("System", ev("Foo", 55, level=2)) is None,
+          "Ntfs ids from another provider are left out")
+    for provider, counted in (("storahci", True), ("stornvme", True),
+                              ("storport", True), ("iaStorAVC", True),
+                              ("iaStorA", True),
+                              ("Microsoft-Windows-Hyper-V-Hypervisor", False),
+                              ("Foo", False), ("Storage", False)):
+        check((classify_event("System", ev(provider, 129, level=3))
+               is not None) is counted,
+              "event 129 from %s is %s  <-- pinned defect"
+              % (provider, "a storage timeout" if counted else "ignored"))
+    check(classify_event("System", ev("stornvme", 130, level=3)) is None,
+          "a different id from a storage provider is ignored")
+
+    # The verdicts: one case per new row type.
+    def only(what):
+        return decide_events([("2026-09-02 10:00:00", what)], [], 3, [])
+
+    gpu_record = only(classify_event("System", ev("Display", 4101)))
+    check(gpu_record["status"] == "Warn" and gpu_record["dataloss"] is True
+          and "1 display driver reset(s)" in gpu_record["result"]
+          and "graphics driver" in gpu_record["fix"],
+          "a GPU reset warns, with its count and its own advice")
+    check("Pro crash" not in gpu_record["result"]
+          and "ended without saving" not in gpu_record["impact"],
+          "and does not claim a Pro crash it did not see  <-- pinned defect")
+    vm_record = only(low_vm_row)
+    check(vm_record["status"] == "Warn"
+          and "1 low virtual memory event(s) (past, not current)"
+          in vm_record["result"] and "page file" in vm_record["fix"],
+          "a low virtual memory event warns, as a past event")
+    disk_record = only(classify_event("System", ev("disk", 51, level=2)))
+    check(disk_record["status"] == "Warn" and disk_record["dataloss"] is True
+          and "1 disk or file system error event(s)" in disk_record["result"]
+          and "Back up" in disk_record["fix"]
+          and "disk 51" in _join(disk_record["observed"]),
+          "a disk error warns in the data-loss block, naming the event but "
+          "no device, because the device is in text Windows translates")
+    for what in (classify_event("System", ev("Ntfs", 55, level=2)),
+                 classify_event("System", ev("storport", 129, level=3))):
+        check(only(what)["status"] == "Warn",
+              "%s warns" % what.split("(")[1].rstrip(")"))
+    dotnet_record = only(classify_event(
+        "Application", ev(".NET Runtime", 1026, [dotnet_blob])))
+    check(dotnet_record["status"] == "Warn"
+          and "1 Pro crash, freeze or unexpected shutdown event(s)"
+          in dotnet_record["result"],
+          "a .NET crash of Pro counts on the Pro crash row")
+    mixed = decide_events(
+        [("2026-09-02 10:00:00", classify_event("System", ev("Display", 4101))),
+         ("2026-09-02 11:00:00", low_vm_row),
+         ("2026-09-02 12:00:00", low_vm_row),
+         ("2026-09-02 13:00:00",
+          "ArcGIS Pro hung and was ended (Application Hang 1002)"),
+         ("2026-09-02 14:00:00",
+          "SMB client connectivity event 30999, level 3, uninterpreted")],
+        [], 3, [])
+    check("2 low virtual memory event(s)" in mixed["result"]
+          and "1 Pro crash" in mixed["result"]
+          and "1 display driver reset(s)" in mixed["result"]
+          and "SMB" not in mixed["result"]
+          and "page file" in mixed["fix"] and "Compare the times"
+          in mixed["fix"] and "graphics driver" in mixed["fix"],
+          "mixed kinds are each counted, SMB rows are not, and each kind "
+          "brings its own advice")
+    check(decide_events([], [("System", "Access is denied.")], 3,
+                        [])["status"] == "Info",
+          "an unreadable System log still leaves DL-13 Info")
+
+    # probe_events: separate queries, and the count PF-12 reads.
+    def log_env(system=(), application=(), smb=()):
+        return FakeEnv(events={
+            "Application": (event_xml(*application), None),
+            "System": (event_xml(*system), None),
+            "Microsoft-Windows-SMBClient/Connectivity":
+                (event_xml(*smb), None)})
+
+    two = (LOW_VM_PROVIDER, 2004, "2026-09-02T10:00:00", [], 3)
+    facts = {}
+    probe_events(log_env(system=[two, two]), facts)
+    check(facts.get("low_vm_events") == 2,
+          "the count of event 2004 is stored for PF-12")
+    facts = {}
+    probe_events(log_env(), facts)
+    check(facts.get("low_vm_events") == 0,
+          "and it is zero when the log was read and holds none")
+    facts = {}
+    probe_events(FakeEnv(events={
+        "Application": (event_xml(), None),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}),
+        facts)
+    check("low_vm_events" not in facts,
+          "but absent when the System log was not read, so PF-12 says not "
+          "read and never zero  <-- pinned defect")
+    noisy = log_env(system=[("disk", 7, "2026-09-02T10:00:00", [], 3)]
+                    * EVENT_MAX
+                    + [("Microsoft-Windows-Kernel-Power", 41,
+                        "2026-08-30T10:00:00", ["0"], 1)])
+    noisy_record = probe_events(noisy, {})
+    check("1 Pro crash, freeze or unexpected shutdown event(s)"
+          in noisy_record["result"]
+          and "200 disk or file system error event(s)"
+          in noisy_record["result"]
+          and "System: capped" in _join(noisy_record["observed"]),
+          "two hundred disk 7 events do not hide an older Kernel-Power 41, "
+          "because each source has its own cap  <-- pinned defect")
+    hyperv = log_env(system=[
+        ("Microsoft-Windows-Hyper-V-Hypervisor", 129, "2026-09-02T10:00:00",
+         [], 4),
+        ("Foo", 129, "2026-09-02T10:01:00", [], 3),
+        ("Ntfs", 98, "2026-09-02T10:02:00", [], 4)],
+        application=[(".NET Runtime", 1026, "2026-09-02T10:03:00",
+                      ["Application: RemotePlay.exe\r\nFramework Version: "
+                       "v4.0"], 2)])
+    hyperv_record = probe_events(hyperv, {})
+    check(hyperv_record["status"] == "Info"
+          and "Nothing recorded" in hyperv_record["result"],
+          "a Hyper-V 129, a 129 from Foo, a level 4 Ntfs 98 and a .NET 1026 "
+          "for RemotePlay.exe leave the timeline empty")
+    garbled_system = probe_events(FakeEnv(events={
+        "Application": (event_xml(), None),
+        "System": (None, "Access is denied."),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}), {})
+    check("System: unreadable (Access is denied.)"
+          in _join(garbled_system["observed"])
+          and _join(garbled_system["observed"]).count("System: unreadable")
+          == 1,
+          "a System log that cannot be read is named once, not once per "
+          "query")
     check(decide_smb(None, "denied", 1)["status"] == "Info",
           "unreadable SMB settings are Info")
     off = {"EnableMultiChannel": False}
@@ -11371,6 +12018,25 @@ def _self_test_body():
     check(SMB_EVENT_PREFIX in _join(by_id(smb_run["checks"], "DL-13")
                                     ["observed"]),
           "and that run did read the SMB log, so the test is not vacuous")
+    vm_env = fake_healthy()
+    vm_env._events = {
+        "Application": (event_xml(), None),
+        "System": (event_xml((LOW_VM_PROVIDER, 2004, "2026-09-02T14:29:55",
+                              [("Process_0_Name", "ArcGISPro.exe")], 3)),
+                   None),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}
+    vm_env._mem = (31.73, 12.0)
+    vm_run = run(vm_env, opts_with())
+    check(by_id(vm_run["checks"], "DL-13")["status"] == "Warn"
+          and by_id(vm_run["checks"], "PF-12")["status"] == "Warn"
+          and "1 low virtual memory event(s)"
+          in by_id(vm_run["checks"], "PF-12")["result"],
+          "in a whole run the DL-13 count of event 2004 reaches PF-12, "
+          "because DL-13 runs first")
+    quiet_run = run(fake_healthy(), opts_with())
+    check("not read" not in by_id(quiet_run["checks"], "PF-12")["observed"]
+          .split("Low virtual memory events")[1].split("\n")[0],
+          "and a quiet System log gives PF-12 a count, not a not-read")
     forty = [("2026-09-01 00:%02d:00" % n, "e%d" % n) for n in range(40)]
     check("more event(s)" not in
           _join(decide_events(forty, [], 3, [])["observed"]),
@@ -11853,6 +12519,42 @@ def _self_test_body():
               "isdir reads both as False  <-- pinned defect")
     finally:
         shutil.rmtree(state_root, ignore_errors=True)
+
+    def with_win_dll(fake, fn):
+        """fn() with ctypes.WinDLL replaced, then put back as it was."""
+        saved = vars(ctypes).get("WinDLL", absent)
+        ctypes.WinDLL = fake
+        try:
+            return fn()
+        finally:
+            vars(ctypes).pop("WinDLL", None)
+            vars(ctypes).update(
+                dict([("WinDLL", saved)][:int(saved is not absent)]))
+
+    def fill_perf(ref, size):
+        info = ref._obj
+        info.CommitTotal, info.CommitLimit = 6, 10
+        info.CommitPeak, info.PhysicalTotal, info.PageSize = 8, 4, 4096
+        return size > 0
+
+    def fail_perf(ref, size):
+        return 0
+
+    def load_kernel32(func):
+        return lambda name: types.SimpleNamespace(K32GetPerformanceInfo=func)
+
+    def no_library(name):
+        raise OSError("no kernel32")
+
+    check(with_win_dll(load_kernel32(fill_perf), winenv.perf_info)
+          == {"commit_total": 6 * 4096, "commit_limit": 10 * 4096,
+              "commit_peak": 8 * 4096, "physical_total": 4 * 4096},
+          "the commit figures are read in bytes, each page count times the "
+          "page size")
+    check(with_win_dll(load_kernel32(fail_perf), winenv.perf_info) is None
+          and with_win_dll(no_library, winenv.perf_info) is None,
+          "and a call that reports failure, or a library that will not "
+          "load, is unread")
 
     registry_calls = []
 
