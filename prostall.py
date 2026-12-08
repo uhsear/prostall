@@ -39,6 +39,8 @@ from __future__ import print_function
 
 import argparse
 import collections
+import csv
+import decimal
 import email.utils
 import json
 import ntpath
@@ -74,6 +76,7 @@ CHECKS_ENABLED = {
     "DL-11": True,   # Database connection files (.sde)
     "DL-12": True,   # ArcGIS Pro open during the check
     "DL-13": True,   # Crashes and freezes in the Windows event log
+    "DL-14": True,   # Controlled Folder Access blocking Pro writes
     "DL-15": True,   # OneDrive conflict copies in project folders
     "DL-16": True,   # OneDrive support for this Pro version and account
     "PF-07": True,   # Leftover ArcGIS Pro session folders
@@ -112,6 +115,9 @@ CHECKS_ENABLED = {
     "PF-44": True,   # Disk type under Pro's folders
     "PF-53": True,   # Temporary folder location
     "PF-58": True,   # BitLocker on Pro's drives
+    "PF-45": True,   # Efficiency mode, battery saver and power mode
+    "PF-46": True,   # Windows, processor and architecture
+    "PF-51": True,   # Antivirus filter drivers registered
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -148,6 +154,10 @@ PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
 MEMORY_RESERVED_GB = 1.0        # usable memory reads this far under installed
 LOW_FREE_MEMORY_GB = 2.0
+# Commit charge at or over this share of the commit limit, on a fixed-size
+# page file, is a Warn. A proposed prostall threshold (UNCONFIRMED): Microsoft
+# documents 0.90 only as the point where a system-managed page file grows.
+COMMIT_WARN_RATIO = 0.90
 # Esri's minimum free disk for Pro, and the most its temporary visualization
 # cache "can consume ... in the user-selected location" (system requirements
 # page, "latest"; UNCONFIRMED for 3.8 specifically). Whether Esri's GB means
@@ -197,9 +207,12 @@ GPU_DRIVER_MAX_MONTHS = 24
 GIB = float(1024 ** 3)
 
 # The event timeline reads this many days back, and at most this many events
-# per log. A log that hits the cap is reported as capped, not as complete.
+# per query. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
 EVENT_MAX = 200
+
+# Where Controlled Folder Access writes its blocks (1123) and audits (1124).
+CFA_LOG = "Microsoft-Windows-Windows Defender/Operational"
 
 # One directory listing on the project share. These are this tool's
 # allowances, not a published figure: Pro lists folders many times while it
@@ -327,6 +340,12 @@ REPORT_VERSION = 2
 # reports every exclusion missing on a machine that may have them all.
 DEFENDER_SENTINEL = re.compile(r"^\s*N/A\s*:|must be an administrator",
                                re.IGNORECASE)
+# The sentinel above is English, and whether Defender localizes it is
+# UNCONFIRMED. A real exclusion path starts with a drive (? is a wildcard
+# drive), a UNC or extended prefix, a variable or a wildcard. Anything else in
+# a non-empty ExclusionPath list is not a path and is read as unreadable too.
+# Never applied to ExclusionProcess, which holds bare names like ArcGISPro.exe.
+DEFENDER_PATH_SHAPE = re.compile(r"^(?:[A-Za-z?]:\\|\\\\|%|\*)")
 
 # Defender expands variables in an exclusion as LocalSystem, not as the user.
 # These five resolve under the system profile, so an exclusion written with
@@ -347,11 +366,93 @@ EVENT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 EMPTY_GDBTABLE_BYTES = 4096
 
 HIGH_PERFORMANCE_PLAN = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+# The Best performance power-mode overlay of Windows 11. Microsoft documents
+# the overlay GUIDs, but PowerGetEffectiveOverlayScheme answered all zeros on
+# the machine this was written on, so the call is UNCONFIRMED end to end.
+POWER_OVERLAY_BEST = "ded574b5-45a0-4f42-8737-46345c09c238"
+# What the processor personality of a plan means. UNCONFIRMED against the
+# Microsoft pages: the value is read through PowerReadACValueIndex and a
+# high-performance plan answered 1 here.
+POWER_PERSONALITY = {0: "power saver", 1: "high performance", 2: "balanced"}
+BIOS_KEY = r"HKLM\HARDWARE\DESCRIPTION\System\BIOS"
+# DL-04 reads each adapter through up to three sources, in order, because the
+# NetAdapter provider refuses a standard user on some machines ("A device
+# attached to the system is not functioning"). Every source sits in a try
+# block, so a failure falls through and never ends the run.
+#   1. Get-NetAdapterPowerManagement.
+#   2. The root/wmi class MSPower_DeviceEnable, matched by the adapter's
+#      PnPDeviceID. A standard user could read it on the one machine tested;
+#      elsewhere that is UNCONFIRMED. WMI is the only source that may say
+#      Enabled.
+#   3. PnPCapabilities in the adapter's class key. A standard user may not
+#      open one subkey (Properties), so the listing keeps what it could
+#      read. The bit semantics are UNCONFIRMED: "bit 0x08 set" is taken as
+#      power saving off, and a clear bit or an absent value is the driver
+#      default (state Default), not proof that it is on.
+# A state of Default or null leaves the check undetermined.
+NIC_POWER_SCRIPT = (
+    "$classKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\"
+    "Class\\{4d36e972-e325-11ce-bfc1-08002be10318}'; "
+    "$r = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | "
+    "ForEach-Object { $a = $_; $state = $null; "
+    "try { $state = [string](Get-NetAdapterPowerManagement -Name $a.Name "
+    "-ErrorAction Stop).AllowComputerToTurnOffDevice } "
+    "catch { $state = $null }; "
+    "if (-not $state -and $a.PnPDeviceID) { try { "
+    "$w = @(Get-CimInstance -Namespace root/wmi "
+    "-ClassName MSPower_DeviceEnable -ErrorAction Stop | "
+    "Where-Object { $_.InstanceName.StartsWith("
+    "$a.PnPDeviceID, [StringComparison]::OrdinalIgnoreCase) }); "
+    "if ($w.Count -gt 0 -and $w[0].Enable -is [bool]) { "
+    "$state = if ($w[0].Enable) { 'Enabled' } else { 'Disabled' } } "
+    "} catch { $state = $null } }; "
+    "if (-not $state -and $a.InterfaceGuid) { try { "
+    "$p = Get-ChildItem -LiteralPath $classKey "
+    "-ErrorAction SilentlyContinue | "
+    "ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath "
+    "-ErrorAction SilentlyContinue } | Where-Object { "
+    "$_.NetCfgInstanceId -eq $a.InterfaceGuid } | Select-Object -First 1; "
+    "if ($p -and $p.PnPCapabilities -is [int] -and "
+    "($p.PnPCapabilities -band 8)) { $state = 'Disabled' } "
+    "elseif ($p) { $state = 'Default' } } catch { $state = $null } }; "
+    "[pscustomobject]@{name = $a.Name; description = $a.InterfaceDescription; "
+    "state = $state} }); ConvertTo-Json -Compress -InputObject $r")
+# A hypervisor puts its own name in the firmware strings. The CPUID
+# hypervisor bit is no use: a physical PC running Windows on top of Hyper-V
+# (virtualization-based security) sets it too.
+VIRTUAL_MACHINE = re.compile(
+    r"\b(?:vmware|virtual|qemu|kvm|bochs|innotek|parallels|openstack|xen\b"
+    r"|google compute engine|amazon ec2)", re.IGNORECASE)
+
+# PF-45. The Windows 11 power mode slider is stored as an "overlay" GUID beside
+# the plan. 961cc777 is Better Battery (Best power efficiency in Windows 11);
+# a missing or all-zero value means the default, Better Performance (381b4222).
+# The value names are UNCONFIRMED: Microsoft documents the GUIDs, not where
+# Windows stores the choice, so they are read here and said to be undocumented.
+POWER_OVERLAY_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes"
+POWER_THROTTLING_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling"
+OVERLAY_BETTER_BATTERY = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+IDLE_PRIORITY_CLASS = 0x40          # what Efficiency mode sets
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+
+# PF-46. Pro 3.8's published floor: Windows 11, or Windows Server 2019 and
+# later with Desktop Experience. 4 logical processors is this tool's reading of
+# Esri's "2 cores with SMT". AVX and AVX2 are read only on builds new enough
+# to know the constants; 14393 (Windows 10 1607) is UNCONFIRMED as the minimum.
+PRO_OS_RELEASE = (3, 8)
+MIN_CLIENT_BUILD = 22000
+MIN_SERVER_BUILD = 17763
+MIN_LOGICAL_CPUS = 4
+MIN_PHYSICAL_CORES = 4
+MIN_AVX_BUILD = 14393
+MACHINE_ARM64 = 0xAA64
+MACHINE_AMD64 = 0x8664
+WINDOWS_NT_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+
 GPU_PREFERENCE_KEY = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences"
 GPU_PREFERENCE_WANTED = "GpuPreference=2;"
 DISPLAY_CLASS_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control\Class"
                      r"\{4d36e968-e325-11ce-bfc1-08002be10318}")
-NT_VERSION_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
 SM_REMOTESESSION = 0x1000
 SM_REMOTECONTROL = 0x2001
 PRO_REG_KEY = r"HKLM\SOFTWARE\ESRI\ArcGISPro"
@@ -403,6 +504,11 @@ TCPIP_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
 # dwCurrentState values of a service, from winsvc.h.
 SERVICE_STOPPED = 1
 SERVICE_RUNNING = 4
+
+# PagingFiles (REG_MULTI_SZ) lists the page files. The key and value name
+# are the ones the Windows System Properties dialog writes.
+MEMORY_MGMT_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control"
+                   r"\Session Manager\Memory Management")
 
 # Each installed ODBC driver is one subkey here. ODBC tracing writes every
 # database call to a log file, and is switched on per user or per machine.
@@ -1207,12 +1313,18 @@ def parse_indexing_config(text):
             "paths": paths, "excluded": folders("ExcludedPaths")}
 
 
-def scrub_profile(path):
+def scrub_profile(path, profile=""):
     """A path with the account name and the file server's name taken out.
 
     The report is meant to be sent to someone else, and C:\\Users\\<name> and
     \\\\<host>\\share carry who the editor is and what the network is called.
+    A path under profile, the editor's own folder, becomes %USERPROFILE%.
     """
+    path = path or ""
+    root = (profile or "").rstrip("\\/")
+    if root and (path.lower() == root.lower()
+                 or path.lower().startswith(root.lower() + "\\")):
+        path = "%USERPROFILE%" + path[len(root):]
     path = re.sub(r"(?i)^([a-z]:\\users\\)[^\\]+", r"\1<user>", path)
     return re.sub(r"^\\\\[^\\]+", r"\\\\<host>", path)
 
@@ -3241,12 +3353,92 @@ def decide_gpu_preference(exe, value, readable=True, exe_found=True,
         autofixable=not good)
 
 
-def decide_memory(total_gb, free_gb):
-    """PF-12. Installed and free memory.
+def parse_paging_files(value):
+    """How Windows is set to page: none, managed, fixed, or None if unread.
+
+    value is the PagingFiles registry value: a list of "path [initial max]"
+    entries. "?:\\pagefile.sys", a path alone, or sizes of 0 0 let Windows
+    size the file. Any managed entry makes the answer managed, because that
+    file can still grow. Absent (None) is unknown, never "none": a missing
+    key is not a machine with no page file.
+    """
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return None
+    entries = [e.strip() for e in value if isinstance(e, str) and e.strip()]
+    if not entries:
+        return "none"
+    for entry in entries:
+        parts = entry.rsplit(None, 2)
+        sizes = parts[1:] if len(parts) == 3 else []
+        if (entry.startswith("?:") or not sizes
+                or not [n for n in sizes if n.isdigit() and int(n) != 0]):
+            return "managed"
+    return "fixed"
+
+
+def commit_note(commit):
+    """The commit-charge lines for PF-12, and the ratio (None when unread)."""
+    if not commit or not commit.get("commit_limit"):
+        return ["Commit charge: unknown (Windows gave no figure)."], None
+    gib = float(1024 ** 3)
+    limit = commit["commit_limit"]
+    ratio = commit["commit_total"] / float(limit)
+    return ["Commit charge %.1f GiB of a %.1f GiB limit (%.0f%%); peak since "
+            "boot %.1f GiB (%.0f%% of the current limit)."
+            % (commit["commit_total"] / gib, limit / gib, ratio * 100,
+               commit["commit_peak"] / gib,
+               commit["commit_peak"] * 100.0 / limit)], ratio
+
+
+def memory_pressure(commit, paging, low_vm):
+    """(observed lines, warnings, fix steps) from commit, page file, 2004.
+
+    Thresholds are proposed ones (UNCONFIRMED): no page file, and commit
+    charge at COMMIT_WARN_RATIO of the limit on a fixed-size page file. On a
+    system-managed file that ratio is where Windows grows the file by design,
+    so only the low-memory events speak there.
+    """
+    lines, ratio = commit_note(commit)
+    lines.append("Page file: %s." % {
+        "none": "none configured", "managed": "system-managed",
+        "fixed": "fixed size", None: "not read"}[paging])
+    lines.append("Low virtual memory events (Resource-Exhaustion-Detector "
+                 "2004) in the last %d days: %s." % (
+                     EVENT_WINDOW_DAYS,
+                     "not read" if low_vm is None else low_vm))
+    warns = []
+    fixes = []
+    if paging == "none":
+        warns.append("No page file is set, so the commit limit is slightly "
+                     "less than the installed memory and a crash leaves no "
+                     "dump")
+        fixes.append("Ask IT to turn the page file back on (System Properties "
+                     "> Advanced > Performance > Virtual memory).")
+    if paging == "fixed" and ratio is not None and ratio >= COMMIT_WARN_RATIO:
+        warns.append("Memory is committed to %.0f%% of a fixed-size limit"
+                     % (ratio * 100))
+        fixes.append("Ask IT to let Windows manage the page file size, or "
+                     "to raise the fixed size.")
+    if low_vm:
+        warns.append("Windows logged %d low virtual memory event(s), "
+                     "evidence of a past low-memory event" % low_vm)
+        fixes.append("Close other large programs while a big job runs.")
+    return lines, warns, fixes
+
+
+def decide_memory(total_gb, free_gb, commit=None, paging=None, low_vm=None):
+    """PF-12. Installed and free memory, commit pressure and page file.
 
     Without the unread guard a failed read computed zero and rendered as
     "Fail, total 0 GB" - a hardware verdict off a value nobody read, telling
-    the operator to replace memory that is probably fine.
+    the operator to replace memory that is probably fine. The commit limit
+    is never compared with the installed memory: a system-managed page file
+    puts it well above RAM on a healthy machine, and a "limit under 1.5x
+    RAM" rule would fail that machine. commit: dict of bytes from
+    Env.perf_info, or None. paging: parse_paging_files. low_vm: the DL-13
+    count of event 2004, or None when DL-13 did not read it.
 
     The total is the installed memory when Windows reports it, else the usable
     memory, which firmware and an integrated GPU keep a gigabyte or so below
@@ -3282,18 +3474,32 @@ def decide_memory(total_gb, free_gb):
         status = "Pass"
         result = ("%.1f GB of memory, %.1f GB free." % (total_gb, free_gb))
         fix = ""
+    impact = ("" if status == "Pass" else
+              "When memory runs short Windows swaps to disk, which makes Pro "
+              "slow to open and freeze while drawing.")
+    lines, warns, fixes = memory_pressure(commit, paging, low_vm)
+    if warns:
+        # Fail stays Fail: the extension only ever raises a Pass to a Warn.
+        result = (("%s %s." % (result, "; ".join(warns))) if status != "Pass"
+                  else "%s." % "; ".join(warns))
+        status = "Fail" if status == "Fail" else "Warn"
+        impact = (impact + " Large geoprocessing jobs fail or stall when "
+                  "Windows cannot promise more memory.").strip()
+        fix = " ".join([fix] + fixes).strip()
     return dict(
         cid="PF-12", category="Hardware", status=status,
         title=title, result=result,
-        observed="Total %.1f GB; free %.1f GB at the time of the check, which "
-                 "is a live snapshot and not a specification."
-                 % (total_gb, free_gb),
+        observed=["Total %.1f GB; free %.1f GB at the time of the check, "
+                  "which is a live snapshot and not a specification."
+                  % (total_gb, free_gb)] + lines,
         expected="At least %.0f GB for enterprise editing; %.0f GB comfortable."
                  % (MIN_MEMORY_GB, MIN_MEMORY_GB * 2),
-        impact="" if status == "Pass" else
-               "When memory runs short Windows swaps to disk, which makes Pro "
-               "slow to open and freeze while drawing.",
-        fix=fix)
+        impact=impact,
+        fix=fix,
+        detail="The commit limit is not compared with the installed memory. "
+               "A fixed-size page file at %.0f%% commit charge, and no page "
+               "file at all, are proposed prostall thresholds (UNCONFIRMED), "
+               "not Microsoft figures." % (COMMIT_WARN_RATIO * 100))
 
 
 def _volume_label(name, roles):
@@ -3479,14 +3685,32 @@ def decide_path_length(projects, rows, long_paths, policy, unreadable,
         expected=expected)
 
 
-def decide_power_plan(guid, name):
+def is_virtual_machine(maker, product):
+    """True when the firmware strings name a hypervisor, False when they do
+    not, None when the machine gave no strings."""
+    if not maker and not product:
+        return None
+    return bool(VIRTUAL_MACHINE.search("%s %s" % (maker or "", product or "")))
+
+
+def decide_power_plan(guid, name, personality=None, aoac=None, batteries=None,
+                      overlay=None, virtual=None):
     """PF-15. The active power plan.
 
     Not a data-loss cause on its own, but a throttled processor lengthens the
     window in which a save can time out, and a timed-out save is how an edit
     ends up stranded.
+
+    personality is the plan's processor class (0 power saver, 1 high
+    performance, 2 balanced) and does not depend on the plan's name, so a
+    renamed, duplicated or translated plan reads the same. aoac and batteries
+    come from the power capabilities, overlay is the Windows 11 power mode.
+    Each is None when it could not be read. The plan's name decides only when
+    the personality could not be read.
     """
     title = "Power plan"
+    expected = ("High performance while docked, so the processor is not "
+                "parked during a long draw or a long save.")
     if not guid:
         return dict(
             cid="PF-15", category="System", status="Info", measured=False,
@@ -3497,67 +3721,383 @@ def decide_power_plan(guid, name):
             expected="High performance, or a balanced plan with no processor "
                      "cap while on mains power.",
             fix="Look in Control Panel > Power Options.")
-    high = (guid.lower() == HIGH_PERFORMANCE_PLAN
-            or bool(re.search(r"high performance|ultimate", name or "",
-                              re.IGNORECASE)))
+    kind = POWER_PERSONALITY.get(personality)
+    observed = ["%s  (%s)" % (name or "<unnamed>", guid),
+                "Processor class of the plan: %s" % (kind or "<unreadable>")]
+    if overlay:
+        observed.append("Power mode overlay: %s" % overlay)
+    high = (personality == 1 or guid.lower() == HIGH_PERFORMANCE_PLAN
+            or (overlay or "").lower() == POWER_OVERLAY_BEST
+            or (kind is None and bool(re.search(
+                r"high performance|ultimate", name or "", re.IGNORECASE))))
+    if high:
+        return dict(
+            cid="PF-15", category="System", status="Pass", title=title,
+            result="The power plan is \"%s\"." % (name or "unnamed"),
+            observed=observed, expected=expected)
+
+    def info(result, fix, measured=True):
+        return dict(cid="PF-15", category="System", status="Info",
+                    measured=measured, title=title, result=result,
+                    observed=observed, expected=expected, fix=fix)
+
+    if virtual:
+        return info("This is a virtual machine, so the host's power plan "
+                    "decides how fast the processor runs, not this one.",
+                    "Check the power plan of the host.")
+    if aoac:
+        return info("The power plan is \"%s\". This PC reports a low-power "
+                    "idle design (Modern Standby), which has no High "
+                    "performance plan." % (name or "unnamed"),
+                    "Set Power mode to Best performance in Settings > System "
+                    "> Power & battery while the PC is plugged in.")
+    if kind is None:
+        return info("Could not check: the plan's processor class could not "
+                    "be read, and its name says nothing in this language.",
+                    "Look in Control Panel > Power Options.", measured=False)
+    if aoac is None or batteries is None:
+        return info("Could not check: whether this PC has a battery or uses "
+                    "Modern Standby could not be read.",
+                    "Look in Control Panel > Power Options.", measured=False)
+    if batteries:
+        return info("The power plan is \"%s\" (%s). This PC has a battery, "
+                    "and the plan on mains power cannot be told from the plan "
+                    "on battery." % (name or "unnamed", kind),
+                    "While docked, choose High performance in Control Panel "
+                    "> Power Options.")
     return dict(
-        cid="PF-15", category="System", status="Pass" if high else "Warn",
-        title=title,
-        result=("The power plan is \"%s\"." % name if high else
-                "The power plan is \"%s\", which can slow the processor down "
-                "to save power." % (name or "unnamed")),
-        observed="%s  (%s)" % (name or "<unnamed>", guid),
-        expected="High performance while docked, so the processor is not "
-                 "parked during a long draw or a long save.",
-        impact="" if high else
-               "A slowed processor makes Pro slower to open and draw, and "
+        cid="PF-15", category="System", status="Warn", title=title,
+        result="The power plan is \"%s\" (%s), which can slow the processor "
+               "down to save power." % (name or "unnamed", kind),
+        observed=observed, expected=expected,
+        impact="A slowed processor makes Pro slower to open and draw, and "
                "gives a save longer to time out.",
-        fix="" if high else
-            "Switch to the High performance power plan in Control Panel > "
+        fix="Switch to the High performance power plan in Control Panel > "
             "Power Options. If that plan is hidden by your organisation, ask "
             "IT to raise the minimum processor state instead. It is a "
             "machine-wide setting, so prostall does not change it.")
 
 
-def decide_roaming(roaming_configured, esri_bytes, esri_files):
-    """PF-26. A roaming profile carrying the ESRI settings folder.
+def _overlay_guid(value):
+    """A stored power-mode value as a bare lowercase GUID, or None when unset.
 
-    Copied down at logon and up at logoff, which adds to both the logon time
-    and the first-launch delay, and is one of the quieter reasons a machine is
-    slow only in the morning.
+    Missing and all-zero both mean the default mode, which is not an error:
+    a desktop or a Server SKU may have no overlay values at all.
+    """
+    text = ("%s" % (value or "")).strip().strip("{}").lower()
+    if not text.strip("0-"):
+        return None
+    return text
+
+
+def decide_power_efficiency(status, ac_overlay, dc_overlay, throttling_off,
+                            procs):
+    """PF-45. Efficiency mode, battery saver and the power mode slider.
+
+    PF-15 reads the plan only. Windows 11 also throttles a program through the
+    power mode overlay, battery saver and per-process EcoQoS (Efficiency mode
+    in Task Manager), whatever the plan is.
+
+    status: (ACLineStatus, SystemStatusFlag) or None. ac_overlay and
+    dc_overlay: the stored power-mode GUIDs, or None. throttling_off: the
+    PowerThrottlingOff value, observed and not graded. procs: None when the
+    process list could not be read, else [(pid, priority_class, ecoqos)] for
+    ArcGISPro.exe in this session, with priority_class None for a process
+    whose state was not read. The priority class decides: reading the EcoQoS
+    bit is documented as unsupported, so a failed read says nothing.
+    """
+    title = "Efficiency mode, battery saver and power mode"
+    warns = []
+    infos = []
+    seen = []
+    ac = flag = None
+    if status is not None:
+        ac, flag = status
+        if ac == 0:
+            seen.append("Mains power: no, running on battery")
+            infos.append("The computer is running on battery, where Windows "
+                         "slows the processor to save power.")
+        elif ac == 1:
+            seen.append("Mains power: yes")
+        else:
+            seen.append("Mains power: Windows cannot tell (ACLineStatus %s)"
+                        % ac)
+            infos.append("Windows cannot say whether the computer is on "
+                         "mains power.")
+        seen.append("Battery saver: %s" % ("on" if flag == 1 else "off"))
+        if flag == 1:
+            warns.append("Battery saver is on, so Windows limits the "
+                         "processor and background work.")
+        stored = dc_overlay if ac == 0 else ac_overlay
+        which = "battery" if ac == 0 else "mains"
+        guid = _overlay_guid(stored)
+        seen.append("Power mode (%s value, an undocumented registry name): %s"
+                    % (which, guid or "not set, so Better Performance"))
+        if guid == OVERLAY_BETTER_BATTERY:
+            infos.append("The power mode is set to Better Battery (Best power "
+                         "efficiency), which favours battery life over speed.")
+        if ac not in (0, 1):
+            seen.append("The mains value was used because the power source "
+                        "is unknown")
+    if throttling_off is not None:
+        seen.append("PowerThrottlingOff = %s (observed only: whether it also "
+                    "overrides Efficiency mode on one program is UNCONFIRMED)"
+                    % throttling_off)
+    in_session = procs or []
+    unread = [p for p in in_session if p[1] is None and p[2] is None]
+    for pid, priority, ecoqos in in_session:
+        if priority is None and ecoqos is None:
+            seen.append("ArcGISPro.exe PID %s: state not read (access "
+                        "denied or the process ended)" % pid)
+            continue
+        label = ("priority 0x%X" % priority) if priority is not None else \
+            "priority not read"
+        seen.append("ArcGISPro.exe PID %s: %s, EcoQoS %s"
+                    % (pid, label,
+                       "unknown" if ecoqos is None else
+                       ("on" if ecoqos else "off")))
+        if priority == IDLE_PRIORITY_CLASS or ecoqos is True:
+            warns.append("ArcGISPro.exe (PID %s) is in Efficiency mode, so "
+                         "Windows gives it less processor time." % pid)
+        elif priority == BELOW_NORMAL_PRIORITY_CLASS:
+            infos.append("ArcGISPro.exe (PID %s) runs at below-normal "
+                         "priority." % pid)
+    if procs is None:
+        process_note = ("Pro process state not measured: the process list "
+                        "could not be listed")
+    elif not procs:
+        process_note = ("Pro process state not measured: ArcGISPro.exe is "
+                        "not running in this session")
+    else:
+        process_note = None
+    if process_note:
+        seen.append(process_note)
+    gap = procs is None or bool(unread)
+    measured = status is not None and not gap
+    if warns:
+        outcome, result = "Warn", " ".join(warns)
+    elif status is None:
+        outcome = "Info"
+        result = ("Could not check: the power state could not be read on "
+                  "this platform.")
+    elif gap:
+        outcome = "Info"
+        result = ("Could not check Pro's own state: %s."
+                  % ("the process list could not be listed" if procs is None
+                     else "ArcGISPro.exe could not be opened"))
+    elif infos:
+        outcome, result = "Info", " ".join(infos)
+    else:
+        outcome = "Pass"
+        result = ("Battery saver, the power mode and the power source are not slowing Pro down.%s"
+                  % ((" " + process_note[0].upper() + process_note[1:] + ".")
+                     if process_note else ""))
+    return dict(
+        cid="PF-45", category="System", status=outcome, title=title,
+        measured=outcome == "Warn" or measured, result=result,
+        observed=seen or "No power state was read, so no verdict is given.",
+        expected="Mains power, Battery saver off, a power mode other than "
+                 "Better Battery, and Pro not in Efficiency mode.",
+        impact="" if outcome == "Pass" else
+               "An Esri Community idea reports that Windows 11 Efficiency "
+               "mode degrades Pro performance. Battery saver and the power "
+               "mode slow the processor the same way, whatever the power "
+               "plan is.",
+        fix="" if outcome == "Pass" else
+            "In Task Manager > Processes, right-click ArcGIS Pro and turn "
+            "off Efficiency mode. For Battery saver and the power mode, use "
+            "Settings > System > Power & battery. prostall does not change "
+            "them.")
+
+
+def decide_platform(build, installation_type, pro_release, cpu):
+    """PF-46. Windows, processor and architecture against Pro's requirements.
+
+    build: Windows build number or None. installation_type: Client, Server,
+    Server Core, Nano Server, or None. pro_release: the installed Pro release
+    or None. cpu: dict with logical, physical, avx, avx2 and native (each None
+    when not read), or None. The OS list applies only from Pro 3.8, because
+    that is the page that was read. Every check below is a number or an enum
+    name, never Windows text.
+    """
+    title = "Windows, processor and architecture"
+    cpu = cpu or {}
+    logical = cpu.get("logical")
+    physical = cpu.get("physical")
+    native = cpu.get("native")
+    trust_avx = build is not None and build >= MIN_AVX_BUILD
+    avx = cpu.get("avx") if trust_avx else None
+    avx2 = cpu.get("avx2") if trust_avx else None
+    release = major_minor(pro_release)
+    pro_tuple = tuple([int(n) for n in release.split(".")]) if release else None
+    warns = []
+    infos = []
+    seen = ["Windows build = %s" % (build if build is not None else "<not read>"),
+            "InstallationType = %s" % (installation_type or "<not read>"),
+            "Pro release = %s" % (release or "<unknown>"),
+            "Logical processors = %s"
+            % (logical if logical is not None else "<not read>"),
+            "Physical cores = %s"
+            % (physical if physical is not None else "<not read>"),
+            "AVX = %s, AVX2 = %s"
+            % tuple([("<not read>" if v is None else ("yes" if v else "no"))
+                     for v in (avx, avx2)]),
+            "Native architecture = %s"
+            % (("0x%X" % native) if native is not None else "<not read>")]
+    os_listed = pro_tuple is not None and pro_tuple >= PRO_OS_RELEASE
+    if os_listed and build is not None:
+        if installation_type == "Client" and build < MIN_CLIENT_BUILD:
+            warns.append("Windows build %s is Windows 10, which Pro %s does "
+                         "not list. Pro needs Windows 11." % (build, release))
+        elif installation_type != "Client" and build < MIN_SERVER_BUILD:
+            warns.append("Windows build %s is older than Windows Server 2019, "
+                         "which Pro %s needs." % (build, release))
+    if installation_type in ("Server Core", "Nano Server"):
+        warns.append("This is %s. Pro needs Windows Server with Desktop "
+                     "Experience." % installation_type)
+    if native == MACHINE_ARM64:
+        warns.append("This processor is ARM64. Pro is built for x64 only.")
+    if logical is not None and logical < MIN_LOGICAL_CPUS:
+        warns.append("Only %d logical processor(s), below the %d derived from "
+                     "Esri's minimum of 2 cores with SMT."
+                     % (logical, MIN_LOGICAL_CPUS))
+    if avx is False:
+        warns.append("The processor reports no AVX, which some geoprocessing "
+                     "tools need. Hypervisors can mask AVX from a virtual "
+                     "machine.")
+    if physical is not None and physical < MIN_PHYSICAL_CORES:
+        infos.append("%d physical core(s); Esri recommends %d or more."
+                     % (physical, MIN_PHYSICAL_CORES))
+    if avx2 is False:
+        infos.append("The processor reports no AVX2, which tool suggestions "
+                     "and semantic search need.")
+    gaps = [name for name, value in (("the Windows build", build),
+                                     ("the logical processor count", logical),
+                                     ("the architecture", native),
+                                     ("AVX", avx), ("AVX2", avx2))
+            if value is None]
+    if warns:
+        outcome, result = "Warn", " ".join(warns)
+    elif gaps:
+        outcome = "Info"
+        result = ("Could not check %s, so no verdict is given."
+                  % ", ".join(gaps))
+        if infos:
+            result += " " + " ".join(infos)
+    elif infos:
+        outcome, result = "Info", " ".join(infos)
+    else:
+        outcome = "Pass"
+        arch = ("an x64 processor"
+                if native == MACHINE_AMD64 else "this architecture")
+        if os_listed:
+            result = ("Windows build %s, %d logical processors and %s meet "
+                      "the published requirements." % (build, logical, arch))
+        else:
+            result = ("%d logical processors and %s meet the published "
+                      "requirements. The Windows build was not checked "
+                      "against the Windows list, because %s."
+                      % (logical, arch,
+                         "the Pro release is unknown" if pro_tuple is None
+                         else "that list was read for Pro %d.%d and later"
+                         % PRO_OS_RELEASE))
+            seen.append("The Windows list was not applied.")
+    return dict(
+        cid="PF-46", category="Hardware", status=outcome, title=title,
+        measured=outcome == "Warn" or not gaps, result=result, observed=seen,
+        expected="Windows 11 or Windows Server 2019 and later with Desktop "
+                 "Experience, an x64 processor with AVX and AVX2, at least "
+                 "%d logical processors and %d or more physical cores."
+                 % (MIN_LOGICAL_CPUS, MIN_PHYSICAL_CORES),
+        impact="" if outcome == "Pass" else
+               "Pro is built and tested for this platform. On anything else "
+               "it can be slow, unsupported, or missing tools.",
+        fix="" if outcome == "Pass" else
+            "Compare with Esri's ArcGIS Pro system requirements page. A "
+            "change to the operating system or the hardware is a decision "
+            "for IT, so prostall does not touch it.")
+
+
+def decide_roaming(roaming_configured, esri_bytes, esri_files,
+                   redirected=(), fslogix=False, citrix=False):
+    """PF-26. Pro's settings folder kept on a profile that lives off this disk.
+
+    A roaming profile is copied down at logon and up at logoff, which adds to
+    both the logon time and the first-launch delay. A redirected AppData folder
+    (redirected is a list of "source = path" lines) puts every settings write
+    on the network. Both are Warn, and a Warn beats the Info for a profile
+    container (FSLogix, Citrix), because a container is only a place to look.
     """
     title = "Roaming profile"
-    if roaming_configured is None:
+    esri_line = ("Roaming ESRI folder = %s in %d files"
+                 % (format_bytes(esri_bytes), esri_files))
+    container = []
+    if fslogix:
+        container.append("FSLogix profile container attached = True")
+    if citrix:
+        container.append("Citrix Profile Management policy present = True")
+    if roaming_configured is None and not redirected:
         return dict(
             cid="PF-26", category="System", status="Info", measured=False,
             title=title,
             result="Could not check whether this account uses a roaming "
                    "profile.",
             observed=["The roaming profile state could not be read.",
-                      "Roaming ESRI folder = %s in %d files"
-                      % (format_bytes(esri_bytes), esri_files)],
+                      esri_line] + container,
             expected="The roaming ESRI folder excluded from the roaming "
                      "profile, or a local profile.",
             fix="Ask IT whether this account uses a roaming profile.")
+    expected = ("The roaming ESRI folder excluded from the roaming profile, "
+                "or a local profile, and AppData on the local disk.")
+    if roaming_configured or redirected:
+        parts = []
+        if roaming_configured:
+            parts.append("This account uses a roaming profile, and it copies "
+                         "Pro's settings folder (%s) at every sign-in and "
+                         "sign-out." % format_bytes(esri_bytes))
+        if redirected:
+            parts.append("AppData is on a network path (%s), so Pro reads "
+                         "and writes its settings over the network."
+                         % ", ".join([r.split(" = ")[0] for r in redirected]))
+        return dict(
+            cid="PF-26", category="System", status="Warn", title=title,
+            result=" ".join(parts),
+            observed=["RoamingConfigured = %s"
+                      % ("unknown" if roaming_configured is None
+                         else roaming_configured)]
+                     + list(redirected) + [esri_line] + container,
+            expected=expected,
+            impact="Sign-in and the first Pro start of the day are slower, "
+                   "because the folder is copied down from the server first."
+                   if roaming_configured else
+                   "Pro's settings, history and favorites are read and "
+                   "written over the network, so a slow share slows every "
+                   "start and save.",
+            fix="Ask IT to exclude the ESRI folders (in AppData\\Roaming and "
+                "AppData\\Local) from the roaming profile and from folder "
+                "redirection, so they stay on the local disk.")
+    if container:
+        return dict(
+            cid="PF-26", category="System", status="Info", title=title,
+            result=" ".join(
+                (["FSLogix has attached a profile container for this "
+                  "account (profile container stored over SMB)."]
+                 if fslogix else [])
+                + (["A Citrix Profile Management policy is set, so profile "
+                    "sync may be in use."] if citrix else [])),
+            observed=["RoamingConfigured = False", esri_line] + container,
+            expected=expected,
+            impact="If the profile store is slow, Pro's settings and the "
+                   "sign-in that loads them are slower too.",
+            fix="Ask IT whether the ESRI folders are excluded from the "
+                "profile container or sync. prostall does not change it.")
     return dict(
-        cid="PF-26", category="System",
-        status="Warn" if roaming_configured else "Pass",
-        title=title,
-        result=("This account uses a roaming profile, and it copies Pro's "
-                "settings folder (%s) at every sign-in and sign-out."
-                % format_bytes(esri_bytes) if roaming_configured else
-                "This account does not use a roaming profile."),
-        observed=["RoamingConfigured = %s" % roaming_configured,
-                  "Roaming ESRI folder = %s in %d files"
-                  % (format_bytes(esri_bytes), esri_files)],
-        expected="The roaming ESRI folder excluded from the roaming profile, "
-                 "or a local profile.",
-        impact="" if not roaming_configured else
-               "Sign-in and the first Pro start of the day are slower, "
-               "because the folder is copied down from the server first.",
-        fix="" if not roaming_configured else
-            "Ask IT to exclude the ESRI folders (in AppData\\Roaming and "
-            "AppData\\Local) from the roaming profile.")
+        cid="PF-26", category="System", status="Pass", title=title,
+        result="This account does not use a roaming profile, and AppData is "
+               "on the local disk.",
+        observed=["RoamingConfigured = False",
+                  "AppData redirected to a network path = False", esri_line],
+        expected=expected)
 
 
 def decide_symbology(settings, admin=None, admin_state="absent",
@@ -5737,9 +6277,48 @@ def decide_nic(adapters, error):
         expected="Disabled or unsupported on every adapter that is up.")
 
 
-# The timeline row text that marks an SMB client event. decide_events tells
-# these rows from a Pro hang or a dirty shutdown by this prefix.
+# The timeline row text that marks each kind of event. decide_events tells
+# an SMB event, a GPU reset, a low-memory event and a disk error from a Pro
+# hang or a dirty shutdown by these prefixes, and counts each kind itself.
 SMB_EVENT_PREFIX = "SMB client connectivity event"
+SMB_EVENT_LOG = "Microsoft-Windows-SMBClient/Connectivity"
+SMB_NEEDS_ADMIN = "SMB connectivity events need an elevated run"
+GPU_EVENT_PREFIX = "Display driver stopped responding"
+LOW_VM_EVENT_PREFIX = "Windows ran low on virtual memory"
+DISK_EVENT_PREFIX = "Disk or file system error"
+
+# Providers and ids for the system-level events. Event ids repeat across
+# providers, so every one is matched on both.
+LOW_VM_PROVIDER = "Microsoft-Windows-Resource-Exhaustion-Detector"
+LOW_VM_EVENT_ID = 2004
+DISK_EVENT_IDS = (7, 51, 153)
+# Which provider writes Ntfs 98 is UNCONFIRMED, so both names are accepted.
+NTFS_PROVIDERS = ("Ntfs", "Microsoft-Windows-Ntfs")
+# Event 129 names the storage driver that timed out. The driver list is
+# UNCONFIRMED, and the names are listed in full: wevtutil rejects the XPath
+# function starts-with ("This operator is unsupported by this
+# implementation of the filter"), so a prefix cannot be asked for. Hyper-V
+# also writes a 129, so the provider is always part of the match.
+STORAGE_PROVIDERS = ("storahci", "stornvme", "storport", "iaStorA",
+                     "iaStorAC", "iaStorAVC")
+# Levels 1, 2 and 3 are critical, error and warning. Ntfs 98 is usually
+# level 4, "volume is healthy", and must not count.
+PROBLEM_LEVELS = (1, 2, 3)
+
+# .NET Runtime 1026 holds every field in one unnamed block, whose first line
+# names the program. The label in front of it may be localized, so the match
+# is on the program name alone.
+PRO_EXE_PATTERN = re.compile(r"(?<![\w.-])arcgispro\.exe\b", re.I)
+# Resource-Exhaustion-Detector 2004 lists the biggest memory users as Data
+# fields. The exact casing of the name is UNCONFIRMED.
+PROCESS_NAME_PATTERN = re.compile(r"^Process_\d+_Name$", re.I)
+
+
+def low_vm_processes(event):
+    """The process names an event 2004 lists, as bare file names."""
+    return [ntpath.basename(value or "")
+            for name, value in event.get("named", {}).items()
+            if PROCESS_NAME_PATTERN.match(name)]
 
 
 def classify_event(log, event):
@@ -5752,6 +6331,12 @@ def classify_event(log, event):
     provider = event["provider"]
     eid = event["id"]
     if log == "Application":
+        if provider == ".NET Runtime" and eid == 1026:
+            if [d for d in event["data"]
+                    if PRO_EXE_PATTERN.search((d or "").strip().split("\n")[0])]:
+                return ("ArcGIS Pro crashed on an unhandled .NET exception "
+                        "(.NET Runtime 1026)")
+            return None
         if not [d for d in event["data"]
                 if ntpath.basename(d or "").lower() == "arcgispro.exe"]:
             return None
@@ -5765,6 +6350,23 @@ def classify_event(log, event):
             return "Windows restarted without a clean shutdown (Kernel-Power 41)"
         if provider == "EventLog" and eid == 6008:
             return "the previous shutdown was unexpected (EventLog 6008)"
+        if provider == "Display" and eid == 4101:
+            return "%s and was reset (Display 4101)" % GPU_EVENT_PREFIX
+        if provider == LOW_VM_PROVIDER and eid == LOW_VM_EVENT_ID:
+            named = ""
+            if [n for n in low_vm_processes(event)
+                    if n.lower() == "arcgispro.exe"]:
+                named = "; ArcGISPro.exe was one of the processes it listed"
+            return ("%s (Resource-Exhaustion-Detector 2004)%s"
+                    % (LOW_VM_EVENT_PREFIX, named))
+        if provider == "disk" and eid in DISK_EVENT_IDS:
+            return "%s (disk %d)" % (DISK_EVENT_PREFIX, eid)
+        if provider in NTFS_PROVIDERS and (
+                eid == 55 or (eid == 98 and event["level"] in PROBLEM_LEVELS)):
+            return "%s (Ntfs %d)" % (DISK_EVENT_PREFIX, eid)
+        if eid == 129 and provider in STORAGE_PROVIDERS:
+            return ("%s (%s 129, the storage driver reset the device)"
+                    % (DISK_EVENT_PREFIX, provider))
         return None
     if event["level"] in (1, 2, 3):
         return ("%s %d, level %d, uninterpreted"
@@ -5804,18 +6406,61 @@ def parse_events(text):
             "level": level,
             "when": when[:19].replace("T", " "),
             "data": [d.text or "" for d in node.iter(EVENT_NS + "Data")],
+            "named": dict([(d.get("Name"), d.text or "")
+                           for d in node.iter(EVENT_NS + "Data")
+                           if d.get("Name")]),
         })
     return out
 
 
-def decide_events(rows, unreadable, queried, capped):
+def event_kind(what):
+    """Which kind of timeline row this is: smb, gpu, lowvm, disk or pro."""
+    for kind, prefix in (("smb", SMB_EVENT_PREFIX), ("gpu", GPU_EVENT_PREFIX),
+                         ("lowvm", LOW_VM_EVENT_PREFIX),
+                         ("disk", DISK_EVENT_PREFIX)):
+        if what.startswith(prefix):
+            return kind
+    return "pro"
+
+
+# Per kind of serious event: how it is counted in the result, what it means,
+# and what to do. A Pro hang or a dirty shutdown is "pro".
+EVENT_KIND_TEXT = (
+    ("pro", "%d Pro crash, freeze or unexpected shutdown event(s)",
+     "These times show when a Pro session ended without saving. A freeze "
+     "closed from Task Manager leaves no crash file (DL-09), but it does "
+     "leave one of these events.",
+     "Compare the times listed under DL-13 with when the editor lost work, "
+     "and include them in any support case."),
+    ("gpu", "%d display driver reset(s)",
+     "Windows reset the graphics driver after it stopped answering, which "
+     "can blank or close a map in the middle of drawing.",
+     "Install the graphics driver from the card maker's website, not the "
+     "older one Windows Update offers."),
+    ("lowvm", "%d low virtual memory event(s) (past, not current)",
+     "Windows ran out of memory it could promise to programs. Large "
+     "geoprocessing is the first thing to fail then, even with free RAM.",
+     "Close other large programs while a big job runs, and let Windows "
+     "manage the page file (PF-12 shows the commit limit)."),
+    ("disk", "%d disk or file system error event(s)",
+     "Windows could not read or write a disk reliably. Files saved around "
+     "those times can be damaged, and a project on that drive is at risk.",
+     "Back up the project now, then ask IT to check the drive's health. The "
+     "event text in Event Viewer names the drive."),
+)
+
+
+def decide_events(rows, unreadable, queried, capped, needs_admin=()):
     """DL-13. The wall-clock record of hangs, crashes and dirty shutdowns.
 
-    rows: (when, what). unreadable: (log, reason). capped: logs that hit the
-    event cap. No event is never Pass: a hang the editor waits out leaves no
-    event at all, so an empty window is absence of evidence. The Application
-    log holds the Pro crash and hang events, so an empty timeline with that log
-    unread is not measured.
+    rows: (when, what). unreadable: (log, reason). queried: the logs that were
+    asked, which excludes needs_admin. capped: logs that hit the event cap.
+    needs_admin: logs left unread because the run is not elevated; they are
+    a note, not a fault, and never count as unreadable. No event is never
+    Pass: a hang the editor waits out leaves no event at all, so an empty
+    window is absence of evidence. The Application log holds the Pro crash
+    and hang events, so an empty timeline with that log unread is not
+    measured.
     """
     title = "Crashes and freezes in the Windows event log"
     lines = ["Window: the last %d days, newest first, times in UTC."
@@ -5825,7 +6470,8 @@ def decide_events(rows, unreadable, queried, capped):
     for log in capped:
         lines.append("%s: capped at %d events, so older ones are not shown"
                      % (log, EVENT_MAX))
-    serious = [r for r in rows if not r[1].startswith(SMB_EVENT_PREFIX)]
+    lines.extend(needs_admin)
+    serious = [r for r in rows if event_kind(r[1]) != "smb"]
     if rows:
         ordered = sorted(rows, reverse=True)
         lines.extend(["%s  %s" % pair for pair in ordered[:40]])
@@ -5837,24 +6483,29 @@ def decide_events(rows, unreadable, queried, capped):
                   "the editor waits out leaves no event, and the incident may "
                   "be older than the window.")
     if serious:
+        kinds = [event_kind(r[1]) for r in serious]
+        found = [entry for entry in EVENT_KIND_TEXT if entry[0] in kinds]
         return dict(
             cid="DL-13", category="System", dataloss=True, status="Warn",
             title=title,
-            result="The event log records %d Pro crash, freeze or unexpected "
-                   "shutdown event(s) in the last %d days."
-                   % (len(serious), EVENT_WINDOW_DAYS),
+            result="The event log records %s in the last %d days."
+                   % (", ".join([entry[1] % kinds.count(entry[0])
+                                 for entry in found]), EVENT_WINDOW_DAYS),
             observed=lines,
-            expected="No ArcGIS Pro crash or hang, and no unexpected shutdown, "
-                     "during editing hours.",
-            impact="These times show when a Pro session ended without "
-                   "saving. A freeze closed from Task Manager leaves no crash "
-                   "file (DL-09), but it does leave one of these events.",
-            fix="Compare the times listed under DL-13 with when the editor "
-                "lost work, and include them in any support case.",
+            expected="No ArcGIS Pro crash or hang, no unexpected shutdown, no "
+                     "display driver reset, no low virtual memory event and "
+                     "no disk error.",
+            impact=" ".join([entry[2] for entry in found]),
+            fix=" ".join([entry[3] for entry in found]),
             detail="Sources: Application (Application Error 1000, Application "
-                   "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
-                   "41, EventLog 6008); SMB client connectivity warnings and "
-                   "errors, ids printed uninterpreted.")
+                   "Hang 1002, .NET Runtime 1026, all naming ArcGISPro.exe); "
+                   "System (Kernel-Power 41, EventLog 6008, Display 4101, "
+                   "Resource-Exhaustion-Detector 2004, disk 7, 51 and 153, "
+                   "Ntfs 55 and 98, storage driver 129); SMB client "
+                   "connectivity warnings and errors, ids printed "
+                   "uninterpreted. Disk events are not tied to a drive here, "
+                   "because the drive is in message text that Windows "
+                   "translates.")
     if len(unreadable) == queried:
         return dict(
             cid="DL-13", category="System", dataloss=True, status="Info",
@@ -6064,8 +6715,9 @@ def defender_expand(entry, system_env):
     return re.sub(r"%([A-Za-z_()0-9]+)%", replace, entry or "")
 
 
-def decide_defender(prefs, error, base_paths, pro_exe, system_env):
-    """PF-17. Is Defender scanning the folders Pro reads and writes most?
+def _decide_exclusions(prefs, error, base_paths, pro_exe, system_env):
+    """PF-17, the exclusion verdict. Is Defender scanning the folders Pro
+    reads and writes most? Only meaningful while Defender is the scanner.
 
     prefs: the Get-MpPreference fields, or None. The sentinel text an
     unprivileged read gets in place of each list is recognised as unreadable,
@@ -6088,18 +6740,26 @@ def decide_defender(prefs, error, base_paths, pro_exe, system_env):
     procs = [p for p in as_list(prefs.get("ExclusionProcess")) if p]
     lines = ["DisableRealtimeMonitoring = %s"
              % prefs.get("DisableRealtimeMonitoring")]
+    if prefs.get("HideExclusionsFromLocalUsers") is not None:
+        # Observed only. Older platforms do not report it, and its
+        # documentation is UNCONFIRMED, so it decides nothing.
+        lines.append("HideExclusionsFromLocalUsers = %s"
+                     % prefs.get("HideExclusionsFromLocalUsers"))
     baseline = (["path     %s" % p for p in base_paths]
                 + ["process  %s" % pro_exe])
-    if [p for p in paths + procs if DEFENDER_SENTINEL.search("%s" % p)]:
+    shown = [p for p in paths + procs if DEFENDER_SENTINEL.search("%s" % p)]
+    shown += [p for p in paths if p not in shown
+              and not DEFENDER_PATH_SHAPE.match("%s" % p)]
+    if shown:
         return dict(
             cid="PF-17", category="Security", status="Info", measured=False,
             title=title,
             result="Could not check: Defender only shows its exclusions to "
                    "an administrator.",
-            observed=lines + ["Defender put \"N/A: Must be an administrator "
-                              "to view exclusions\" where each list should "
+            observed=lines + ["Defender put \"%s\" where each list should "
                               "be, so what is excluded could not be "
-                              "determined. Baseline that would be checked:"]
+                              "determined. Baseline that would be checked:"
+                              % shown[0][:120]]
                      + ["  " + b for b in baseline],
             expected="A read that returns the real lists.",
             impact="This does not mean the exclusions are missing.",
@@ -6169,6 +6829,574 @@ def decide_defender(prefs, error, base_paths, pro_exe, system_env):
             "variables as the system account, so %APPDATA% does not point at "
             "the editor's folder. Exclusions are a security decision, so "
             "prostall does not change them.")
+
+
+# The part of PF-17 that decides whether Defender is the scanner at all. The
+# exclusion verdict above is graded only when it is.
+
+# 0x800106ba is the HRESULT Get-MpComputerStatus throws when the Defender
+# service is not running, which is what a client with another antivirus gets.
+# Only this code and CommandNotFound are read as "not running" and "not
+# installed". Any other failure is an unread mode, never a verdict.
+DEFENDER_NOT_RUNNING_CODE = "0x800106ba"
+SECURITY_CENTER_NO_NAMESPACE = "0x8004100e"
+
+
+def defender_mode(prefs):
+    """(class, raw mode text) of how Defender says it is running.
+
+    Classes: legacy (the status was never asked for), normal, passive (also
+    SxS passive and EDR block), not_running, not_installed, unrecognized (a
+    string this tool does not know) and unknown (empty, or a read that threw
+    something else). The match is on the AMRunningMode enum text, which
+    Windows does not localise. The strings "SxS Passive Mode" and "Not
+    running" are UNCONFIRMED: no Microsoft page fetched lists them.
+    """
+    errors = prefs.get("Errors")
+    if not isinstance(errors, dict):
+        return "legacy", ""
+    raw = prefs.get("AMRunningMode")
+    raw = raw.strip() if isinstance(raw, str) else ""
+    fault = ("%s" % (errors.get("status") or "")).lower()
+    if fault:
+        # The error id is read, never the message: the message is localised.
+        if "commandnotfound" in fault:
+            return "not_installed", raw
+        if DEFENDER_NOT_RUNNING_CODE in fault:
+            return "not_running", raw
+        return "unknown", raw
+    low = raw.lower()
+    if "passive" in low or "edr block" in low:
+        return "passive", raw
+    if "not running" in low:
+        return "not_running", raw
+    if "normal" in low:
+        return "normal", raw
+    return ("unrecognized" if low else "unknown"), raw
+
+
+def describe_products(raw, path_exists):
+    """The Security Center products as dicts, from the decoded productState.
+
+    The state is read from the two masks that were checked on a real machine:
+    0xF000 says on (0x1000), snoozed (0x2000), expired (0x3000) or off (0),
+    and 0xF0 says whether the signatures are current. The middle-byte rule
+    some guides give reads "Windows Defender" 397568 (0x061100) as off. The
+    bit layout is community knowledge, UNCONFIRMED by any Microsoft page.
+    A single product arrives as a bare object, so the list is normalised.
+    path_exists(path) answers for a file path only: an empty path, or a URI
+    such as windowsdefender://, is never stale.
+    """
+    out = []
+    for item in as_list(raw):
+        if not isinstance(item, dict):
+            continue
+        state = item.get("productState")
+        word, current = "unknown", None
+        if isinstance(state, int) and not isinstance(state, bool):
+            word = {0x1000: "on", 0x2000: "snoozed", 0x3000: "expired",
+                    0: "off"}.get(state & 0xF000, "unknown")
+            current = (state & 0xF0) == 0
+        path = ("%s" % (item.get("pathToSignedProductExe") or "")
+                ).strip().strip('"')
+        out.append({
+            "name": "%s" % (item.get("displayName") or "unnamed product"),
+            "state": word, "current": current,
+            "stale": bool(path) and "://" not in path
+                     and not path_exists(path),
+            "defender": path.lower().startswith("windowsdefender:")})
+    return out
+
+
+def _product_line(product):
+    state = product["state"]
+    if state in ("on", "off"):
+        word = state
+    elif state == "unknown":
+        word = "state not decoded"
+    else:
+        word = "not on (%s)" % state
+    text = "%s: %s" % (product["name"], word)
+    if state == "on" and product["current"] is not None:
+        text += (", signatures current" if product["current"]
+                 else ", signatures out of date")
+    if product["stale"]:
+        text += ", its program file is missing (a leftover entry)"
+    return text
+
+
+def _center_lines(prefs, products):
+    """Observed lines for the Security Center list, as read."""
+    fault = ("%s" % ((prefs.get("Errors") or {}).get("products") or "")).lower()
+    if fault:
+        if SECURITY_CENTER_NO_NAMESPACE in fault:
+            return ["Windows Security Center product list: not applicable "
+                    "here (the namespace is absent, as on Windows Server)."]
+        return ["Windows Security Center product list: not available (%s)."
+                % fault]
+    if not products:
+        return ["Windows Security Center product list: no product reported."]
+    return ["Windows Security Center lists: " + "; ".join(
+        [_product_line(p) for p in products])]
+
+
+def _defender_inactive(prefs, mode, raw, products):
+    """PF-17 when Defender is not the scanner. Never Warn, never Fail."""
+    title = "Antivirus exclusions (Microsoft Defender)"
+    others = [p for p in products if p["state"] == "on" and not p["defender"]]
+    active = others or [p for p in products if p["state"] == "on"]
+    names = ", ".join([p["name"] for p in active])
+    shown = ("<Defender is not installed>" if mode == "not_installed"
+             else raw or "<none reported>")
+    lines = ["Defender running mode: %s" % shown]
+    if prefs.get("DisableRealtimeMonitoring") is not None:
+        lines.append("DisableRealtimeMonitoring = %s"
+                     % prefs.get("DisableRealtimeMonitoring"))
+    lines.extend(_center_lines(prefs, products))
+    if mode == "passive":
+        result = ("Defender is in passive mode, so its exclusions decide "
+                  "nothing. %s Its exclusions cannot be read from here."
+                  % ("%s is the product Security Center shows as on."
+                     % names if names else
+                     "Security Center names no product that is on."))
+        fix = ("Ask the security team which product scans files and whether "
+               "it excludes the Pro install folder and the editor's ESRI "
+               "folders. prostall reads Microsoft Defender's list only.")
+    else:
+        result = ("Defender is not the scanner here (it is %s). %s"
+                  % ("not installed" if mode == "not_installed" else
+                     "not running" if mode == "not_running" else
+                     "not reporting a running mode",
+                     "%s is shown as on." % names if names else
+                     "No other product is shown as on."))
+        fix = ("Ask the security team which antivirus product scans files "
+               "on this computer.")
+    return dict(
+        cid="PF-17", category="Security", status="Info",
+        measured=bool(others) or mode == "passive", title=title,
+        result=result, observed=lines,
+        expected="Defender exclusions matter only while Defender is the "
+                 "active scanner.",
+        fix=fix)
+
+
+def decide_defender(prefs, error, base_paths, pro_exe, system_env,
+                    products=None):
+    """PF-17. Is Defender scanning the folders Pro reads and writes most?
+
+    Grades the exclusions only while Defender is the active engine. In
+    passive, EDR block, not running or not installed it is Info and says
+    why. Whatever another antivirus product is installed beside a working
+    Defender is named, and never changes the exclusion verdict.
+
+    prefs: the one PowerShell read (see Env.defender_preferences), or None.
+    products: describe_products() output. prefs without an Errors key is a
+    read that never asked for the running mode: the exclusion verdict stands
+    and no mode is claimed.
+    """
+    products = products or []
+    if prefs is None:
+        return _decide_exclusions(prefs, error, base_paths, pro_exe,
+                                  system_env)
+    mode, raw = defender_mode(prefs)
+    if mode in ("passive", "not_running", "not_installed", "unknown"):
+        return _defender_inactive(prefs, mode, raw, products)
+    fault = (prefs.get("Errors") or {}).get("prefs")
+    rec = _decide_exclusions(None if fault else prefs, fault or error,
+                             base_paths, pro_exe, system_env)
+    notes = []
+    if mode == "normal":
+        notes.append("Defender running mode: %s" % raw)
+    if mode == "unrecognized":
+        notes.append("Defender reported the running mode %r, which this tool "
+                     "does not recognise, so the exclusions are graded as "
+                     "if Defender were the scanner." % raw)
+    if mode != "legacy":
+        notes.extend(_center_lines(prefs, products))
+    if prefs.get("DisableScanningNetworkFiles") is not None:
+        notes.append("DisableScanningNetworkFiles = %s (read only, not "
+                     "graded)" % prefs.get("DisableScanningNetworkFiles"))
+    if notes:
+        rec["observed"] = _join(rec["observed"]) + "\n" + "\n".join(notes)
+    return rec
+
+
+# ------------------------------------------------ DL-14, Controlled Folder Access
+
+CFA_MODES = {0: "off", 1: "block", 2: "audit",
+             3: "block disk modification only",
+             4: "audit disk modification only"}
+CFA_BLOCKED = 1123
+CFA_AUDITED = 1124
+CFA_NETWORK_NOTE = ("Microsoft notes that Controlled Folder Access can slow "
+                    "down network shares. That is background, not something "
+                    "this check measured, and no Esri document covers it.")
+
+
+def cfa_mode(value):
+    """The EnableControlledFolderAccess preference as an int, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def cfa_default_folders(profile, documents, public):
+    """The folders Controlled Folder Access protects without being told.
+
+    Documents is the real shell folder, because a redirected folder (Known
+    Folder Move) is protected where it now lives. The list the cmdlet offers
+    for this needs elevation, so it is built here instead.
+    """
+    out = [documents or ntpath.join(profile, "Documents")] if (
+        documents or profile) else []
+    if profile:
+        out.extend([ntpath.join(profile, n)
+                    for n in ("Favorites", "Music", "Pictures", "Videos")])
+    out.extend([ntpath.join(public, n)
+                for n in ("Documents", "Music", "Pictures", "Videos")])
+    return out
+
+
+def _field_key(name):
+    return re.sub(r"[^a-z]", "", (name or "").lower())
+
+
+def cfa_log(text, error, pro_dirs):
+    """The Pro rows of one Defender log reply, as a dict.
+
+    Events 1123 (blocked) and 1124 (audited) only. 1127 and 1128 are writes
+    to disk sectors and say nothing about a project save, so they are not
+    asked for. EventData is read by Data Name first. The positional fallback
+    (Path is the 7th value, Process Name the 8th) is UNCONFIRMED: no 1123
+    has been captured, so a row read that way is marked. The User field is
+    never read. A row is Pro's when its process is ArcGISPro.exe, or any exe
+    under the Pro install folder or a conda folder.
+    """
+    from xml.etree import ElementTree
+
+    out = {"error": error, "rows": [], "other": 0, "unparsed": 0,
+           "total": 0}
+    if error is not None:
+        return out
+    try:
+        root = ElementTree.fromstring(text or "")
+    except ElementTree.ParseError:
+        out["error"] = "the reply was not XML"
+        return out
+    for node in root.iter(EVENT_NS + "Event"):
+        system = node.find(EVENT_NS + "System")
+        if system is None:
+            continue
+        try:
+            eid = int(system.findtext(EVENT_NS + "EventID", "").strip())
+        except ValueError:
+            continue
+        if eid not in (CFA_BLOCKED, CFA_AUDITED):
+            continue
+        out["total"] += 1
+        created = system.find(EVENT_NS + "TimeCreated")
+        when = (created.get("SystemTime", "") if created is not None else "")
+        data = list(node.iter(EVENT_NS + "Data"))
+        named = dict([(_field_key(d.get("Name")), d.text or "")
+                      for d in data if d.get("Name")])
+        path, process = named.get("path"), named.get("processname")
+        positional = False
+        if (path is None or process is None) and len(data) >= 8:
+            path, process = data[6].text or "", data[7].text or ""
+            positional = True
+        leaf = ntpath.basename(process or "").lower()
+        if not leaf:
+            out["unparsed"] += 1
+        elif leaf == "arcgispro.exe" or (
+                leaf.endswith(".exe")
+                and [d for d in pro_dirs if _pattern_covers(d, process)]):
+            out["rows"].append({"id": eid, "when": when[:19].replace("T", " "),
+                                "path": path or "", "process": process,
+                                "positional": positional})
+        else:
+            out["other"] += 1
+    return out
+
+
+def _app_listed(entries, exe, expand):
+    """Is this program on the Controlled Folder Access allowed list?
+
+    Entries expand as the user, unlike a Defender exclusion, which expands
+    as LocalSystem. Apps trusted by reputation are on no list, so False here
+    means "not listed", never "blocked".
+    """
+    image = ntpath.basename(exe).lower()
+    for entry in entries:
+        shown = expand(entry)
+        if ("\\" not in shown and shown.lower() == image) or (
+                "\\" in shown and _pattern_covers(shown, exe,
+                                                  same_depth=True)):
+            return True
+    return False
+
+
+def decide_cfa(prefs, error, log, defaults, candidates, pro_exe, expand,
+               profile):
+    """DL-14. Could Controlled Folder Access stop Pro saving a project?
+
+    Fail only on a logged block of a Pro process under mode 1. A visible
+    allowed list that now names that program, or a row read by position,
+    caps it at Warn. Without a block, mode 1 warns only with "might".
+    """
+    title = "Controlled Folder Access blocking Pro writes"
+    note = CFA_NETWORK_NOTE
+
+    def rec(status, result, lines, measured=True, impact="", fix=""):
+        return dict(cid="DL-14", category="Security", dataloss=True,
+                    status=status, measured=measured, title=title,
+                    result=result, observed=lines,
+                    expected="Controlled Folder Access off, or ArcGISPro.exe "
+                             "allowed, so project saves are not blocked.",
+                    impact=impact, fix=fix, detail=note)
+
+    def unread(why, lines=()):
+        return rec("Info", "Could not check: %s" % why,
+                   list(lines) + [why],
+                   measured=False,
+                   fix="Open Windows Security, Virus and threat protection, "
+                       "Ransomware protection, and see whether Controlled "
+                       "folder access is on.")
+
+    if prefs is None:
+        return unread("the Defender settings could not be read (%s)."
+                      % error)
+    fault = (prefs.get("Errors") or {}).get("prefs")
+    if fault:
+        return unread("the Defender settings could not be read (%s)."
+                      % fault)
+    mode = cfa_mode(prefs.get("EnableControlledFolderAccess"))
+    if mode not in CFA_MODES:
+        return unread("the Controlled Folder Access setting held no mode "
+                      "this tool knows.")
+    engine, raw = defender_mode(prefs)
+    lines = ["Controlled Folder Access mode: %d (%s)" % (mode, CFA_MODES[mode]),
+             "Defender running mode: %s" % (raw or "<none reported>")]
+    if engine not in ("normal", "passive", "not_running", "not_installed"):
+        return unread("Defender did not report a running mode this tool "
+                      "recognises, so whether it enforces anything is "
+                      "unknown.", lines)
+    blocked = [r for r in log["rows"] if r["id"] == CFA_BLOCKED]
+    audited = [r for r in log["rows"] if r["id"] == CFA_AUDITED]
+
+    def rows_text(rows, verb):
+        return ["%s  %s  %s  wrote  %s" % (r["when"], verb,
+                                           scrub_profile(r["process"], profile),
+                                           scrub_profile(r["path"], profile))
+                for r in rows[:20]]
+
+    why = None
+    if engine != "normal":
+        why = ("Defender is %s, and it works only while Defender is the "
+               "active scanner."
+               % ("not installed" if engine == "not_installed" else
+                  "not running" if engine == "not_running" else
+                  "in passive or EDR block mode"))
+    elif (prefs.get("RealTimeProtectionEnabled") is False
+          or prefs.get("DisableRealtimeMonitoring") is True):
+        why = "Real-time protection is off, and it needs real-time protection."
+    elif mode == 0:
+        why = "It is set to off (mode 0)."
+    elif mode == 3:
+        why = ("It is set to block disk modification only: that covers "
+               "disk sectors only, and no folder.")
+    elif mode == 4:
+        why = ("It is set to audit disk modification only: that records "
+               "disk sector writes, never a file in a folder.")
+    if why:
+        if blocked:
+            lines.append("Earlier blocks of Pro in the log (nothing is "
+                         "enforced now):")
+            lines.extend(rows_text(blocked, "blocked"))
+        elif log["error"] is not None:
+            lines.append("The Defender log was not read, so earlier blocks "
+                         "are not listed.")
+        return rec("Pass", "Controlled Folder Access is not active. %s" % why,
+                   lines)
+
+    if log["error"] is not None:
+        return unread("the Defender log could not be read (%s)."
+                      % log["error"], lines)
+    if log["unparsed"]:
+        lines.append("%d block or audit event(s) carried no process name and "
+                     "were not matched to Pro." % log["unparsed"])
+    if log["total"] >= EVENT_MAX:
+        lines.append("The log answered %d events, the cap, so older ones are "
+                     "not shown." % EVENT_MAX)
+    allowed_raw = [p for p in as_list(
+        prefs.get("ControlledFolderAccessAllowedApplications")) if p]
+    hidden = (not allowed_raw
+              or bool([p for p in allowed_raw
+                       if DEFENDER_SENTINEL.search("%s" % p)]))
+    allowed = [] if hidden else allowed_raw
+    if hidden:
+        lines.append("Allowed apps: hidden. Windows shows that list to an "
+                     "administrator only, so whether Pro is on it is "
+                     "unknown. Apps trusted by reputation are on no list.")
+    else:
+        lines.append("Allowed apps: %d listed; ArcGISPro.exe %s"
+                     % (len(allowed), "is listed" if _app_listed(
+                         allowed, pro_exe, expand) else "is not listed"))
+
+    if mode == 2:
+        if blocked:
+            lines.append("Earlier blocks of Pro in the log (nothing is "
+                         "enforced now):")
+            lines.extend(rows_text(blocked, "blocked"))
+        if audited:
+            lines.append("Pro writes Controlled Folder Access would have "
+                         "blocked in block mode:")
+            lines.extend(rows_text(audited, "audited"))
+            return rec("Info",
+                       "Audit mode logged %d Pro write(s) that would be "
+                       "blocked if enforced." % len(audited), lines,
+                       impact="If this mode is switched to block, saves to "
+                              "those folders fail.",
+                       fix="Before block mode is switched on, ask the "
+                           "security team to allow ArcGISPro.exe.")
+        return rec("Pass", "Controlled Folder Access is only auditing, and "
+                           "logged no Pro write in the last %d days."
+                   % EVENT_WINDOW_DAYS, lines)
+
+    if blocked:
+        lines.append("Blocks of Pro in the last %d days:" % EVENT_WINDOW_DAYS)
+        lines.extend(rows_text(blocked, "blocked"))
+        open_rows = [r for r in blocked if hidden
+                     or not _app_listed(allowed, r["process"], expand)]
+        firm = [r for r in open_rows if not r["positional"]]
+        if not open_rows:
+            return rec("Warn", "Pro was blocked %d time(s), and the program "
+                               "is on the allowed list now. Restart Pro: an "
+                               "allowed app takes effect only after it "
+                               "restarts." % len(blocked), lines,
+                       fix="Restart ArcGIS Pro, then save a project again.")
+        if not firm:
+            lines.append("UNCONFIRMED layout: these rows were read by "
+                         "position, because the event carried no field names.")
+            return rec("Warn", "Controlled Folder Access may have blocked "
+                               "Pro %d time(s) (UNCONFIRMED layout)."
+                       % len(blocked), lines,
+                       fix="Open Event Viewer, Microsoft, Windows, Windows "
+                           "Defender, Operational, and look at event 1123.")
+        return rec("Fail", "Controlled Folder Access blocked ArcGIS Pro "
+                           "%d time(s) in the last %d days."
+                   % (len(blocked), EVENT_WINDOW_DAYS), lines,
+                   impact="A blocked write is a save that failed. The editor "
+                          "can lose the work and may see no clear error.",
+                   fix="Ask the security team to add ArcGISPro.exe, with its "
+                       "full path, to the allowed apps for Controlled "
+                       "folder access, then restart Pro. prostall does not "
+                       "change Defender settings.")
+
+    if not candidates:
+        return unread("no project folder is known to compare with the "
+                      "protected folders.", lines)
+    protected = list(defaults) + [expand(p) for p in as_list(
+        prefs.get("ControlledFolderAccessProtectedFolders"))
+        if p and not DEFENDER_SENTINEL.search("%s" % p)]
+    exposed = [c for c in candidates
+               if [f for f in protected if _pattern_covers(f, c)]]
+    lines.append("Projects under a protected folder: %s"
+                 % ("; ".join([scrub_profile(c, profile)
+                               for c in exposed[:5]]) or "none"))
+    if not exposed:
+        return rec("Pass", "No recent project or default project folder "
+                           "lies under a protected folder.", lines)
+    if not hidden and _app_listed(allowed, pro_exe, expand):
+        return rec("Pass", "Pro saves under a protected folder, and "
+                           "ArcGISPro.exe is on the allowed list.", lines)
+    return rec("Warn", "Controlled Folder Access might block Pro when it "
+                       "saves to a protected folder. No block is logged, "
+                       "but Pro is not shown as allowed.", lines,
+               impact="If Windows decides Pro is not trusted, saves to those "
+                      "folders fail. Reputation trust is on no list, so this "
+                      "may never happen.",
+               fix="Ask the security team whether ArcGISPro.exe is allowed "
+                   "for Controlled folder access. Watch Event Viewer for "
+                   "event 1123.")
+
+
+# ------------------------------------------------ PF-51, antivirus minifilters
+
+MINIFILTER_LOW = decimal.Decimal("320000")
+MINIFILTER_HIGH = decimal.Decimal("330000")
+SERVICES_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services"
+
+
+def altitude_in_range(value):
+    """The altitude text when it lies in 320000 up to 329999.x, else None.
+
+    The altitude is a string with a decimal point allowed ("385250.5"), so it
+    is read as a Decimal. A DWORD, bytes, an empty string, text that is not a
+    number and NaN are all ignored.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        altitude = decimal.Decimal(value.strip())
+        # NaN raises InvalidOperation here, and infinity is out of range.
+        if MINIFILTER_LOW <= altitude < MINIFILTER_HIGH:
+            return value.strip()
+    except (decimal.InvalidOperation, TypeError, ValueError):
+        pass
+    return None
+
+
+def decide_minifilters(services_seen, found):
+    """PF-51. How many filter drivers are registered as antivirus filters?
+
+    found: (service, group, [altitudes]) for each enabled service with an
+    instance in the range. Only Services\\<name>\\Instances is read: wcifs
+    keeps its instances under Parameters\\Instances at 189xxx, so no
+    antivirus filter hides there. Registered is not loaded, and loaded is not
+    scanning, so the words used are "registered in the range".
+    """
+    title = "Antivirus filter drivers registered"
+    lines = ["Services read: %d" % services_seen]
+    if not services_seen:
+        return dict(
+            cid="PF-51", category="Security", status="Info", measured=False,
+            title=title,
+            result="Could not check: no service keys could be read here.",
+            observed=lines + ["The Services key listed no subkeys, so the "
+                              "filter drivers were not measured."],
+            expected="A readable Services key.",
+            fix="Run prostall from the editor's own session.")
+    lines.extend(["%s  altitude %s%s" % (name, ", ".join(alts),
+                                          "  (%s)" % group if group else "")
+                  for name, group, alts in found])
+    if len(found) < 2:
+        return dict(
+            cid="PF-51", category="Security", status="Pass", title=title,
+            result="%s registered in the antivirus altitude range."
+                   % ("One filter driver is" if found else
+                      "No filter driver is"),
+            observed=lines,
+            expected="At most one filter driver registered in the antivirus "
+                     "altitude range (320000 to 329999).")
+    return dict(
+        cid="PF-51", category="Security", status="Info", title=title,
+        result="%d filter drivers are registered in the antivirus altitude "
+               "range: %s." % (len(found),
+                               ", ".join([f[0] for f in found])),
+        observed=lines,
+        expected="At most one filter driver registered in the antivirus "
+                 "altitude range (320000 to 329999).",
+        impact="Every file open passes through each filter registered. Two "
+               "antivirus-class filters can slow file access, but that is "
+               "UNCONFIRMED: no source gives a figure. Defender in passive "
+               "mode still registers WdFilter, and a registered driver may "
+               "not be loaded.",
+        fix="Ask the security team whether both products are meant to be "
+            "installed. prostall does not remove a driver.")
 
 
 def scan_aprx(path, texts, onedrive, network_drives=()):
@@ -6297,7 +7525,8 @@ def decide_aprx(pro_state, projects, omitted=0):
         steps.append("In each layer listed under PF-22, open Properties and "
                      "clear the refresh interval.")
     if remote_gdb:
-        found.append("the default geodatabase is not on this computer")
+        found.append("the default geodatabase is on a network drive or in "
+                     "OneDrive")
         steps.append("Point the project's default geodatabase at a folder on "
                      "this computer.")
     if found:
@@ -6466,6 +7695,114 @@ def read_file_version(load_dll, path):
             (wintypes.DWORD * 13).from_address(block.value))
     except Exception:
         return None
+
+
+def decode_output(raw, oem="oem"):
+    """Text of a child's output bytes, whatever codepage it was written in.
+
+    UTF-8 (with or without a BOM) is taken when the bytes are valid UTF-8.
+    Anything else is the console's OEM codepage: Windows PowerShell and
+    wevtutil write that to a pipe when the UTF-8 switch did not take. The
+    'oem' codec exists on Windows only, so elsewhere it falls back to
+    replacement characters rather than a traceback.
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode(oem, "replace")
+    except LookupError:
+        return raw.decode("utf-8", "replace")
+
+
+def without_psmodulepath(environ):
+    """A copy of the environment minus PSModulePath, whatever its case.
+
+    A child of PowerShell 7 inherits PowerShell 7's module path, and Windows
+    PowerShell started from an intermediate process like this one then loads
+    PowerShell 7's modules. Windows upper-cases the key, so a plain
+    pop("PSModulePath") would miss it.
+    """
+    return dict((k, v) for k, v in environ.items()
+                if k.upper() != "PSMODULEPATH")
+
+
+def powershell_reason(env, error):
+    """The reason a PowerShell read failed, naming Constrained Language Mode.
+
+    The mode comes from its own read of an enum string, never from the
+    wording of the error, which is localized. Whether the in-box modules the
+    probes use load under a real WDAC or AppLocker policy is UNCONFIRMED, so
+    the text says the mode can block the read, not that it did.
+    """
+    if env.language_mode() == "ConstrainedLanguage":
+        return ("%s (PowerShell is in Constrained Language Mode (CLM), which "
+                "can block this read)" % error)
+    return error
+
+
+def power_capabilities_type():
+    """The SYSTEM_POWER_CAPABILITIES structure of winnt.h, 76 bytes.
+
+    The caller reads fields by name, so no offset is counted by hand.
+    """
+    import ctypes
+
+    class Capabilities(ctypes.Structure):
+        _fields_ = ([(n, ctypes.c_ubyte) for n in (
+            "PowerButtonPresent", "SleepButtonPresent", "LidPresent",
+            "SystemS1", "SystemS2", "SystemS3", "SystemS4", "SystemS5",
+            "HiberFilePresent", "FullWake", "VideoDimPresent",
+            "ApmPresent", "UpsPresent", "ThermalControl",
+            "ProcessorThrottle", "ProcessorMinThrottle",
+            "ProcessorMaxThrottle", "FastSystemS4", "Hiberboot",
+            "WakeAlarmPresent", "AoAc", "DiskSpinDown",
+            "HiberFileType", "AoAcConnectivitySupported")]
+            + [("spare3", ctypes.c_ubyte * 6),
+               ("SystemBatteriesPresent", ctypes.c_ubyte),
+               ("BatteriesAreShortTerm", ctypes.c_ubyte),
+               ("BatteryScale", ctypes.c_uint32 * 6)]
+            + [(n, ctypes.c_uint32) for n in (
+                "AcOnLineWake", "SoftLidWake", "RtcWake",
+                "MinDeviceWakeState", "DefaultLowLatencyWake")])
+
+    return Capabilities
+
+
+def parse_tasklist_pids(text, image):
+    """PIDs from `tasklist /FO CSV /NH` output, for one image name.
+
+    Reads columns, never words: the message tasklist prints when nothing
+    matches is localized, and a row is only a row when column 1 is the image
+    and column 2 is a number.
+    """
+    pids = []
+    for row in csv.reader(text.splitlines()):
+        if (len(row) >= 2 and row[0].lower() == image.lower()
+                and row[1].strip().isdigit()):
+            pids.append(int(row[1]))
+    return pids
+
+
+def count_core_records(buf):
+    """Core records in a GetLogicalProcessorInformationEx(RelationProcessorCore)
+    buffer, or None when the buffer is malformed or holds none.
+
+    Each record starts with Relationship and Size (two DWORDs), and Size is the
+    only safe way to reach the next one: the records are not a fixed length.
+    """
+    count = offset = 0
+    while offset < len(buf):
+        if offset + 8 > len(buf):
+            return None
+        relationship, size = struct.unpack_from("<II", buf, offset)
+        if size < 8 or offset + size > len(buf):
+            return None
+        if relationship == 0:
+            count += 1
+        offset += size
+    return count or None
 
 
 class Env(object):
@@ -6891,6 +8228,48 @@ class Env(object):
         except Exception:
             return None, None
 
+    def perf_info(self):
+        """The system commit figures in bytes, or None when unreadable.
+
+        GetPerformanceInfo, not the page-file fields of GlobalMemoryStatusEx:
+        those are the smaller of the system and the calling process.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PerformanceInfo(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("CommitTotal", ctypes.c_size_t),
+                            ("CommitLimit", ctypes.c_size_t),
+                            ("CommitPeak", ctypes.c_size_t),
+                            ("PhysicalTotal", ctypes.c_size_t),
+                            ("PhysicalAvailable", ctypes.c_size_t),
+                            ("SystemCache", ctypes.c_size_t),
+                            ("KernelTotal", ctypes.c_size_t),
+                            ("KernelPaged", ctypes.c_size_t),
+                            ("KernelNonpaged", ctypes.c_size_t),
+                            ("PageSize", ctypes.c_size_t),
+                            ("HandleCount", wintypes.DWORD),
+                            ("ProcessCount", wintypes.DWORD),
+                            ("ThreadCount", wintypes.DWORD)]
+
+            func = ctypes.WinDLL("kernel32").K32GetPerformanceInfo
+            func.argtypes = [ctypes.POINTER(PerformanceInfo), wintypes.DWORD]
+            func.restype = wintypes.BOOL
+            info = PerformanceInfo()
+            if not func(ctypes.byref(info), ctypes.sizeof(info)):
+                return None
+            page = info.PageSize
+            return {"commit_total": info.CommitTotal * page,
+                    "commit_limit": info.CommitLimit * page,
+                    "commit_peak": info.CommitPeak * page,
+                    "physical_total": info.PhysicalTotal * page}
+        except Exception:
+            return None
+
     def system_metric(self, index):
         """GetSystemMetrics(index), or None when it could not be called.
 
@@ -7046,21 +8425,320 @@ class Env(object):
         worker.join(timeout)
         return box[0] if box else None
 
-    def power_plan(self):
-        """(guid, name) of the active power scheme, or (None, None)."""
-        if not self.windows:
+    def _power_scheme(self):
+        """(guid, name, personality, overlay) through powrprof, or None.
+
+        personality is None when its value could not be read, and overlay is
+        None when Windows 10 has no such call or no overlay is active. Read
+        only, and it needs no administrator rights unless policy restricts
+        it. LocalFree on the GUID pointer follows the documented pattern of
+        the Power* calls that allocate; the page for PowerGetActiveScheme was
+        not reachable, so that rule is UNCONFIRMED.
+        """
+        try:
+            import ctypes
+            import uuid
+
+            class Guid(ctypes.Structure):
+                _fields_ = [("Data1", ctypes.c_uint32),
+                            ("Data2", ctypes.c_uint16),
+                            ("Data3", ctypes.c_uint16),
+                            ("Data4", ctypes.c_ubyte * 8)]
+
+            def guid_of(text):
+                out = Guid()
+                ctypes.memmove(ctypes.byref(out), uuid.UUID(text).bytes_le, 16)
+                return out
+
+            def guid_text(value):
+                return str(uuid.UUID(bytes_le=bytes(bytearray(value))))
+
+            powrprof = ctypes.WinDLL("powrprof")
+            kernel = ctypes.WinDLL("kernel32")
+            pointer = ctypes.POINTER(Guid)()
+            if powrprof.PowerGetActiveScheme(None, ctypes.byref(pointer)):
+                return None
+            scheme = Guid()
+            ctypes.memmove(ctypes.byref(scheme), pointer, 16)
+            kernel.LocalFree(pointer)
+
+            size = ctypes.c_uint32(0)
+            powrprof.PowerReadFriendlyName(None, ctypes.byref(scheme), None,
+                                           None, None, ctypes.byref(size))
+            buffer = ctypes.create_string_buffer(size.value)
+            name = None
+            if size.value and not powrprof.PowerReadFriendlyName(
+                    None, ctypes.byref(scheme), None, None, buffer,
+                    ctypes.byref(size)):
+                name = buffer.raw.decode("utf-16-le").rstrip("\0")
+
+            value = ctypes.c_uint32(0)
+            no_subgroup = guid_of("fea3413e-7e05-4911-9a71-700331f1c294")
+            personality_setting = guid_of(
+                "245d8541-3943-4422-b025-13a784f679b7")
+            personality = None
+            if not powrprof.PowerReadACValueIndex(
+                    None, ctypes.byref(scheme), ctypes.byref(no_subgroup),
+                    ctypes.byref(personality_setting), ctypes.byref(value)):
+                personality = value.value
+
+            overlay = None
+            overlay_call = getattr(powrprof,
+                                   "PowerGetEffectiveOverlayScheme", None)
+            active = Guid()
+            if (overlay_call is not None
+                    and not overlay_call(ctypes.byref(active))
+                    and any(bytearray(active))):
+                overlay = guid_text(active)
+            return guid_text(scheme), name, personality, overlay
+        except Exception:
+            return None
+
+    def _power_capabilities(self):
+        """(aoac, batteries) from SYSTEM_POWER_CAPABILITIES, or (None, None).
+
+        aoac is True on a machine with the low-power idle (Modern Standby)
+        model, a proxy for Modern Standby and not an exact test.
+        """
+        try:
+            import ctypes
+
+            caps = power_capabilities_type()()
+            # SystemPowerCapabilities is information level 4.
+            if ctypes.WinDLL("powrprof").CallNtPowerInformation(
+                    4, None, 0, ctypes.byref(caps), ctypes.sizeof(caps)):
+                return None, None
+            return bool(caps.AoAc), bool(caps.SystemBatteriesPresent)
+        except Exception:
             return None, None
+
+    def _oem_codec(self):
+        """The code page powercfg prints in. A console tool does not use the
+        ANSI page, so decoding its text as UTF-8 garbles every accent."""
+        import ctypes
+        return "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+
+    def _powercfg_scheme(self):
+        """(guid, name) from powercfg, or (None, None).
+
+        The label before the GUID is localized, so the GUID is found by its
+        shape. The name is the rest of the line, because a plan name may
+        itself contain parentheses.
+        """
         try:
             import subprocess
             out = subprocess.check_output(["powercfg", "/getactivescheme"],
                                           stderr=subprocess.STDOUT)
-            text = out.decode("utf-8", "replace")
+            text = out.decode(self._oem_codec(), "replace")
         except Exception:
             return None, None
-        match = re.search(r"([0-9a-fA-F-]{36})\s*\((.+?)\)", text)
+        match = re.search(
+            r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+            r"[^(\r\n]*(?:\((.*)\))?", text)
         if not match:
             return None, None
-        return match.group(1), match.group(2).strip()
+        return match.group(1), (match.group(2) or "").strip()
+
+    def power_plan(self):
+        """(guid, name, personality, aoac, batteries, overlay).
+
+        Every part is None when it could not be read. powrprof is the first
+        source. powercfg is the second, and gives no personality or overlay.
+        """
+        if not self.windows:
+            return (None,) * 6
+        aoac, batteries = self._power_capabilities()
+        scheme = self._power_scheme()
+        if scheme:
+            guid, name, personality, overlay = scheme
+            return guid, name, personality, aoac, batteries, overlay
+        guid, name = self._powercfg_scheme()
+        return guid, name, None, aoac, batteries, None
+
+    def virtual_machine(self):
+        """True on a hypervisor guest, False on hardware, None unreadable."""
+        return is_virtual_machine(self.reg(BIOS_KEY, "SystemManufacturer"),
+                                  self.reg(BIOS_KEY, "SystemProductName"))
+
+    def power_status(self):
+        """(ACLineStatus, SystemStatusFlag) from GetSystemPowerStatus, or None.
+
+        ACLineStatus is 0 battery, 1 mains, 255 unknown. SystemStatusFlag 1
+        means Battery saver is on (Windows 10 and later).
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+
+            class PowerStatus(ctypes.Structure):
+                _fields_ = [("ACLineStatus", ctypes.c_ubyte),
+                            ("BatteryFlag", ctypes.c_ubyte),
+                            ("BatteryLifePercent", ctypes.c_ubyte),
+                            ("SystemStatusFlag", ctypes.c_ubyte),
+                            ("BatteryLifeTime", ctypes.c_ulong),
+                            ("BatteryFullLifeTime", ctypes.c_ulong)]
+
+            status = PowerStatus()
+            if not ctypes.windll.kernel32.GetSystemPowerStatus(
+                    ctypes.byref(status)):
+                return None
+            return status.ACLineStatus, status.SystemStatusFlag
+        except Exception:
+            return None
+
+    def process_power(self, image):
+        """[(pid, priority_class, ecoqos)] for this image in this session.
+
+        None when the process list could not be read. A process whose state
+        could not be opened comes back as (pid, None, None), never as a normal
+        one. A process in another logon session is left out. ecoqos is None
+        when the read failed: Microsoft documents GetProcessInformation for
+        this as unsupported, so a failure says nothing about throttling.
+        """
+        if not self.windows:
+            return None
+        try:
+            import subprocess
+            out = subprocess.check_output(
+                ["tasklist", "/FO", "CSV", "/NH", "/FI",
+                 "IMAGENAME eq %s" % image], stderr=subprocess.STDOUT)
+            pids = parse_tasklist_pids(out.decode("utf-8", "replace"), image)
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            kernel.OpenProcess.restype = ctypes.c_void_p   # a 64-bit handle
+            kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int,
+                                           ctypes.c_ulong]
+            kernel.GetPriorityClass.argtypes = [ctypes.c_void_p]
+            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel.ProcessIdToSessionId.argtypes = [
+                ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+            mine = ctypes.c_ulong()
+            if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(mine)):
+                return None
+            found = []
+            for pid in pids:
+                session = ctypes.c_ulong()
+                if not kernel.ProcessIdToSessionId(pid, ctypes.byref(session)):
+                    found.append((pid, None, None))
+                elif session.value == mine.value:
+                    found.append(self._process_state(kernel, ctypes, pid))
+            return found
+        except Exception:
+            return None
+
+    @staticmethod
+    def _process_state(kernel, ctypes, pid):
+        """(pid, priority_class, ecoqos) for one process, closing its handle."""
+        handle = kernel.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED
+        if not handle:
+            return pid, None, None
+        try:
+            priority = kernel.GetPriorityClass(handle) or None
+
+            class ThrottleState(ctypes.Structure):
+                _fields_ = [("Version", ctypes.c_ulong),
+                            ("ControlMask", ctypes.c_ulong),
+                            ("StateMask", ctypes.c_ulong)]
+
+            state = ThrottleState(1, 0, 0)
+            getter = getattr(kernel, "GetProcessInformation", None)
+            ecoqos = None
+            if getter is not None and getter(
+                    handle, 4, ctypes.byref(state), ctypes.sizeof(state)):
+                ecoqos = bool(state.ControlMask & 1 and state.StateMask & 1)
+            return pid, priority, ecoqos
+        finally:
+            kernel.CloseHandle(handle)
+
+    def windows_build(self):
+        """(build, ubr, installation_type, edition_id), or None.
+
+        Read from the 64-bit registry view. ProductName is never used: it
+        still says Windows 10 on Windows 11. build is an int; ubr is None when
+        absent.
+        """
+        try:
+            build = int(self.reg(WINDOWS_NT_KEY, "CurrentBuild"))
+        except (TypeError, ValueError):
+            return None
+        ubr = self.reg(WINDOWS_NT_KEY, "UBR")
+        return (build, ubr if isinstance(ubr, int) else None,
+                self.reg(WINDOWS_NT_KEY, "InstallationType"),
+                self.reg(WINDOWS_NT_KEY, "EditionID"))
+
+    def cpu_info(self):
+        """dict(logical, physical, avx, avx2, native), each None when unread.
+
+        None off Windows. avx and avx2 are the raw IsProcessorFeaturePresent
+        answers: a system that does not know the constant answers 0, so the
+        decision gates them on the build. native is the machine type of the
+        hardware (0x8664 x64, 0xAA64 ARM64), not of this Python.
+        """
+        if not self.windows:
+            return None
+        info = dict(logical=None, physical=None, avx=None, avx2=None,
+                    native=None)
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+        except Exception:
+            info["logical"] = os.cpu_count()
+            return info
+        try:
+            info["logical"] = int(kernel.GetActiveProcessorCount(0xFFFF)) or None
+        except Exception:
+            pass
+        info["logical"] = info["logical"] or os.cpu_count()
+        try:
+            info["physical"] = self._physical_cores(kernel, ctypes)
+        except Exception:
+            pass
+        try:
+            info["avx"] = bool(kernel.IsProcessorFeaturePresent(39))
+            info["avx2"] = bool(kernel.IsProcessorFeaturePresent(40))
+        except Exception:
+            pass
+        try:
+            info["native"] = self._native_machine(kernel, ctypes)
+        except Exception:
+            pass
+        return info
+
+    @staticmethod
+    def _physical_cores(kernel, ctypes):
+        """Physical core count from two calls: one to size, one to fill."""
+        kernel.GetLogicalProcessorInformationEx.argtypes = [
+            ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        size = ctypes.c_ulong(0)
+        kernel.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
+        if not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if not kernel.GetLogicalProcessorInformationEx(
+                0, buf, ctypes.byref(size)):
+            return None
+        return count_core_records(buf.raw[:size.value])
+
+    @staticmethod
+    def _native_machine(kernel, ctypes):
+        """The hardware's machine type. IsWow64Process2 reports ARM64 even
+        under x64 emulation; it needs Windows 10 1709, so older systems fall
+        back to GetNativeSystemInfo."""
+        probe = getattr(kernel, "IsWow64Process2", None)
+        if probe is not None:
+            kernel.GetCurrentProcess.restype = ctypes.c_void_p
+            probe.argtypes = [ctypes.c_void_p,
+                              ctypes.POINTER(ctypes.c_ushort),
+                              ctypes.POINTER(ctypes.c_ushort)]
+            process, native = ctypes.c_ushort(), ctypes.c_ushort()
+            if probe(kernel.GetCurrentProcess(), ctypes.byref(process),
+                     ctypes.byref(native)) and native.value:
+                return native.value
+        buf = ctypes.create_string_buffer(48)
+        kernel.GetNativeSystemInfo(buf)
+        return {9: MACHINE_AMD64, 12: MACHINE_ARM64}.get(
+            struct.unpack_from("<H", buf.raw)[0])
 
     def network_drives(self):
         """Drive letters that are network drives right now, such as ["Z:"].
@@ -7210,21 +8888,24 @@ class Env(object):
     powershell = "powershell.exe"
     wevtutil = "wevtutil"
 
-    def _run(self, argv, timeout=120):
-        """(returncode, stdout text, first stderr line) of one bounded child."""
+    def _run(self, argv, timeout=120, env=None):
+        """(returncode, stdout text, first stderr line) of one bounded child.
+
+        env is the child's whole environment, or None to inherit ours.
+        """
         import subprocess   # imported here so a plain non-Windows run never
                             # spawns anything
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+                                stderr=subprocess.PIPE, env=env)
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             proc.kill()   # ponytail: a hung child is not reproducible offline
             proc.communicate()
             raise
-        lines = [l.strip() for l in err.decode("utf-8", "replace").splitlines()
+        lines = [l.strip() for l in decode_output(err).splitlines()
                  if l.strip()]
-        return (proc.returncode, out.decode("utf-8", "replace"),
+        return (proc.returncode, decode_output(out),
                 lines[0] if lines else "exit code %d" % proc.returncode)
 
     def _powershell_json(self, script):
@@ -7238,8 +8919,10 @@ class Env(object):
         try:
             code, out, err = self._run(
                 [self.powershell, "-NoProfile", "-NonInteractive", "-Command",
-                 "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding "
-                 "= [Text.Encoding]::UTF8; " + script])
+                 "$ErrorActionPreference = 'Stop'; try { "
+                 "[Console]::OutputEncoding = [Text.Encoding]::UTF8 } "
+                 "catch {}; " + script],
+                env=without_psmodulepath(os.environ))
         except Exception as exc:
             return None, "%s: %s" % (type(exc).__name__, exc)
         if code != 0:
@@ -7249,24 +8932,76 @@ class Env(object):
         except ValueError:
             return None, "PowerShell printed something that is not JSON"
 
+    _language_mode = False   # not read yet; None once read and unavailable
+
+    def language_mode(self):
+        """FullLanguage, ConstrainedLanguage and so on, or None when unread.
+
+        Its own read, never a side effect of another script. The answer is an
+        enum string, so it does not depend on the Windows display language.
+        """
+        if self._language_mode is False:
+            data, _reason = self._powershell_json(
+                "ConvertTo-Json -Compress -InputObject @{LanguageMode = "
+                "[string]$ExecutionContext.SessionState.LanguageMode}")
+            mode = data.get("LanguageMode") if isinstance(data, dict) else None
+            self._language_mode = mode if isinstance(mode, str) else None
+        return self._language_mode
+
     def defender_preferences(self):
-        """The Defender fields PF-17 reads, as a dict, or (None, reason)."""
+        """Everything PF-17 and DL-14 read about Defender, as a dict, or
+        (None, reason).
+
+        One PowerShell call that does not fail as a whole: each of the three
+        reads runs in its own try, and a failure is kept as the error id
+        (never the localised message) under Errors. Get-MpPreference gives
+        the exclusions and Controlled Folder Access fields,
+        Get-MpComputerStatus the running mode, and Security Center the
+        products. Windows Server has no Security Center namespace, and a
+        client running another antivirus has no Defender service. The lists
+        a non-administrator may not see come back as a sentinel string.
+        """
         return self._powershell_json(
-            "$p = Get-MpPreference; ConvertTo-Json -Compress -InputObject "
-            "@{DisableRealtimeMonitoring = $p.DisableRealtimeMonitoring; "
-            "HideExclusionsFromLocalAdmins = $p.HideExclusionsFromLocalAdmins; "
-            "ExclusionPath = @($p.ExclusionPath); "
-            "ExclusionProcess = @($p.ExclusionProcess)}")
+            "$o = @{}; $e = @{}; $o.AMRunningMode = $null; "
+            "$o.RealTimeProtectionEnabled = $null; $o.Products = @(); "
+            "try { $p = Get-MpPreference; "
+            "$o.DisableRealtimeMonitoring = $p.DisableRealtimeMonitoring; "
+            "$o.HideExclusionsFromLocalAdmins = "
+            "$p.HideExclusionsFromLocalAdmins; "
+            "$o.HideExclusionsFromLocalUsers = "
+            "$p.HideExclusionsFromLocalUsers; "
+            "$o.DisableScanningNetworkFiles = $p.DisableScanningNetworkFiles; "
+            "$o.ExclusionPath = @($p.ExclusionPath); "
+            "$o.ExclusionProcess = @($p.ExclusionProcess); "
+            "$o.EnableControlledFolderAccess = "
+            "$p.EnableControlledFolderAccess; "
+            "$o.ControlledFolderAccessProtectedFolders = "
+            "@($p.ControlledFolderAccessProtectedFolders); "
+            "$o.ControlledFolderAccessAllowedApplications = "
+            "@($p.ControlledFolderAccessAllowedApplications) } "
+            "catch { $e.prefs = [string]$_.FullyQualifiedErrorId }; "
+            "try { $s = Get-MpComputerStatus; "
+            "$o.AMRunningMode = [string]$s.AMRunningMode; "
+            "$o.AMServiceEnabled = $s.AMServiceEnabled; "
+            "$o.RealTimeProtectionEnabled = $s.RealTimeProtectionEnabled; "
+            "$o.IsTamperProtected = $s.IsTamperProtected } "
+            "catch { $e.status = [string]$_.FullyQualifiedErrorId }; "
+            "try { $o.Products = @(Get-CimInstance -Namespace "
+            "root/SecurityCenter2 -ClassName AntiVirusProduct | "
+            "ForEach-Object { @{displayName = [string]$_.displayName; "
+            "productState = [int64]$_.productState; "
+            "pathToSignedProductExe = [string]$_.pathToSignedProductExe} }) } "
+            "catch { $e.products = [string]$_.FullyQualifiedErrorId }; "
+            "$o.Errors = $e; ConvertTo-Json -Compress -Depth 4 "
+            "-InputObject $o")
 
     def nic_power(self):
-        """[{name, description, state}] for each physical adapter that is up."""
-        return self._powershell_json(
-            "$r = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq "
-            "'Up' } | ForEach-Object { $pm = Get-NetAdapterPowerManagement "
-            "-Name $_.Name -ErrorAction SilentlyContinue; [pscustomobject]@{"
-            "name = $_.Name; description = $_.InterfaceDescription; state = "
-            "$(if ($pm) { [string]$pm.AllowComputerToTurnOffDevice } else "
-            "{ $null })} }); ConvertTo-Json -Compress -InputObject $r")
+        """[{name, description, state}] for each physical adapter that is up.
+
+        state is Enabled, Disabled, Unsupported or Default, or null when no
+        source could read it. See NIC_POWER_SCRIPT for the sources.
+        """
+        return self._powershell_json(NIC_POWER_SCRIPT)
 
     def index_task_state(self):
         """The Pro indexing task and server, or (None, reason).
@@ -8639,8 +10374,8 @@ def session_facts(env, facts):
             "remote": env.system_metric(SM_REMOTESESSION),
             "shadowed": env.system_metric(SM_REMOTECONTROL),
             "name": env.getenv("SESSIONNAME"),
-            "install": env.reg(NT_VERSION_KEY, "InstallationType"),
-            "edition": env.reg(NT_VERSION_KEY, "EditionID")}
+            "install": env.reg(WINDOWS_NT_KEY, "InstallationType"),
+            "edition": env.reg(WINDOWS_NT_KEY, "EditionID")}
     return facts["session"]
 
 
@@ -8662,7 +10397,9 @@ def probe_remote_session(env, facts):
 
 def probe_memory(env, facts):
     total, free = env.memory()
-    return decide_memory(total, free)
+    paging = parse_paging_files(env.reg(MEMORY_MGMT_KEY, "PagingFiles"))
+    return decide_memory(total, free, env.perf_info(), paging,
+                         facts.get("low_vm_events"))
 
 
 def probe_disk(env, facts):
@@ -8705,8 +10442,28 @@ def probe_disk(env, facts):
 
 
 def probe_power_plan(env, facts):
-    guid, name = env.power_plan()
-    return decide_power_plan(guid, name)
+    guid, name, personality, aoac, batteries, overlay = env.power_plan()
+    return decide_power_plan(guid, name, personality, aoac, batteries, overlay,
+                             env.virtual_machine())
+
+
+def probe_power_efficiency(env, facts):
+    return decide_power_efficiency(
+        env.power_status(),
+        env.reg(POWER_OVERLAY_KEY, "ActiveOverlayAcPowerScheme"),
+        env.reg(POWER_OVERLAY_KEY, "ActiveOverlayDcPowerScheme"),
+        env.reg(POWER_THROTTLING_KEY, "PowerThrottlingOff"),
+        env.process_power("ArcGISPro.exe"))
+
+
+def probe_platform(env, facts):
+    # PF-04 publishes facts["pro_release"] from the exe. The registry release
+    # stands in only when PF-04 did not run. Compared on major.minor only.
+    release = (facts.get("pro_release")
+               or env.reg(PRO_REG_KEY, "RealVersion")
+               or env.reg(PRO_REG_KEY, "Version"))
+    build, _ubr, kind, _edition = env.windows_build() or (None,) * 4
+    return decide_platform(build, kind, release, env.cpu_info())
 
 
 def probe_portal(env, facts, opts):
@@ -8723,22 +10480,74 @@ def probe_portal(env, facts, opts):
         flag="--portal")
 
 
+PROFILE_LIST_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+USER_SHELL_FOLDERS_KEY = (r"HKCU\Software\Microsoft\Windows\CurrentVersion"
+                          r"\Explorer\User Shell Folders")
+FSLOGIX_KEYS = (r"HKLM\SOFTWARE\FSLogix\Profiles",
+                r"HKLM\SOFTWARE\Policies\FSLogix\Profiles")
+CITRIX_UPM_KEY = r"HKLM\SOFTWARE\Policies\Citrix\UserProfileManager"
+
+
+def redirected_profile_folders(env):
+    """The AppData sources that point at a network path, as "source = path".
+
+    The network drives are passed in: a folder redirected to a mapped Z: has
+    no UNC prefix, so it is missed without them. An absent User Shell Folders
+    value is the Windows default and is no finding.
+    """
+    drives = env.network_drives()
+    found = []
+    for label, path in (
+            ("APPDATA", env.getenv("APPDATA")),
+            ("LOCALAPPDATA", env.getenv("LOCALAPPDATA")),
+            ("User Shell Folders AppData",
+             expand_vars(env, env.reg(USER_SHELL_FOLDERS_KEY, "AppData"))),
+            ("User Shell Folders Local AppData",
+             expand_vars(env, env.reg(USER_SHELL_FOLDERS_KEY, "Local AppData"))),
+            ("Pro user.config", user_config_path(env))):
+        if is_network_path(path, drives):
+            found.append("%s = %s" % (label, path))
+    return found
+
+
+def fslogix_attached(env, sid):
+    """True when FSLogix is enabled and attached a container to this session.
+
+    Enabled alone is not enough: the Sessions key exists for every logon, and
+    Reason says why no container was attached (3 = a local profile exists, 1
+    and 2 = group membership). Status 0 with Reason 0 is "profile attached".
+    A missing key or value reads as not attached. Whether a standard user can
+    read the Sessions key is UNCONFIRMED.
+    """
+    if not sid or not any([env.reg(k, "Enabled") == 1 for k in FSLOGIX_KEYS]):
+        return False
+    session = "%s\\Sessions\\%s" % (FSLOGIX_KEYS[0], sid)
+    return (env.reg(session, "Status") == 0
+            and env.reg(session, "Reason") == 0)
+
+
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
     entries, unreadable, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4,
                                       limit=20000)
     files = [e for e in entries if not e.isdir]
     roaming = None
+    mine = None
     profile = (env.getenv("USERPROFILE") or "").rstrip("\\/").lower()
-    root = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
-    for sid in env.reg_subkeys(root):
-        image = env.reg("%s\\%s" % (root, sid), "ProfileImagePath")
+    for sid in env.reg_subkeys(PROFILE_LIST_KEY):
+        image = env.reg("%s\\%s" % (PROFILE_LIST_KEY, sid), "ProfileImagePath")
         if image and expand_vars(env, image).rstrip("\\/").lower() == profile:
-            roaming = bool(env.reg("%s\\%s" % (root, sid), "CentralProfile"))
+            roaming = bool(env.reg("%s\\%s" % (PROFILE_LIST_KEY, sid),
+                                   "CentralProfile"))
+            mine = sid
             break
+    citrix = bool(env.reg_values(CITRIX_UPM_KEY)
+                  or env.reg_subkeys(CITRIX_UPM_KEY))
     # The roaming Pass comes from the registry, not from the walk.
     return note_unreadable(
-        decide_roaming(roaming, sum([e.size for e in files]), len(files)),
+        decide_roaming(roaming, sum([e.size for e in files]), len(files),
+                       redirected_profile_folders(env),
+                       fslogix_attached(env, mine), citrix),
         len(unreadable), grades_on_walk=False)
 
 
@@ -9190,7 +10999,7 @@ def probe_clock(env, facts, opts):
 def probe_nic(env, facts):
     data, error = env.nic_power()
     if error is not None:
-        return decide_nic(None, error)
+        return decide_nic(None, powershell_reason(env, error))
     return decide_nic([("%s" % r.get("name"), "%s" % r.get("description"),
                         r.get("state"))
                        for r in as_list(data) if isinstance(r, dict)], None)
@@ -9200,13 +11009,36 @@ def event_queries():
     """(log, XPath) for the timeline. Filtered by id here, by provider later."""
     since = ("TimeCreated[timediff(@SystemTime) <= %d]"
              % (EVENT_WINDOW_DAYS * 86400000))
+    # One query per source, so a log that is full of one noisy event (disk 7
+    # can repeat hundreds of times) cannot use up the cap and hide the rest.
+    # Every query names the provider as well as the id.
     return [
         ("Application",
          "*[System[Provider[@Name='Application Error' or "
          "@Name='Application Hang'] and (EventID=1000 or EventID=1002) and "
          "%s]]" % since),
+        ("Application",
+         "*[System[Provider[@Name='.NET Runtime'] and EventID=1026 and "
+         "%s]]" % since),
         ("System", "*[System[(EventID=41 or EventID=6008) and %s]]" % since),
-        ("Microsoft-Windows-SMBClient/Connectivity",
+        ("System",
+         "*[System[Provider[@Name='Display'] and EventID=4101 and %s]]"
+         % since),
+        ("System",
+         "*[System[Provider[@Name='%s'] and EventID=%d and %s]]"
+         % (LOW_VM_PROVIDER, LOW_VM_EVENT_ID, since)),
+        ("System",
+         "*[System[Provider[@Name='disk'] and (%s) and %s]]"
+         % (" or ".join(["EventID=%d" % n for n in DISK_EVENT_IDS]), since)),
+        ("System",
+         "*[System[(%s) and (EventID=55 or (EventID=98 and (%s))) and %s]]"
+         % (" or ".join(["Provider[@Name='%s']" % n for n in NTFS_PROVIDERS]),
+            " or ".join(["Level=%d" % n for n in PROBLEM_LEVELS]), since)),
+        ("System",
+         "*[System[EventID=129 and (%s) and %s]]"
+         % (" or ".join(["Provider[@Name='%s']" % n
+                         for n in STORAGE_PROVIDERS]), since)),
+        (SMB_EVENT_LOG,
          "*[System[(Level=1 or Level=2 or Level=3) and %s]]" % since),
     ]
 
@@ -9215,20 +11047,41 @@ def probe_events(env, facts):
     rows = []
     unreadable = []
     capped = []
-    queries = event_queries()
-    for log, query in queries:
+    needs_admin = []
+    logs = []
+    low_vm_read = False
+    low_vm = 0
+    for log, query in event_queries():
+        # Only administrators may read this channel (wevtutil gl: its access
+        # is O:BAG:SYD:(A;;0x5;;;BA)). Decided by elevation, never by the
+        # localized "Access is denied" text.
+        if log == SMB_EVENT_LOG and not env.elevated():
+            if SMB_NEEDS_ADMIN not in needs_admin:
+                needs_admin.append(SMB_NEEDS_ADMIN)
+            continue
+        if log not in logs:
+            logs.append(log)
+        if log in [name for name, _reason in unreadable]:
+            continue
         text, error = env.events(log, query, EVENT_MAX)
         found = None if error else parse_events(text)
         if found is None:
             unreadable.append((log, error or "the reply was not XML"))
             continue
-        if len(found) >= EVENT_MAX:
+        if len(found) >= EVENT_MAX and log not in capped:
             capped.append(log)
+        if "EventID=%d" % LOW_VM_EVENT_ID in query:
+            low_vm_read = True
         for event in found:
             what = classify_event(log, event)
             if what:
                 rows.append((event["when"], what))
-    return decide_events(rows, unreadable, len(queries), capped)
+                low_vm += event_kind(what) == "lowvm"
+    if low_vm_read:
+        # PF-12 reads this. Left unset when the 2004 query was not read, so
+        # PF-12 says "not read" and never a count of zero.
+        facts["low_vm_events"] = low_vm
+    return decide_events(rows, unreadable, len(logs), capped, needs_admin)
 
 
 def probe_smb(env, facts):
@@ -9236,8 +11089,8 @@ def probe_smb(env, facts):
     shares = len([1 for _p, _w, cls in (facts.get("recent") or [])
                   if cls == "NETWORK"])
     if not isinstance(config, dict):
-        return decide_smb(None, error or "the answer was not a settings "
-                                         "object", shares)
+        return decide_smb(None, powershell_reason(
+            env, error or "the answer was not a settings object"), shares)
     return decide_smb(config, None, shares)
 
 
@@ -9265,23 +11118,91 @@ def defender_system_env(env):
         value = env.getenv(name)
         if value:
             out[name.upper()] = value
+    # A 32-bit Python sees ProgramFiles as the x86 folder. LocalSystem's
+    # Defender expands %ProgramFiles% to the 64-bit one, which these name.
+    for src, dst in (("ProgramW6432", "PROGRAMFILES"),
+                     ("CommonProgramW6432", "COMMONPROGRAMFILES")):
+        value = env.getenv(src)
+        if value:
+            out[dst] = value
     for name, tail in LOCALSYSTEM_PROFILE_VARS.items():
         out[name] = ntpath.join(root, tail)
     return out
 
 
+def defender_read(env, facts):
+    """The one Defender read of the run, shared by DL-14 and PF-17."""
+    if "defender" not in facts:
+        facts["defender"] = env.defender_preferences()
+    prefs, error = facts["defender"]
+    if not isinstance(prefs, dict):
+        return None, powershell_reason(
+            env, error or "the answer was not a settings object")
+    return prefs, error
+
+
 def probe_defender(env, facts):
-    prefs, error = env.defender_preferences()
+    prefs, error = defender_read(env, facts)
     exe = facts.get("pro_exe") or pro_exe_path(env)
     base = [ntpath.dirname(ntpath.dirname(exe))]
     for name in ("LOCALAPPDATA", "APPDATA"):
         value = env.getenv(name)
         if value:
             base.append(ntpath.join(value, "ESRI"))
-    if not isinstance(prefs, dict):
-        prefs = None
-        error = error or "the answer was not a settings object"
-    return decide_defender(prefs, error, base, exe, defender_system_env(env))
+    products = None
+    if prefs is not None:
+        products = describe_products(
+            prefs.get("Products"),
+            lambda path: (env.isfile(expand_vars(env, path))
+                          or env.isdir(expand_vars(env, path))))
+    return decide_defender(prefs, error, base, exe, defender_system_env(env),
+                           products)
+
+
+def probe_cfa(env, facts):
+    prefs, error = defender_read(env, facts)
+    exe = facts.get("pro_exe") or pro_exe_path(env)
+    local = env.getenv("LOCALAPPDATA")
+    pro_dirs = [ntpath.dirname(ntpath.dirname(exe))]
+    if local:
+        pro_dirs.append(ntpath.join(local, "ESRI", "conda"))
+    text, log_error = env.events(
+        CFA_LOG, "*[System[(EventID=%d or EventID=%d) and TimeCreated"
+                 "[timediff(@SystemTime) <= %d]]]"
+                 % (CFA_BLOCKED, CFA_AUDITED, EVENT_WINDOW_DAYS * 86400000),
+        EVENT_MAX)
+    profile = (env.getenv("USERPROFILE") or "").rstrip("\\/")
+    docs = documents_path(env)
+    defaults = cfa_default_folders(profile, docs,
+                                   env.getenv("PUBLIC") or r"C:\Users\Public")
+    candidates = []
+    if docs:
+        candidates.append(ntpath.join(docs, "ArcGIS", "Projects"))
+    for path, _when, _cls in (facts.get("recent") or []):
+        if ntpath.dirname(path) not in candidates:
+            candidates.append(ntpath.dirname(path))
+    return decide_cfa(prefs, error, cfa_log(text, log_error, pro_dirs),
+                      defaults, candidates, exe,
+                      lambda entry: expand_vars(env, entry), profile)
+
+
+def probe_minifilters(env, facts):
+    services = env.reg_subkeys(SERVICES_KEY)
+    found = []
+    for name in services:
+        base = SERVICES_KEY + "\\" + name
+        # Most services have no Instances key, so that is read before Start.
+        instances = env.reg_subkeys(base + r"\Instances")
+        if not instances or "%s" % env.reg(base, "Start") == "4":
+            continue
+        altitudes = [altitude_in_range(env.reg(base + "\\Instances\\" + inst,
+                                               "Altitude"))
+                     for inst in instances]
+        altitudes = [a for a in altitudes if a is not None]
+        if altitudes:
+            found.append((name, "%s" % (env.reg(base, "Group") or ""),
+                          altitudes))
+    return decide_minifilters(len(services), found)
 
 
 def probe_aprx(env, facts):
@@ -9349,6 +11270,8 @@ def registrations(env, facts, opts):
          lambda: probe_pro_running(env, facts)),
         ("DL-13", "System", "Crashes and freezes in the Windows event log", True,
          lambda: probe_events(env, facts)),
+        ("DL-14", "Security", "Controlled Folder Access blocking Pro writes",
+         True, lambda: probe_cfa(env, facts)),
         ("DL-15", "Storage", "OneDrive conflict copies in project folders", True,
          lambda: probe_conflicts(env, facts)),
         ("DL-16", "Storage", "OneDrive support for this Pro version and account",
@@ -9378,8 +11301,14 @@ def registrations(env, facts, opts):
          lambda: probe_disk(env, facts)),
         ("PF-15", "System", "Power plan", False,
          lambda: probe_power_plan(env, facts)),
+        ("PF-45", "System", "Efficiency mode, battery saver and power mode",
+         False, lambda: probe_power_efficiency(env, facts)),
+        ("PF-46", "Hardware", "Windows, processor and architecture", False,
+         lambda: probe_platform(env, facts)),
         ("PF-17", "Security", "Antivirus exclusions (Microsoft Defender)", False,
          lambda: probe_defender(env, facts)),
+        ("PF-51", "Security", "Antivirus filter drivers registered", False,
+         lambda: probe_minifilters(env, facts)),
         ("PF-19", "Network", "Connection to the portal", False,
          lambda: probe_portal(env, facts, opts)),
         ("PF-22", "ArcGISPro", "Layer refresh timers and default geodatabase", False,
@@ -9641,6 +11570,7 @@ def run(env, opts):
         "taken": stamp(env.now()),
         "user": env.username(),
         "elevated": env.elevated(),
+        "powershell_language_mode": env.language_mode(),
         "checks": checks,
         "counts": dict(counts(checks)),
         "act_first": [c["id"] for c in act_first(checks)],
@@ -10351,8 +12281,9 @@ def _check_scripts(check):
                 "    $pro = (Get-ItemProperty -LiteralPath "
                 "'HKLM:\\SOFTWARE\\ESRI\\ArcGISPro' -ErrorAction "
                 "SilentlyContinue).InstallDir\n"
-                "    if (-not $pro) { $pro = Join-Path $env:ProgramFiles "
-                "'ArcGIS\\Pro' }\n"
+                "    if (-not $pro) { $pf = $env:ProgramW6432; "
+                "if (-not $pf) { $pf = $env:ProgramFiles }; "
+                "$pro = Join-Path $pf 'ArcGIS\\Pro' }\n"
                 "    $swap = Join-Path $pro 'bin\\Python\\Scripts\\proswap.bat'\n"
                 "    if (-not (Test-Path -LiteralPath $swap)) {\n"
                 "        Write-Warning \"proswap.bat is not at $swap.\"; return\n"
@@ -10622,8 +12553,13 @@ def cleanup_scripts(check):
             "back. If your organisation hides the plan, it says so and "
             "changes nothing.",
             "& {\n"
-            "    $before = (powercfg /getactivescheme) -replace "
-            "'.*GUID:\\s*([0-9a-fA-F-]+).*', '$1'\n"
+            "    $before = [regex]::Match((powercfg /getactivescheme | "
+            "Out-String), '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-"
+            "[0-9a-fA-F]{12}').Value\n"
+            "    if (-not $before) {\n"
+            "        Write-Warning 'The active plan could not be read, so it "
+            "cannot be restored. Nothing was changed.'; return\n"
+            "    }\n"
             "    powercfg /setactive %s\n"
             "    if ($LASTEXITCODE -ne 0) {\n"
             "        Write-Warning 'The High performance plan is not "
@@ -11120,13 +13056,15 @@ class FakeEnv(Env):
     windows = True
 
     def __init__(self, reg=None, subkeys=None, tree=None, procs=(),
-                 mem=(None, None), disks=None, power=(None, None),
+                 mem=(None, None), disks=None, power=(None,) * 6,
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
                  dns=None, blobs=None, fileversions=None,
                  metrics=None, sessions=None, modes=None, services=None,
-                 http=None, hostname=""):
+                 http=None, hostname="", perf=None, power_state=None,
+                 proc_power=None, cpu=None):
+        self._perf = perf
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -11161,6 +13099,9 @@ class FakeEnv(Env):
         self._hostname = hostname
         self.text_reads = []
         self.search_queries = []
+        self._power_state = power_state
+        self._proc_power = proc_power
+        self._cpu = cpu
         self.zip_reads = []
         self.stat_calls = []
         self.written = []
@@ -11309,6 +13250,9 @@ class FakeEnv(Env):
     def memory(self):
         return self._mem
 
+    def perf_info(self):
+        return self._perf
+
     def disk(self, root, timeout=None):
         self.disk_timeouts[_norm(root)] = timeout
         return self._disks.get(_norm(root))
@@ -11324,6 +13268,15 @@ class FakeEnv(Env):
 
     def display_modes(self):
         return self._modes
+
+    def power_status(self):
+        return self._power_state
+
+    def process_power(self, image):
+        return self._proc_power if image.lower() == "arcgispro.exe" else []
+
+    def cpu_info(self):
+        return None if self._cpu is None else dict(self._cpu)
 
     def tcp(self, host, port, timeout_ms):
         if host in self._tcp:
@@ -11356,6 +13309,9 @@ class FakeEnv(Env):
     def _answer(self, key):
         return self._ps.get(key, (None, "not available on the stand-in machine"))
 
+    def language_mode(self):
+        return self._answer("language_mode")[0]
+
     def defender_preferences(self):
         return self._answer("defender")
 
@@ -11384,8 +13340,19 @@ class FakeEnv(Env):
         return self._answer("search_index")
 
     def events(self, log, query, count):
-        return self._events.get(log, (None, "no such log on the stand-in "
-                                            "machine"))
+        answer = self._events.get(log, (None, "no such log on the stand-in "
+                                              "machine"))
+        text, error = answer
+        wanted = re.findall(r"EventID=(\d+)", query)
+        chunks = re.findall(r"<Event .*?</Event>", text or "", re.S)
+        if error or not wanted or not chunks:
+            return answer
+        # What wevtutil does with the XPath: each query gets only the events
+        # whose id it names, so several queries on one log do not each
+        # return the whole fixture.
+        kept = [c for c in chunks
+                if re.search(r"<EventID>(\d+)</EventID>", c).group(1) in wanted]
+        return "<Events>\r\n%s</Events>\r\n" % "".join(kept[:count]), None
 
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
         return self._listing.get(_norm(path),
@@ -11481,7 +13448,10 @@ ADMIN_SETTINGS_XML = """<?xml version="1.0" encoding="utf-8"?>
 
 
 def event_xml(*events):
-    """A synthetic wevtutil reply. events: (provider, id, when, data, level)."""
+    """A synthetic wevtutil reply. events: (provider, id, when, data, level).
+
+    A data item is a string, or a (name, value) pair for a named field.
+    """
     body = []
     for provider, eid, when, data, level in events:
         body.append(
@@ -11491,12 +13461,14 @@ def event_xml(*events):
             "<Computer>WS-EXAMPLE</Computer></System><EventData>%s"
             "</EventData></Event>"
             % (provider, eid, level, when,
-               "".join(["<Data>%s</Data>" % d for d in data])))
+               "".join(["<Data Name='%s'>%s</Data>" % d if isinstance(d, tuple)
+                        else "<Data>%s</Data>" % d for d in data])))
     return "<Events>\r\n%s</Events>\r\n" % "".join(body)
 
 
 QUIET_LOGS = {"Application": (event_xml(), None),
               "System": (event_xml(), None),
+              CFA_LOG: (event_xml(), None),
               "Microsoft-Windows-SMBClient/Connectivity":
                   (None, "Access is denied.")}
 
@@ -11633,13 +13605,27 @@ def with_gpu(env, cards, modes, remote=0, name="Console", install="Client",
     for path, values in reg.items():
         env._reg[_norm(path)] = values
     env._subkeys[_norm(DISPLAY_CLASS_KEY)] = names
-    env._reg[_norm(NT_VERSION_KEY)] = {"InstallationType": install,
+    env._reg[_norm(WINDOWS_NT_KEY)] = {"InstallationType": install,
                                        "EditionID": edition}
     env._env["SESSIONNAME"] = name
     env._metrics = {SM_REMOTESESSION: remote, SM_REMOTECONTROL: 0}
     env._sessions = sessions
     env._modes = modes
     return env
+
+
+# What the one Defender read answers on a workstation where Defender scans and
+# Controlled Folder Access is off. Each fake machine overrides what it needs.
+DEFENDER_NORMAL = {
+    "DisableRealtimeMonitoring": False, "DisableScanningNetworkFiles": False,
+    "EnableControlledFolderAccess": 0,
+    "ControlledFolderAccessProtectedFolders": [],
+    "ControlledFolderAccessAllowedApplications": [],
+    "AMRunningMode": "Normal", "AMServiceEnabled": True,
+    "RealTimeProtectionEnabled": True, "IsTamperProtected": True,
+    "Products": [{"displayName": "Windows Defender", "productState": 397568,
+                  "pathToSignedProductExe": "windowsdefender://"}],
+    "Errors": {}}
 
 
 def _healthy_machine():
@@ -11679,8 +13665,14 @@ def _healthy_machine():
                  {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "GpuPreference=2;"},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
-                 {"ProfileImagePath": home}},
-        subkeys={r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
+                 {"ProfileImagePath": home},
+             SERVICES_KEY + r"\WdFilter":
+                 {"Start": 0, "Group": "FSFilter Anti-Virus"},
+             SERVICES_KEY + r"\WdFilter\Instances\WdFilter Instance":
+                 {"Altitude": "328010"}},
+        subkeys={SERVICES_KEY: ["Tcpip", "WdFilter"],
+                 SERVICES_KEY + r"\WdFilter\Instances": ["WdFilter Instance"],
+                 r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
                      ["S-1-5-21-1"],
                  ODBC_DRIVERS_KEY: ["ODBC Drivers", "SQL Server",
                                     "ODBC Driver 18 for SQL Server"]},
@@ -11712,16 +13704,17 @@ def _healthy_machine():
                                       "10.0.0"))},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
-        power=(HIGH_PERFORMANCE_PLAN, "High performance"),
+        power=(HIGH_PERFORMANCE_PLAN, "High performance", 1, False, False,
+               None),
         ps={"index_task": ({"tasks": [{"state": 3, "result": 0,
                                        "last_run": "2026-09-02 08:00"}],
                             "working_set": []}, None),
-            "defender": ({"DisableRealtimeMonitoring": False,
-                          "HideExclusionsFromLocalAdmins": False,
-                          "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
-                                            r"C:\Users\*\AppData\Local\ESRI",
-                                            home + "\\AppData\\Roaming\\ESRI\\"],
-                          "ExclusionProcess": ["ArcGISPro.exe"]}, None),
+            "defender": (dict(DEFENDER_NORMAL, **{
+                "HideExclusionsFromLocalAdmins": False,
+                "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
+                                  r"C:\Users\*\AppData\Local\ESRI",
+                                  home + "\\AppData\\Roaming\\ESRI\\"],
+                "ExclusionProcess": ["ArcGISPro.exe"]}), None),
             "nic": ([{"name": "Ethernet", "description": "Example 1GbE",
                       "state": "Disabled"}], None),
             "smb": ({"EnableMultiChannel": True,
@@ -11789,8 +13782,17 @@ def _sick_machine():
              SEARCH_KEY: {"Start": 2},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
-                  "CentralProfile": r"\\server\profiles\editor"}},
-        subkeys={r"HKCU\SOFTWARE\Microsoft\OneDrive\Accounts": ["Business1"],
+                  "CentralProfile": r"\\server\profiles\editor"},
+             SERVICES_KEY + r"\WdFilter": {"Start": 0},
+             SERVICES_KEY + r"\WdFilter\Instances\WdFilter Instance":
+                 {"Altitude": "328010"},
+             SERVICES_KEY + r"\CsAgent": {"Start": 1},
+             SERVICES_KEY + r"\CsAgent\Instances\CsAgent Instance":
+                 {"Altitude": "321410"}},
+        subkeys={SERVICES_KEY: ["CsAgent", "WdFilter"],
+                 SERVICES_KEY + r"\WdFilter\Instances": ["WdFilter Instance"],
+                 SERVICES_KEY + r"\CsAgent\Instances": ["CsAgent Instance"],
+                 r"HKCU\SOFTWARE\Microsoft\OneDrive\Accounts": ["Business1"],
                  ODBC_DRIVERS_KEY: ["SQL Server", "SQL Server Native Client 11.0",
                                     "ODBC Driver 17 for SQL Server"],
                  r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
@@ -11856,7 +13858,8 @@ def _sick_machine():
         mem=(8.0, 1.0),
         services={SEARCH_SERVICE: SERVICE_RUNNING, "W32Time": SERVICE_STOPPED},
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
-        power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
+        power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced", 2, False,
+               False, None),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
@@ -11864,10 +13867,11 @@ def _sick_machine():
             "index_task": ({"tasks": [{"state": 3, "result": 0x8004131F,
                                        "last_run": "2026-09-02 08:00"}],
                             "working_set": [900 * 1024 ** 2]}, None),
-            "defender": ({"DisableRealtimeMonitoring": False,
-                          "ExclusionPath": [r"%APPDATA%\ESRI",
-                                            r"%ProgramFiles%\ArcGIS\Pro"],
-                          "ExclusionProcess": []}, None),
+            "defender": (dict(DEFENDER_NORMAL, **{
+                "EnableControlledFolderAccess": 1,
+                "ExclusionPath": [r"%APPDATA%\ESRI",
+                                  r"%ProgramFiles%\ArcGIS\Pro"],
+                "ExclusionProcess": []}), None),
             "nic": ([{"name": "Wi-Fi", "description": "Example wireless",
                       "state": "Enabled"},
                      {"name": "Dock", "description": "Example USB dock",
@@ -11890,7 +13894,15 @@ def _sick_machine():
                      "2026-09-02T14:40:02", ["0"], 1)), None),
                 "Microsoft-Windows-SMBClient/Connectivity": (event_xml(
                     ("Microsoft-Windows-SMBClient", 30999,
-                     "2026-09-02T14:29:55", [r"\\files\gis"], 3)), None)},
+                     "2026-09-02T14:29:55", [r"\\files\gis"], 3)), None),
+                CFA_LOG: (event_xml(
+                    ("Microsoft-Windows-Windows Defender", 1123,
+                     "2026-09-02T14:20:11",
+                     [("User", r"EXAMPLE\jdoe"),
+                      ("Path", home + r"\Documents\ArcGIS\Projects\a.aprx"),
+                      ("Process Name",
+                       r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe")],
+                     3)), None)},
         zips={projects + r"\Addresses.aprx":
                   (aprx_texts(".", "Addresses.gdb", 30), False)})
 
@@ -11967,6 +13979,7 @@ def _self_test_body():
     They send no packet to any host and write no report outside a temporary
     directory.
     """
+    import ctypes
     import io
     import shutil
     import tempfile
@@ -13038,6 +15051,12 @@ def _self_test_body():
                                               "NETWORK")["fix"],
           "and the fix no longer tells the editor to leave OneDrive for a "
           "backup that stays local")
+    check(all("not on this computer" not in decide_backup(
+        "c", {"CreateProjectBackups": "True",
+              "CreateProjectBackupsIntervalMinutes": "3"},
+        "ONEDRIVE", version)["result"] for version in (None, "3.6", "3.8")),
+          "and it does not call a OneDrive folder a place that is not on "
+          "this computer  <-- pinned defect")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
                         "LOCAL")["status"] == "Info",
@@ -14121,7 +16140,7 @@ def _self_test_body():
           "plenty installed but nearly none free warns")
     check(decide_memory(32.0, 12.0)["status"] == "Pass", "and a healthy box passes")
     mem = decide_memory(32.0, 12.0)
-    check("Total 32.0 GB; free 12.0 GB" in mem["observed"]
+    check("Total 32.0 GB; free 12.0 GB" in _join(mem["observed"])
           and "32.0 GB of memory" in mem["result"],
           "the Found line and the Result line print memory to one decimal  "
           "<-- pinned defect")
@@ -14141,6 +16160,117 @@ def _self_test_body():
           "under it warns")
     check("1.9 GB of 32.0 GB" in decide_memory(32.0, 1.9)["result"],
           "the free-memory warning prints the total with one decimal too")
+
+    # PF-12: commit limit, page file and low-memory events.
+    gib = 1024 ** 3
+
+    def commit_of(total, limit, peak=None):
+        return {"commit_total": int(total * gib),
+                "commit_limit": int(limit * gib),
+                "commit_peak": int((peak or total) * gib),
+                "physical_total": int(31.73 * gib)}
+
+    check([parse_paging_files(v) for v in (
+        None, [], [""], ["?:\\pagefile.sys"], ["C:\\pagefile.sys 0 0"],
+        ["C:\\pagefile.sys"], ["C:\\pagefile.sys 4096 8192"],
+        ["C:\\pagefile.sys 4096 8192", "D:\\pagefile.sys 0 0"],
+        "C:\\pagefile.sys 4096 8192", 7)]
+        == [None, "none", "none", "managed", "managed", "managed", "fixed",
+            "managed", "fixed", None],
+        "the page file setting is read as unknown, none, managed or fixed, "
+        "and a missing value is unknown, never none  <-- pinned defect")
+    managed = decide_memory(31.73, 12.0, commit_of(24.78, 44.23, 26.0),
+                            "managed", 0)
+    check(managed["status"] == "Pass" and managed["fix"] == ""
+          and "44.2 GiB limit (56%)" in _join(managed["observed"])
+          and "system-managed" in _join(managed["observed"]),
+          "a system-managed page file with a commit limit of 1.39 times the "
+          "memory is a Pass: a limit under 1.5 times RAM was never a fault "
+          "<-- pinned defect")
+    check("Total 31.7 GB" in _join(managed["observed"])
+          and "peak since boot 26.0 GiB (59% of the current limit)"
+          in _join(managed["observed"]),
+          "and the base reading and the peak commit are still shown")
+    check(decide_memory(31.73, 12.0, commit_of(95, 100), "managed",
+                        0)["status"] == "Pass",
+          "commit at 95% on a system-managed page file is no Warn: Windows "
+          "grows the file at 90% by design")
+    fixed_hot = decide_memory(31.73, 12.0, commit_of(95, 100), "fixed", 0)
+    check(fixed_hot["status"] == "Warn" and "95%" in fixed_hot["result"]
+          and "fixed-size" in fixed_hot["result"]
+          and "UNCONFIRMED" in fixed_hot["detail"],
+          "commit at 95% on a fixed-size page file warns, and the detail "
+          "says the threshold is proposed")
+    check(decide_memory(31.73, 12.0, commit_of(90, 100), "fixed",
+                        0)["status"] == "Warn"
+          and decide_memory(31.73, 12.0, commit_of(89.9, 100), "fixed",
+                            0)["status"] == "Pass",
+          "the 90% boundary is a Warn at 90 and a Pass just under")
+    check(decide_memory(31.73, 12.0, commit_of(95, 100), None,
+                        0)["status"] == "Pass",
+          "a page file setting that was not read gives no ratio verdict")
+    nopage = decide_memory(31.73, 12.0, commit_of(10, 31), "none", 0)
+    check(nopage["status"] == "Warn" and "No page file" in nopage["result"]
+          and "slightly less than" in nopage["result"]
+          and "dump" in nopage["result"] and "page file" in nopage["fix"],
+          "no page file warns, and says the limit is slightly under the "
+          "installed memory")
+    check(decide_memory(31.73, 12.0, None, None, None)["status"] == "Pass"
+          and "unknown" in _join(decide_memory(
+              31.73, 12.0, None, None, None)["observed"])
+          and "Page file: not read" in _join(decide_memory(
+              31.73, 12.0, None, None, None)["observed"]),
+          "an unreadable commit figure and page file leave the base verdict "
+          "and say unknown")
+    check(decide_memory(31.73, 12.0, {"commit_limit": 0}, "fixed",
+                        0)["status"] == "Pass",
+          "a commit limit of zero is no ratio, not a division by zero")
+    two_events = decide_memory(31.73, 12.0, commit_of(10, 44), "managed", 2)
+    check(two_events["status"] == "Warn"
+          and "2 low virtual memory event(s)" in two_events["result"]
+          and "evidence of a past low-memory event" in two_events["result"],
+          "two low-memory events warn, worded as a past event")
+    check("Low virtual memory events (Resource-Exhaustion-Detector 2004) in "
+          "the last 14 days: 2." in _join(two_events["observed"]),
+          "and the count is shown")
+    unread = decide_memory(31.73, 12.0, commit_of(10, 44), "managed", None)
+    check(unread["status"] == "Pass" and "14 days: not read."
+          in _join(unread["observed"]),
+          "a count DL-13 never wrote reads not read, never zero  "
+          "<-- pinned defect")
+    check("14 days: 0." in _join(decide_memory(
+        31.73, 12.0, commit_of(10, 44), "managed", 0)["observed"]),
+        "while a count of zero reads zero")
+    stays_fail = decide_memory(8.0, 4.0, commit_of(10, 44), "none", 3)
+    check(stays_fail["status"] == "Fail"
+          and "page file" in stays_fail["result"]
+          and "at least 16 GB" in stays_fail["result"],
+          "a machine that fails on memory stays Fail and also lists the "
+          "pressure findings")
+    low_free = decide_memory(32.0, 1.0, commit_of(10, 44), "managed", 1)
+    check(low_free["status"] == "Warn" and "Only 1.0 GB" in low_free["result"]
+          and "low virtual memory" in low_free["result"],
+          "low free memory and a past event are both stated")
+    check(decide_memory(None, None, commit_of(95, 100), "none", 5)["status"]
+          == "Info", "memory that was not read stays Info whatever else was "
+          "read")
+    pf_env = FakeEnv(mem=(31.73, 12.0), perf=commit_of(95, 100), reg={
+        MEMORY_MGMT_KEY: {"PagingFiles": ["C:\\pagefile.sys 4096 8192"]}})
+    check(probe_memory(pf_env, {})["status"] == "Warn"
+          and probe_memory(pf_env, {"low_vm_events": 0})["status"] == "Warn",
+          "probe_memory reads the commit figures and the page file setting")
+    check(probe_memory(FakeEnv(mem=(31.73, 12.0)), {})["status"] == "Pass"
+          and probe_memory(FakeEnv(mem=(31.73, 12.0), reg={
+              MEMORY_MGMT_KEY: {"PagingFiles": [""]}}), {})["status"]
+          == "Warn",
+          "no registry value is unknown and Pass, an empty one is no page "
+          "file and Warn")
+    check(probe_memory(FakeEnv(mem=(31.73, 12.0)), {"low_vm_events": 2}
+                       )["status"] == "Warn",
+          "and the DL-13 count reaches PF-12 through the facts")
+    class_off = type("OffEnv", (FakeEnv,), {"windows": False})
+    check(Env.perf_info(class_off()) is None,
+          "off Windows no commit figure is read")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
     check(decide_disk([("C:\\", 500 * 1024 ** 3, 300 * 1024 ** 3,
@@ -14258,9 +16388,317 @@ def _self_test_body():
           "and the same guid in upper case, because powercfg prints either")
     check(decide_power_plan("other-guid", "Ultimate Performance")["status"]
           == "Pass", "and a renamed one passes by its name")
-    check(decide_power_plan("other-guid", "Balanced")["status"] == "Warn",
-          "balanced warns, because a parked processor lengthens the window in "
-          "which a save can time out")
+    check(decide_power_plan("other-guid", "Balanced", 2, False, False,
+                            None)["status"] == "Warn",
+          "balanced on a desktop warns, because a parked processor lengthens "
+          "the window in which a save can time out")
+    check(decide_power_plan("other-guid", "Balanced")["status"] == "Info"
+          and decide_power_plan("other-guid", "Balanced")["measured"] is False,
+          "a plan name alone is not enough to warn: with no processor class "
+          "read, balanced is undetermined, not a verdict in English only")
+    duck_power = ("8ae61178-2c55-43f2-afb2-f83725823657",
+                  "optimizerDuck PowerPlan", 1, False, False, None)
+    duck = decide_power_plan(*duck_power)
+    check(duck["status"] == "Pass"
+          and make_check(**duck)["status"] == "Pass",
+          "a tuned plan called optimizerDuck PowerPlan passes by its "
+          "processor class, because its name and guid match nothing  "
+          "<-- pinned defect")
+    german = decide_power_plan("11111111-2222-3333-4444-555555555555",
+                               u"H\u00f6chstleistung (2)", 1, False, False,
+                               None)
+    check(german["status"] == "Pass",
+          "a duplicated, translated high performance plan passes by its "
+          "processor class  <-- pinned defect")
+    check(decide_power_plan("11111111-2222-3333-4444-555555555555",
+                            "Ausbalanciert", 2, False, False,
+                            None)["status"] == "Warn",
+          "and a translated balanced plan on a desktop still warns")
+    saver = decide_power_plan("g", "Energiesparmodus", 0, False, False, None)
+    check(saver["status"] == "Warn" and "power saver" in saver["result"]
+          and saver["impact"] and saver["fix"],
+          "a power saver plan on a desktop warns, names its class and says "
+          "what to do")
+    modern = decide_power_plan("g", "Balanced", 2, True, True, None)
+    check(modern["status"] == "Info" and modern["measured"] is True
+          and "Modern Standby" in modern["result"]
+          and "Power mode" in modern["fix"],
+          "a Modern Standby PC on a balanced plan is Info that points at the "
+          "Power mode setting, not a Warn with a plan it does not have")
+    check(decide_power_plan("g", "Balanced", 2, False, True,
+                            None)["status"] == "Info",
+          "a laptop on a balanced plan is Info: mains and battery cannot be "
+          "told apart")
+    check(decide_power_plan("g", "Balanced", 2, False, False, None,
+                            True)["status"] == "Info",
+          "a virtual machine is Info, because the host decides the speed")
+    check(decide_power_plan("g", "Balanced", 2, False, False,
+                            POWER_OVERLAY_BEST.upper())["status"] == "Pass",
+          "the Best performance power mode passes on any plan, in any case")
+    check(decide_power_plan("g", "Balanced", 2, False, False,
+                            "961cc777-2547-4f9d-8174-7d86181b8a7a"
+                            )["status"] == "Warn",
+          "and another power mode does not")
+    for odd in (None, 7):
+        unread = decide_power_plan("g", "Balanced", odd, False, False, None)
+        check(unread["status"] == "Info" and unread["measured"] is False,
+              "a processor class of %r is undetermined, not a verdict" % odd)
+    for aoac, batteries in ((None, False), (False, None)):
+        unread = decide_power_plan("g", "Balanced", 2, aoac, batteries, None)
+        check(unread["status"] == "Info" and unread["measured"] is False,
+              "a plan on a PC whose battery or standby model is unreadable "
+              "(%r, %r) is undetermined, never a Warn for a laptop  "
+              "<-- pinned defect" % (aoac, batteries))
+    check(is_virtual_machine("LENOVO", "90UT000GUS") is False
+          and is_virtual_machine("Alienware", "Aurora R15") is False
+          and is_virtual_machine("Dell Inc.", "XPS 15 9520") is False,
+          "firmware strings of real hardware are not a virtual machine")
+    check(all([is_virtual_machine(m, p) for m, p in (
+        ("Microsoft Corporation", "Virtual Machine"),
+        ("VMware, Inc.", "VMware7,1"), ("QEMU", "Standard PC (Q35)"),
+        ("Xen", "HVM domU"), ("innotek GmbH", "VirtualBox"),
+        ("Google", "Google Compute Engine"), ("Amazon EC2", "m5.large"),
+        ("Red Hat", "KVM"), ("Parallels Software", "Parallels"))]),
+          "the firmware strings of the common hypervisors are a virtual "
+          "machine")
+    check(is_virtual_machine(None, "") is None
+          and is_virtual_machine("", None) is None,
+          "no firmware strings is unknown, not hardware")
+    vm_env = FakeEnv(reg={BIOS_KEY: {"SystemManufacturer": "VMware, Inc.",
+                                     "SystemProductName": "VMware7,1"}},
+                     power=("g", "Balanced", 2, False, False, None))
+    check(vm_env.virtual_machine() is True and FakeEnv().virtual_machine()
+          is None and probe_power_plan(vm_env, {})["status"] == "Info",
+          "the probe reads the firmware strings and a guest is Info")
+    check(probe_power_plan(FakeEnv(power=duck_power), {})["status"] == "Pass"
+          and probe_power_plan(FakeEnv(), {})["measured"] is False,
+          "the probe passes the tuned plan and leaves an unreadable one "
+          "undetermined")
+    plan_script = [code for t, w, code in cleanup_scripts(
+        {"id": "PF-15", "status": "Warn", "observed": "", "detail": ""})][0]
+    check("GUID:" not in plan_script and "[regex]::Match" in plan_script
+          and "if (-not $before)" in plan_script
+          and plan_script.index("if (-not $before)")
+          < plan_script.index("powercfg /setactive"),
+          "the plan switch finds the old plan by the shape of its guid, not "
+          "an English label, and changes nothing if it cannot  "
+          "<-- pinned defect")
+
+    # PF-45: Efficiency mode, battery saver and the power mode slider.
+    performance = "ded574b5-45a0-4f42-8737-46345c09c238"
+    battery_mode = "961cc777-2547-4f9d-8174-7d86181b8a7a"
+
+    def eff(status=(1, 0), ac_mode=performance, dc_mode=None, off=None,
+            procs=()):
+        # make_check applies the same refusal a real run does
+        return make_check(**decide_power_efficiency(
+            status, ac_mode, dc_mode, off, list(procs)))
+
+    quiet = eff()
+    check(quiet["status"] == "Pass" and quiet["measured"] is True
+          and "not running in this session" in quiet["result"]
+          and "not measured" in quiet["observed"],
+          "on mains with the slider at best performance and Pro closed, the "
+          "system part passes and says the process state was not measured")
+    check(eff(status=(1, 1))["status"] == "Warn"
+          and "Battery saver" in eff(status=(1, 1))["result"],
+          "Battery saver on warns")
+    check(eff(status=(0, 0))["status"] == "Info",
+          "running on battery is Info")
+    check(eff(status=(255, 0))["status"] == "Info"
+          and "cannot tell" in eff(status=(255, 0))["observed"],
+          "a mains state Windows cannot tell is Info, not a guess")
+    check(eff(ac_mode=battery_mode)["status"] == "Info"
+          and eff(ac_mode="{961CC777-2547-4F9D-8174-7D86181B8A7A}")["status"]
+          == "Info",
+          "the Better Battery power mode is Info, in braces and upper case "
+          "too")
+    zero_mode = eff(ac_mode="00000000-0000-0000-0000-000000000000")
+    check(eff(ac_mode=None)["status"] == "Pass"
+          and zero_mode["status"] == "Pass"
+          and "not set, so Better Performance" in zero_mode["observed"],
+          "a missing or all-zero power mode is the default, not an error, "
+          "and is reported as the default")
+    battery_only = eff(status=(0, 0), ac_mode=battery_mode, dc_mode=None)
+    check(battery_only["status"] == "Info"
+          and "Better Battery" not in battery_only["result"],
+          "on battery the battery value decides: an absent one is the "
+          "default, so only the battery Info remains and the mains value is "
+          "not read  <-- pinned defect")
+    check(eff(status=(1, 0), ac_mode=performance,
+              dc_mode=battery_mode)["status"] == "Pass",
+          "and on mains the battery value is not read")
+    unknown_source = eff(status=(255, 0), ac_mode=battery_mode)
+    check("Better Battery" in unknown_source["result"]
+          and "mains value was used" in unknown_source["observed"],
+          "an unknown power source reads the mains value and says so")
+
+    idle = IDLE_PRIORITY_CLASS
+    check(eff(procs=[(10, idle, False)])["status"] == "Warn"
+          and "Task Manager" in eff(procs=[(10, idle, False)])["fix"],
+          "a Pro process at idle priority is Efficiency mode: Warn, and the "
+          "fix names Task Manager  <-- pinned defect")
+    check(eff(procs=[(10, 0x20, True)])["status"] == "Warn",
+          "the EcoQoS bit with normal priority warns")
+    check(eff(procs=[(10, 0x20, None)])["status"] == "Pass"
+          and eff(procs=[(10, 0x20, False)])["status"] == "Pass",
+          "a failed EcoQoS read with normal priority is Pass, not a throttle: "
+          "the call is documented as unsupported")
+    two = eff(procs=[(10, 0x20, False), (11, idle, False)])
+    check(two["status"] == "Warn" and "PID 11" in two["result"]
+          and "PID 10" not in two["result"],
+          "of two Pro processes the idle one is named and the other is not")
+    check(eff(procs=[(10, BELOW_NORMAL_PRIORITY_CLASS, False)])["status"]
+          == "Info",
+          "below-normal priority is Info: it is not Efficiency mode's "
+          "signature")
+    denied = eff(procs=[(10, None, None)])
+    check(denied["status"] == "Info" and denied["measured"] is False
+          and "state not read" in denied["observed"],
+          "a Pro process that cannot be opened is Info and unmeasured, never "
+          "Pass  <-- pinned defect")
+    half = eff(procs=[(10, None, None), (11, 0x20, False)])
+    check(half["status"] == "Info" and half["measured"] is False
+          and eff(procs=[(10, None, None), (11, idle, False)])["status"]
+          == "Warn",
+          "one process unread beside one fine is still Info, and an unread "
+          "one never hides a measured Efficiency mode")
+    listing_failed = make_check(**decide_power_efficiency(
+        (1, 0), performance, None, None, None))
+    check(listing_failed["status"] == "Info"
+          and listing_failed["measured"] is False,
+          "a process list that failed is Info: Pro may be throttled")
+    check(eff(off=1)["status"] == "Pass"
+          and "PowerThrottlingOff = 1" in eff(off=1)["observed"],
+          "PowerThrottlingOff is observed and decides nothing")
+    unread_power = eff(status=None, ac_mode=None)
+    check(unread_power["status"] == "Info"
+          and unread_power["measured"] is False,
+          "an unreadable power state is Info and unmeasured")
+    check(eff(status=None, ac_mode=None,
+              procs=[(10, idle, False)])["status"] == "Warn",
+          "but an Efficiency mode that was measured still warns")
+    check(eff(status=(0, 1), procs=[(10, idle, True)])["status"] == "Warn"
+          and eff()["fix"] == "" and eff(status=(1, 1))["fix"] != "",
+          "a Pass carries no fix text and a Warn does")
+
+    # PF-46: Windows, processor and architecture.
+    full_cpu = dict(logical=16, physical=8, avx=True, avx2=True,
+                    native=MACHINE_AMD64)
+
+    def plat(build=26100, kind="Client", pro="3.8.1", **cpu):
+        merged = dict(full_cpu)
+        merged.update(cpu)
+        return make_check(**decide_platform(build, kind, pro, merged))
+
+    good = plat()
+    check(good["status"] == "Pass" and good["measured"] is True
+          and "26100" in good["result"],
+          "Windows 11, 8 cores and 16 threads with AVX and AVX2 on x64 passes")
+    check(plat(19045)["status"] == "Warn" and "Windows 11" in
+          plat(19045)["result"],
+          "Windows 10 build 19045 with Pro 3.8 warns  <-- pinned defect")
+    unknown_pro = plat(19045, pro=None)
+    check(plat(19045, pro="3.6.2")["status"] == "Pass"
+          and unknown_pro["status"] == "Pass",
+          "and the same build with Pro 3.6, or an unknown Pro, has no OS "
+          "verdict: the list was read for 3.8")
+    check("Windows build 19045" not in unknown_pro["result"]
+          and "Pro release is unknown" in unknown_pro["result"]
+          and "The Windows list was not applied." in unknown_pro["observed"]
+          and "Windows build 26100" in plat()["result"]
+          and "The Windows list was not applied."
+          not in plat()["observed"]
+          and "Pro 3.8 and later" in plat(19045, pro="3.6.2")["result"],
+          "a Pass that skipped the Windows list does not claim the build "
+          "meets the requirements  <-- pinned defect")
+    check(plat(21999)["status"] == "Warn" and plat(22000)["status"] == "Pass",
+          "the client floor is build 22000")
+    check(plat(17763, "Server")["status"] == "Pass"
+          and plat(20348, "Server")["status"] == "Pass",
+          "Server 2019 and 2022 are below 22000 and are listed: no Warn  "
+          "<-- pinned defect")
+    check(plat(14393, "Server")["status"] == "Warn"
+          and plat(17762, "Server")["status"] == "Warn",
+          "a server older than 2019 warns")
+    check(plat(20348, "Server Core")["status"] == "Warn"
+          and plat(20348, "Nano Server")["status"] == "Warn"
+          and plat(20348, "Server Core", pro=None)["status"] == "Warn",
+          "Server Core and Nano Server warn: Pro needs Desktop Experience")
+    check(plat(native=MACHINE_ARM64)["status"] == "Warn"
+          and "ARM64" in plat(native=MACHINE_ARM64)["result"],
+          "native ARM64 warns, even when this Python runs emulated as x64")
+    check(plat(logical=1, physical=1)["status"] == "Warn"
+          and plat(logical=3, physical=2)["status"] == "Warn"
+          and "derived from" in plat(logical=3)["result"],
+          "fewer than 4 logical processors warns, and the text says the "
+          "figure is derived from 2 cores with SMT")
+    check(plat(logical=4, physical=2)["status"] == "Info"
+          and plat(physical=3)["status"] == "Info"
+          and plat(physical=4)["status"] == "Pass",
+          "2 cores with 4 threads, or 3 cores, is Info; 4 cores passes")
+    check(plat(avx2=False)["status"] == "Info"
+          and "AVX2" in plat(avx2=False)["result"],
+          "no AVX2 is Info")
+    check(plat(avx=False, avx2=False)["status"] == "Warn"
+          and "Hypervisors can mask AVX" in plat(avx=False)["result"],
+          "no AVX warns and says a hypervisor can mask it")
+    old_build = plat(10240, "Client", pro="3.6", physical=2, avx=False,
+                     avx2=False)
+    check(old_build["status"] == "Info" and old_build["measured"] is False
+          and "AVX" in old_build["result"]
+          and "2 physical core(s)" in old_build["result"],
+          "before build 14393 the AVX answers are not trusted: Info, not a "
+          "Warn off a constant the system does not know  <-- pinned defect")
+    unread_build = make_check(**decide_platform(None, None, "3.8",
+                                                dict(full_cpu)))
+    check(unread_build["status"] == "Info"
+          and unread_build["measured"] is False,
+          "an unreadable build is Info and unmeasured")
+    check(make_check(**decide_platform(None, None, "3.8",
+                                       dict(full_cpu, logical=2)))["status"]
+          == "Warn",
+          "but a measured core count still warns without the build")
+    unseen_cores = plat(physical=None)
+    check(unseen_cores["status"] == "Pass"
+          and "Physical cores = <not read>" in unseen_cores["observed"],
+          "an unread physical core count is not guessed from the logical "
+          "one, and no Info is made of it")
+    nothing_read = make_check(**decide_platform(None, None, None, None))
+    check(nothing_read["status"] == "Info"
+          and nothing_read["measured"] is False,
+          "no reads at all is Info and unmeasured")
+    check(plat(logical=None)["status"] == "Info"
+          and plat(native=None)["status"] == "Info"
+          and plat(avx=None)["status"] == "Info",
+          "an unread logical count, architecture or AVX is Info, never Pass")
+
+    check(parse_tasklist_pids('"ArcGISPro.exe","9120","Console","1","2,100 K"\r\n'
+                              '"other.exe","7","Console","1","1 K"\r\n',
+                              "ArcGISPro.exe") == [9120],
+          "tasklist CSV rows give the PID of the matching image only, and a "
+          "comma inside a memory figure is not a column")
+    check(parse_tasklist_pids("INFO: No tasks are running which match the "
+                              "specified criteria.\r\n", "ArcGISPro.exe") == []
+          and parse_tasklist_pids("", "ArcGISPro.exe") == []
+          and parse_tasklist_pids('"ArcGISPro.exe","x"\r\n',
+                                  "ArcGISPro.exe") == [],
+          "a localized no-tasks message, empty output and a row with no "
+          "number are no PIDs, whatever language Windows speaks")
+
+    def core(relationship, size):
+        return struct.pack("<II", relationship, size) + b"\0" * (size - 8)
+
+    check(count_core_records(core(0, 32) + core(2, 48) + core(0, 32)) == 2,
+          "core records are counted by walking each record's own Size, and a "
+          "cache record between them is skipped")
+    check(count_core_records(b"") is None
+          and count_core_records(core(2, 48)) is None
+          and count_core_records(core(0, 32)[:20]) is None
+          and count_core_records(struct.pack("<II", 0, 0) + b"\0" * 8) is None
+          and count_core_records(b"\0" * 4) is None,
+          "an empty, core-free, truncated or zero-size buffer is unread, and "
+          "a zero Size cannot loop forever")
 
     check(decide_roaming(None, 0, 0)["status"] == "Info",
           "an unreadable profile state is undetermined")
@@ -14268,6 +16706,157 @@ def _self_test_body():
           "a local profile passes")
     check(decide_roaming(True, 100, 2)["status"] == "Warn",
           "a roaming profile carrying the settings folder warns")
+
+    # PF-26 across profile redirection and profile containers
+    shell_key = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
+                 r"\User Shell Folders")
+    fslogix_key = r"HKLM\SOFTWARE\FSLogix\Profiles"
+    fslogix_policy = r"HKLM\SOFTWARE\Policies\FSLogix\Profiles"
+    session_key = fslogix_key + r"\Sessions\S-1-5-21-1"
+
+    def roaming_for(setup=None):
+        env = fake_healthy()
+        if setup:
+            setup(env)
+        return probe_roaming(env, {})
+
+    def set_var(name, value):
+        def setup(env):
+            env._env[name] = value
+        return setup
+
+    def set_reg(key, **values):
+        def setup(env):
+            env._reg.setdefault(_norm(key), {}).update(values)
+        return setup
+
+    def several(*setups):
+        def setup(env):
+            for each in setups:
+                each(env)
+        return setup
+
+    check(roaming_for()["status"] == "Pass"
+          and "local disk" in roaming_for()["result"],
+          "a local profile with local AppData passes")
+    check(decide_roaming(False, 100, 2, ["APPDATA = \\\\fs01\\x"])["status"]
+          == "Warn" and decide_roaming(None, 0, 0, ["APPDATA = \\\\fs01\\x"])
+          ["status"] == "Warn",
+          "a redirected folder warns even when the roaming flag is unreadable")
+    redirected = roaming_for(set_var(
+        "APPDATA", r"\\fs01\redir$\editor\AppData\Roaming"))
+    check(redirected["status"] == "Warn"
+          and "APPDATA" in redirected["result"],
+          "APPDATA on a UNC path warns, where it used to pass  "
+          "<-- pinned defect")
+    check(roaming_for(set_var("LOCALAPPDATA", r"\\fs01\redir$\editor\Local"))
+          ["status"] == "Warn",
+          "LOCALAPPDATA on a UNC path warns")
+    check(roaming_for(set_reg(shell_key, AppData=r"\\fs01\redir$\editor"))
+          ["status"] == "Warn"
+          and roaming_for(set_reg(shell_key, **{
+              "Local AppData": r"\\fs01\redir$\editor\Local"}))["status"]
+          == "Warn",
+          "a User Shell Folders AppData or Local AppData on a UNC path warns")
+    on_z = fake_healthy()
+    on_z._reg[_norm(shell_key)]["AppData"] = r"Z:\editor\AppData\Roaming"
+    check(probe_roaming(on_z, {})["status"] == "Pass",
+          "a drive letter is local until it is known to be mapped")
+    on_z._netdrives = ["Z:"]
+    mapped = probe_roaming(on_z, {})
+    check(mapped["status"] == "Warn"
+          and "User Shell Folders AppData = Z:" in "\n".join(mapped["observed"]),
+          "User Shell Folders AppData on a mapped Z: warns, which needs the "
+          "network drives passed in")
+    homeshare = fake_healthy()
+    homeshare._env["HOMESHARE"] = r"\\fs01\home\editor"
+    homeshare._reg[_norm(shell_key)]["AppData"] = r"%HOMESHARE%\AppData"
+    check(probe_roaming(homeshare, {})["status"] == "Warn",
+          "a User Shell Folders value is expanded before it is judged, so a "
+          "%HOMESHARE% redirect is seen")
+    on_z._reg[_norm(shell_key)]["AppData"] = r"%USERPROFILE%\AppData\Roaming"
+    check(probe_roaming(on_z, {})["status"] == "Pass",
+          "an expanded User Shell Folders value on the local disk passes")
+    on_z._reg.pop(_norm(shell_key))
+    check(probe_roaming(on_z, {})["status"] == "Pass",
+          "an absent User Shell Folders value is the Windows default, not a "
+          "finding")
+    unc_config = fake_healthy()
+    unc_config._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "UserConfigLocationRoaming"] = r"\\fs01\settings\user.config"
+    unc_config._tree[_norm(r"\\fs01\settings")] = (
+        r"\\fs01\settings", [("user.config", 900, 1, 0, False)])
+    check(probe_roaming(unc_config, {})["status"] == "Warn"
+          and "Pro user.config" in probe_roaming(unc_config, {})["result"],
+          "a user.config on a UNC path warns")
+
+    attached = set_reg(fslogix_key, Enabled=1)
+    session_ok = set_reg(session_key, Status=0, Reason=0)
+    container = roaming_for(several(attached, session_ok))
+    check(container["status"] == "Info"
+          and "profile container stored over SMB" in container["result"],
+          "FSLogix enabled with an attached session is Info")
+    check(roaming_for(several(set_reg(fslogix_policy, Enabled=1), session_ok))
+          ["status"] == "Info",
+          "the FSLogix policy key enables it as well")
+    check(roaming_for(several(attached, set_reg(session_key, Status=0,
+                                                Reason=3)))["status"] == "Pass",
+          "an FSLogix session with Reason 3 (a local profile exists) is not "
+          "attached, so no Info  <-- pinned defect")
+    check(roaming_for(several(attached, set_reg(session_key, Status=1,
+                                                Reason=0)))["status"] == "Pass",
+          "an FSLogix session with a non-zero Status is not attached")
+    check(roaming_for(attached)["status"] == "Pass",
+          "FSLogix enabled without a session key is no Info")
+    check(roaming_for(several(set_reg(fslogix_key, Enabled=0), session_ok))
+          ["status"] == "Pass",
+          "FSLogix disabled with a session key left behind is no Info")
+    check(roaming_for(set_reg(session_key, Status=0, Reason=0))["status"]
+          == "Pass",
+          "a session key without FSLogix enabled is no Info")
+    stale = fake_healthy()
+    stale._reg[_norm(
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+        r"\S-1-5-21-1")]["ProfileImagePath"] = r"C:\Users\other"
+    attached(stale)
+    session_ok(stale)
+    check(probe_roaming(stale, {})["status"] == "Info"
+          and probe_roaming(stale, {}).get("measured") is False,
+          "with no profile matched, FSLogix cannot be tied to this account")
+
+    citrix = fake_healthy()
+    citrix._reg[_norm(CITRIX_UPM_KEY)] = {"PathToUserStore": "x"}
+    upm = probe_roaming(citrix, {})
+    check(upm["status"] == "Info" and "may be in use" in upm["result"]
+          and "every write" not in upm["result"],
+          "a Citrix Profile Management policy is Info, worded as may be in "
+          "use")
+    citrix_subkey = fake_healthy()
+    citrix_subkey._subkeys[_norm(CITRIX_UPM_KEY)] = ["Child"]
+    check(probe_roaming(citrix_subkey, {})["status"] == "Info",
+          "a Citrix policy key holding only a subkey counts as present")
+    both = fake_healthy()
+    attached(both)
+    session_ok(both)
+    both._reg[_norm(CITRIX_UPM_KEY)] = {"PathToUserStore": "x"}
+    check("FSLogix" in probe_roaming(both, {})["result"]
+          and "Citrix" in probe_roaming(both, {})["result"],
+          "both containers are named when both are present")
+    warn_and_container = fake_healthy()
+    warn_and_container._env["APPDATA"] = r"\\fs01\editor\Roaming"
+    attached(warn_and_container)
+    session_ok(warn_and_container)
+    result = probe_roaming(warn_and_container, {})
+    check(result["status"] == "Warn"
+          and "FSLogix profile container attached = True"
+          in "\n".join(result["observed"]),
+          "a Warn beats the container Info, and still lists the container")
+    check(decide_roaming(None, 0, 0, (), True, False).get("measured") is False,
+          "an unreadable roaming state stays unmeasured even with a container")
+    mixed = decide_roaming(True, 100, 2, ["APPDATA = \\\\fs01\\x"])
+    check("roaming profile" in mixed["result"]
+          and "AppData is on a network path" in mixed["result"],
+          "a roaming profile and a redirected folder are both named")
 
     check(decide_symbology(None)["status"] == "Info",
           "the symbology check is always Info: no client setting was found "
@@ -14307,6 +16896,16 @@ def _self_test_body():
     check(decide_nic([("Eth", "e", "Disabled"), ("Usb", "u", "Unsupported")],
                      None)["status"] == "Pass",
           "Disabled and Unsupported on every adapter passes")
+    nic_default = decide_nic([("Eth", "e", "Disabled"), ("Dock", "d",
+                                                          "Default")], None)
+    check(nic_default["status"] == "Info" and nic_default["measured"] is False
+          and "Default" in "\n".join(nic_default["observed"]),
+          "an adapter whose class key holds no power-off override is the "
+          "driver default, which is not a reading: Info, never Pass or Warn  "
+          "<-- pinned defect")
+    check(decide_nic([("Eth", "e", "Default"), ("Wi-Fi", "w", "Enabled")],
+                     None)["status"] == "Warn",
+          "while an adapter that reads Enabled still warns beside it")
 
     check(parse_events("Access is denied.") is None,
           "a reply that is not XML is an unread log, not an empty one  "
@@ -14318,8 +16917,16 @@ def _self_test_body():
                                      ["ArcGISPro.exe"], 2)))
     check(parsed == [{"provider": "Application Hang", "id": 1002, "level": 2,
                       "when": "2026-09-02 14:31:07",
-                      "data": ["ArcGISPro.exe"]}],
+                      "data": ["ArcGISPro.exe"], "named": {}}],
           "an event is read for its provider, id, level, UTC time and data")
+    named = parse_events(event_xml(("Microsoft-Windows-Resource-Exhaustion-"
+                                    "Detector", 2004, "2026-09-02T14:31:07",
+                                    [("Process_0_Name", "chrome.exe"),
+                                     "unnamed"], 3)))[0]
+    check(named["named"] == {"Process_0_Name": "chrome.exe"}
+          and named["data"] == ["chrome.exe", "unnamed"],
+          "a Data field with a Name is also kept by name, and the plain "
+          "data list is unchanged")
     odd = ("<Events><Event xmlns='http://schemas.microsoft.com/win/2004/08/"
            "events/event'><EventData/></Event><Event xmlns='http://schemas."
            "microsoft.com/win/2004/08/events/event'><System><EventID>x"
@@ -14409,17 +17016,303 @@ def _self_test_body():
           in _join(garbled_record["observed"]),
           "a reply that does not parse is reported as unreadable by name")
     flood = FakeEnv(events={"System": (event_xml(*[
-        ("EventLog", 6006, "2026-09-01T00:00:00", [], 4)] * EVENT_MAX),
-        None)})
+        ("Microsoft-Windows-Kernel-Power", 41, "2026-09-01T00:00:00", [],
+         1)] * EVENT_MAX), None)})
     check("System: capped" in _join(probe_events(flood, {})["observed"]),
           "two hundred events in one log is the cap, so older ones are said "
           "to be missing rather than absent")
     check(len([q for _log, q in event_queries()
-               if "timediff(@SystemTime) <= 1209600000" in q]) == 3,
+               if "timediff(@SystemTime) <= 1209600000" in q])
+          == len(event_queries()),
           "every query is bounded to fourteen days, in milliseconds")
     check("@Name='Application Hang'" in event_queries()[0][1],
           "and the Application query names the providers, not only the ids")
 
+    # DL-13 and the SMB channel that only administrators may read.
+    quiet_logs = {"Application": (event_xml(), None),
+                  "System": (event_xml(), None)}
+    non_admin = probe_events(FakeEnv(events=quiet_logs), {})
+    check(SMB_EVENT_LOG not in _join(non_admin["observed"])
+          and "Access is denied" not in _join(non_admin["observed"]),
+          "a run that is not elevated does not list the admin-only SMB log "
+          "as unreadable  <-- pinned defect")
+    check(SMB_NEEDS_ADMIN in _join(non_admin["observed"])
+          and non_admin["status"] == "Info"
+          and non_admin.get("measured") is not False,
+          "it says that SMB events need an elevated run, and the quiet "
+          "Application and System logs still decide")
+    blind_non_admin = probe_events(FakeEnv(), {})
+    check(blind_non_admin.get("measured") is False
+          and SMB_NEEDS_ADMIN in _join(blind_non_admin["observed"]),
+          "a run that is not elevated and cannot read Application or System "
+          "is still not measured  <-- pinned defect")
+    elevated_gap = probe_events(FakeEnv(admin=True, events=quiet_logs), {})
+    check(SMB_EVENT_LOG + ": unreadable" in _join(elevated_gap["observed"])
+          and SMB_NEEDS_ADMIN not in _join(elevated_gap["observed"]),
+          "an elevated run that cannot read the SMB log lists it as "
+          "unreadable, whatever the reason")
+    elevated_smb = probe_events(FakeEnv(admin=True, events=dict(
+        quiet_logs, **{SMB_EVENT_LOG: (event_xml(
+            ("Microsoft-Windows-SMBClient", 30999, "2026-09-02T14:29:55",
+             [r"\\files\gis"], 3)), None)})), {})
+    check("SMB client connectivity event 30999"
+          in _join(elevated_smb["observed"]),
+          "and an elevated run still reads the SMB log")
+    clm_env = FakeEnv(ps={"language_mode": ("ConstrainedLanguage", None),
+                          "smb": (None, "module could not be loaded"),
+                          "nic": (None, "module could not be loaded"),
+                          "defender": (None, "module could not be loaded")})
+    full_env = FakeEnv(ps={"language_mode": ("FullLanguage", None),
+                           "smb": (None, "module could not be loaded"),
+                           "nic": (None, "module could not be loaded"),
+                           "defender": (None, "module could not be loaded")})
+    for probe in (probe_smb, probe_nic, probe_defender):
+        blocked = probe(clm_env, {})
+        plain = probe(full_env, {})
+        check(blocked["status"] == "Info" and blocked["measured"] is False
+              and "Constrained Language Mode" in _join(blocked["observed"])
+              and "module could not be loaded" in _join(blocked["observed"]),
+              "%s names Constrained Language Mode in its Info when "
+              "PowerShell reports it  <-- pinned defect" % blocked["cid"])
+        check(plain["status"] == "Info"
+              and "Constrained" not in _join(plain["observed"]),
+              "and %s does not name it under FullLanguage" % plain["cid"])
+    check(run(clm_env, opts_with()).get("powershell_language_mode", "")
+          == "ConstrainedLanguage"
+          and run(FakeEnv(), opts_with()).get("powershell_language_mode",
+                                              "") is None,
+          "the JSON report carries the language mode, or null when unread")
+    check(SMB_NEEDS_ADMIN in _join(decide_events(
+        [], [], 2, [], [SMB_NEEDS_ADMIN])["observed"])
+        and decide_events([], [("Application", "x"), ("System", "y")], 2, [],
+                          [SMB_NEEDS_ADMIN]).get("measured") is False,
+          "the note is a line of its own and is left out of the count of "
+          "logs asked")
+
+    # DL-13: GPU resets, low virtual memory, disk errors, .NET crashes.
+    xpaths = " ".join([q for _log, q in event_queries()])
+    check("EventID=4101" in xpaths and "EventID=2004" in xpaths
+          and "EventID=1026" in xpaths and "@Name='Display'" in xpaths
+          and "@Name='.NET Runtime'" in xpaths,
+          "the queries ask for Display 4101, Resource-Exhaustion-Detector "
+          "2004 and .NET Runtime 1026, each with its provider")
+    check("EventID=129 and (Provider[@Name='storahci']" in xpaths
+          and "Provider[@Name='iaStorAVC'])" in xpaths,
+          "event 129 is asked for only with a storage provider name: "
+          "Hyper-V writes a 129 that is not a storage event  "
+          "<-- pinned defect")
+    check("starts-with" not in xpaths,
+          "and no query uses starts-with, which wevtutil rejects with "
+          "'This operator is unsupported' and which made the whole System "
+          "log read as unreadable on a real machine  <-- pinned defect")
+    check("EventID=98 and (Level=1 or Level=2 or Level=3)" in xpaths,
+          "Ntfs 98 is asked for at warning level or worse only")
+    check(len([1 for log, _q in event_queries() if log == "System"]) > 1
+          and len([1 for log, _q in event_queries()
+                   if log == "Application"]) == 2,
+          "each source has its own query, so one noisy provider cannot use "
+          "up the cap of another")
+    pro_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+    dotnet_blob = ("Application: %s\r\nFramework Version: v10.0.0\r\n"
+                   "Description: The process was terminated due to an "
+                   "unhandled exception." % pro_exe)
+    check("crashed" in classify_event("Application", ev(
+        ".NET Runtime", 1026, [dotnet_blob], level=2)) and ".NET" in
+        classify_event("Application", ev(".NET Runtime", 1026, [dotnet_blob])),
+        "a .NET Runtime 1026 whose first line names ArcGISPro.exe is a Pro "
+        "crash")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, [dotnet_blob.replace("Application: ",
+                                                   "Anwendung: ")])) is not
+        None, "and the label in front of the program name may be translated")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, ["Application: RemotePlay.exe\r\nFramework "
+                               "Version: v4.0"])) is None,
+        "a .NET 1026 for another program is not counted")
+    check(classify_event("Application", ev(
+        ".NET Runtime", 1026, ["Application: RemotePlay.exe\r\nStack: "
+                               "ArcGISPro.exe"])) is None,
+        "and only the first line of the block is searched")
+    check(classify_event("Application", ev(
+        "Some-Other-Provider", 1026, [dotnet_blob])) is None
+        and classify_event("Application", ev(
+            ".NET Runtime", 1000, [dotnet_blob])) is None,
+        "a 1026 from another provider, or another .NET event, is not counted")
+    check(classify_event("System", ev("Display", 4101)) is not None
+          and GPU_EVENT_PREFIX in classify_event("System",
+                                                  ev("Display", 4101)),
+          "a display driver reset is read from Display 4101")
+    check(classify_event("System", ev("Foo", 4101)) is None
+          and classify_event("Application", ev("Display", 4101)) is None,
+          "and only from that provider in the System log")
+    low_vm = ev(LOW_VM_PROVIDER, 2004, level=3)
+    low_vm["named"] = {"Process_0_Name": r"C:\Windows\System32\chrome.exe",
+                       "process_1_name": "ArcGISPro.exe", "Other": "x"}
+    low_vm_row = classify_event("System", low_vm)
+    check(LOW_VM_EVENT_PREFIX in low_vm_row
+          and "ArcGISPro.exe was one of the processes" in low_vm_row,
+          "a low virtual memory event names ArcGISPro.exe when it lists it, "
+          "whatever the case of the field name")
+    low_vm["named"] = {"Process_0_Name": r"C:\Windows\System32\chrome.exe"}
+    check(LOW_VM_EVENT_PREFIX in classify_event("System", low_vm)
+          and "ArcGISPro" not in classify_event("System", low_vm),
+          "and still counts when Pro is not among the processes, naming none")
+    check(classify_event("System", ev(LOW_VM_PROVIDER, 2004)) is not None
+          and classify_event("System", ev("Foo", 2004)) is None
+          and classify_event("System", ev(LOW_VM_PROVIDER, 2003)) is None,
+          "event 2004 is matched on its provider and its id")
+    for disk_id in (7, 51, 153):
+        check(DISK_EVENT_PREFIX in (classify_event(
+            "System", ev("disk", disk_id, level=2)) or ""),
+            "disk event %d is a disk error" % disk_id)
+    check(classify_event("System", ev("disk", 11)) is None
+          and classify_event("System", ev("Foo", 51)) is None,
+          "other disk ids, and another provider's 51, are not")
+    check(DISK_EVENT_PREFIX in (classify_event("System", ev(
+        "Ntfs", 55, level=2)) or "")
+        and DISK_EVENT_PREFIX in (classify_event("System", ev(
+            "Microsoft-Windows-Ntfs", 55, level=2)) or ""),
+        "Ntfs 55 is a file system error under either provider name")
+    for level, counted in ((1, True), (2, True), (3, True), (4, False),
+                           (0, False)):
+        check((classify_event("System", ev("Ntfs", 98, level=level))
+               is not None) is counted
+              and (classify_event("System", ev(
+                  "Microsoft-Windows-Ntfs", 98, level=level))
+                   is not None) is counted,
+              "Ntfs 98 at level %d is %s: the usual one is level 4, which "
+              "says the volume is healthy  <-- pinned defect"
+              % (level, "counted" if counted else "left out"))
+    check(classify_event("System", ev("Foo", 98, level=2)) is None
+          and classify_event("System", ev("Foo", 55, level=2)) is None,
+          "Ntfs ids from another provider are left out")
+    for provider, counted in (("storahci", True), ("stornvme", True),
+                              ("storport", True), ("iaStorAVC", True),
+                              ("iaStorA", True),
+                              ("Microsoft-Windows-Hyper-V-Hypervisor", False),
+                              ("Foo", False), ("Storage", False)):
+        check((classify_event("System", ev(provider, 129, level=3))
+               is not None) is counted,
+              "event 129 from %s is %s  <-- pinned defect"
+              % (provider, "a storage timeout" if counted else "ignored"))
+    check(classify_event("System", ev("stornvme", 130, level=3)) is None,
+          "a different id from a storage provider is ignored")
+
+    # The verdicts: one case per new row type.
+    def only(what):
+        return decide_events([("2026-09-02 10:00:00", what)], [], 3, [])
+
+    gpu_record = only(classify_event("System", ev("Display", 4101)))
+    check(gpu_record["status"] == "Warn" and gpu_record["dataloss"] is True
+          and "1 display driver reset(s)" in gpu_record["result"]
+          and "graphics driver" in gpu_record["fix"],
+          "a GPU reset warns, with its count and its own advice")
+    check("Pro crash" not in gpu_record["result"]
+          and "ended without saving" not in gpu_record["impact"],
+          "and does not claim a Pro crash it did not see  <-- pinned defect")
+    vm_record = only(low_vm_row)
+    check(vm_record["status"] == "Warn"
+          and "1 low virtual memory event(s) (past, not current)"
+          in vm_record["result"] and "page file" in vm_record["fix"],
+          "a low virtual memory event warns, as a past event")
+    disk_record = only(classify_event("System", ev("disk", 51, level=2)))
+    check(disk_record["status"] == "Warn" and disk_record["dataloss"] is True
+          and "1 disk or file system error event(s)" in disk_record["result"]
+          and "Back up" in disk_record["fix"]
+          and "disk 51" in _join(disk_record["observed"]),
+          "a disk error warns in the data-loss block, naming the event but "
+          "no device, because the device is in text Windows translates")
+    for what in (classify_event("System", ev("Ntfs", 55, level=2)),
+                 classify_event("System", ev("storport", 129, level=3))):
+        check(only(what)["status"] == "Warn",
+              "%s warns" % what.split("(")[1].rstrip(")"))
+    dotnet_record = only(classify_event(
+        "Application", ev(".NET Runtime", 1026, [dotnet_blob])))
+    check(dotnet_record["status"] == "Warn"
+          and "1 Pro crash, freeze or unexpected shutdown event(s)"
+          in dotnet_record["result"],
+          "a .NET crash of Pro counts on the Pro crash row")
+    mixed = decide_events(
+        [("2026-09-02 10:00:00", classify_event("System", ev("Display", 4101))),
+         ("2026-09-02 11:00:00", low_vm_row),
+         ("2026-09-02 12:00:00", low_vm_row),
+         ("2026-09-02 13:00:00",
+          "ArcGIS Pro hung and was ended (Application Hang 1002)"),
+         ("2026-09-02 14:00:00",
+          "SMB client connectivity event 30999, level 3, uninterpreted")],
+        [], 3, [])
+    check("2 low virtual memory event(s)" in mixed["result"]
+          and "1 Pro crash" in mixed["result"]
+          and "1 display driver reset(s)" in mixed["result"]
+          and "SMB" not in mixed["result"]
+          and "page file" in mixed["fix"] and "Compare the times"
+          in mixed["fix"] and "graphics driver" in mixed["fix"],
+          "mixed kinds are each counted, SMB rows are not, and each kind "
+          "brings its own advice")
+    check(decide_events([], [("System", "Access is denied.")], 3,
+                        [])["status"] == "Info",
+          "an unreadable System log still leaves DL-13 Info")
+
+    # probe_events: separate queries, and the count PF-12 reads.
+    def log_env(system=(), application=(), smb=()):
+        return FakeEnv(events={
+            "Application": (event_xml(*application), None),
+            "System": (event_xml(*system), None),
+            "Microsoft-Windows-SMBClient/Connectivity":
+                (event_xml(*smb), None)})
+
+    two = (LOW_VM_PROVIDER, 2004, "2026-09-02T10:00:00", [], 3)
+    facts = {}
+    probe_events(log_env(system=[two, two]), facts)
+    check(facts.get("low_vm_events") == 2,
+          "the count of event 2004 is stored for PF-12")
+    facts = {}
+    probe_events(log_env(), facts)
+    check(facts.get("low_vm_events") == 0,
+          "and it is zero when the log was read and holds none")
+    facts = {}
+    probe_events(FakeEnv(events={
+        "Application": (event_xml(), None),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}),
+        facts)
+    check("low_vm_events" not in facts,
+          "but absent when the System log was not read, so PF-12 says not "
+          "read and never zero  <-- pinned defect")
+    noisy = log_env(system=[("disk", 7, "2026-09-02T10:00:00", [], 3)]
+                    * EVENT_MAX
+                    + [("Microsoft-Windows-Kernel-Power", 41,
+                        "2026-08-30T10:00:00", ["0"], 1)])
+    noisy_record = probe_events(noisy, {})
+    check("1 Pro crash, freeze or unexpected shutdown event(s)"
+          in noisy_record["result"]
+          and "200 disk or file system error event(s)"
+          in noisy_record["result"]
+          and "System: capped" in _join(noisy_record["observed"]),
+          "two hundred disk 7 events do not hide an older Kernel-Power 41, "
+          "because each source has its own cap  <-- pinned defect")
+    hyperv = log_env(system=[
+        ("Microsoft-Windows-Hyper-V-Hypervisor", 129, "2026-09-02T10:00:00",
+         [], 4),
+        ("Foo", 129, "2026-09-02T10:01:00", [], 3),
+        ("Ntfs", 98, "2026-09-02T10:02:00", [], 4)],
+        application=[(".NET Runtime", 1026, "2026-09-02T10:03:00",
+                      ["Application: RemotePlay.exe\r\nFramework Version: "
+                       "v4.0"], 2)])
+    hyperv_record = probe_events(hyperv, {})
+    check(hyperv_record["status"] == "Info"
+          and "Nothing recorded" in hyperv_record["result"],
+          "a Hyper-V 129, a 129 from Foo, a level 4 Ntfs 98 and a .NET 1026 "
+          "for RemotePlay.exe leave the timeline empty")
+    garbled_system = probe_events(FakeEnv(events={
+        "Application": (event_xml(), None),
+        "System": (None, "Access is denied."),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}), {})
+    check("System: unreadable (Access is denied.)"
+          in _join(garbled_system["observed"])
+          and _join(garbled_system["observed"]).count("System: unreadable")
+          == 1,
+          "a System log that cannot be read is named once, not once per "
+          "query")
     check(decide_smb(None, "denied", 1)["status"] == "Info",
           "unreadable SMB settings are Info")
     off = {"EnableMultiChannel": False}
@@ -14533,6 +17426,86 @@ def _self_test_body():
                                 "ExclusionProcess": entries}, None, base, exe,
                                sysenv)["status"]
 
+    def path_status(entries, procs=("ArcGISPro.exe",)):
+        return decide_defender({"ExclusionPath": entries,
+                                "ExclusionProcess": list(procs)}, None, base,
+                               exe, sysenv)
+
+    localized = path_status(["N/V: Sie muessen Administrator sein"])
+    check(localized["status"] == "Info" and localized["measured"] is False
+          and "NOT EXCLUDED" not in _join(localized["observed"]),
+          "a localized non-admin text in the path list is unreadable, not a "
+          "folder to compare  <-- pinned defect")
+    check("N/V: Sie muessen" in _join(localized["observed"]),
+          "and the observed text quotes what Defender really returned")
+    check(path_status(["N/V: Sie muessen Administrator sein"] + base
+                      )["status"] == "Info",
+          "one entry that is not a path makes the whole list unreadable")
+    for readable in (r"C:\Program Files\ArcGIS", r"%ProgramFiles%\ArcGIS",
+                     r"\\fs01\gis", r"*\ESRI", r"?:\ESRI",
+                     r"\\?\C:\ESRI", r"c:\esri",
+                     base[0] + "\\", base[0] + r"\:{ScanTrigger:OnDemand}"):
+        check(DEFENDER_PATH_SHAPE.match(readable)
+              and path_status([readable])["status"] == "Warn",
+              "an exclusion path of the shape %s is read as a path, not as "
+              "the unreadable sentinel" % readable[:3])
+    check(path_status([base[0] + "\\", base[1] + "\\", base[2] + "\\"]
+                      )["status"] == "Pass",
+          "paths with a trailing backslash cover the baseline and pass")
+    check(path_status([], ["ArcGISPro.exe"])["status"] == "Warn"
+          and path_status([], ["ArcGISPro.exe"]).get("measured") is not False,
+          "an empty path list is never read as unreadable, only the hide "
+          "policy says that")
+    check(path_status(base, ["ArcGISPro.exe", "tool.exe"])["status"] == "Pass",
+          "bare names in the process list never trip the path shape test")
+    check(path_status(base, ["N/A: Must be an administrator"])["status"]
+          == "Info",
+          "the English sentinel in the process list still counts")
+    hide_users = decide_defender(
+        {"HideExclusionsFromLocalUsers": True, "ExclusionPath": base,
+         "ExclusionProcess": ["ArcGISPro.exe"]}, None, base, exe, sysenv)
+    check("HideExclusionsFromLocalUsers = True" in _join(
+              hide_users["observed"]) and hide_users["status"] == "Pass",
+          "the hide-from-users policy is shown and decides nothing")
+    check("HideExclusionsFromLocalUsers" not in _join(
+              path_status(base)["observed"]),
+          "an older platform that does not report it adds no line")
+
+    class ScriptProbe(Env):
+        script = ""
+
+        def _powershell_json(self, script):
+            self.script = script
+            return {}, None
+
+    asked = ScriptProbe()
+    asked.defender_preferences()
+    check("HideExclusionsFromLocalUsers = $p.HideExclusionsFromLocalUsers"
+          in asked.script,
+          "the Defender read asks for the hide-from-users setting")
+    wow = defender_system_env(FakeEnv(envvars={
+        "SystemRoot": r"C:\Windows", "ProgramFiles": r"C:\Program Files (x86)",
+        "ProgramW6432": r"C:\Program Files",
+        "CommonProgramFiles": r"C:\Program Files (x86)\Common Files",
+        "CommonProgramW6432": r"C:\Program Files\Common Files"}))
+    check(decide_defender({"ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
+                                             base[1], base[2]],
+                           "ExclusionProcess": ["ArcGISPro.exe"]},
+                          None, base, exe, wow)["status"] == "Pass",
+          "under a 32-bit Python %ProgramFiles% is the 64-bit folder, as "
+          "Defender expands it  <-- pinned defect")
+    check(wow["COMMONPROGRAMFILES"] == r"C:\Program Files\Common Files",
+          "and so is the common files folder")
+    x86_only = defender_system_env(FakeEnv(envvars={
+        "SystemRoot": r"C:\Windows", "ProgramFiles": r"C:\Program Files"}))
+    check(x86_only["PROGRAMFILES"] == r"C:\Program Files"
+          and "COMMONPROGRAMFILES" not in x86_only,
+          "with no ProgramW6432, a 64-bit run, the variables are as read")
+    check(defender_system_env(FakeEnv(envvars={
+        "ProgramFiles": r"C:\Program Files (x86)", "ProgramW6432": ""}
+        ))["PROGRAMFILES"] == r"C:\Program Files (x86)",
+          "an empty ProgramW6432 does not replace ProgramFiles")
+
     check(procs_of(["arcgispro.EXE"]) == "Pass",
           "a process excluded by image name covers Pro wherever it runs")
     check(procs_of([exe]) == "Pass", "and by its full path")
@@ -14548,6 +17521,515 @@ def _self_test_body():
     check(contextual["status"] == "Warn",
           "a contextual exclusion limited to on-demand scans does not count "
           "for on-access scanning")
+
+    # ------------------------------------------------ PF-17 mode, DL-14, PF-51
+    print("-" * 70)
+    print("Defender running mode, Controlled Folder Access, antivirus filters")
+
+    ok_lists = {"ExclusionPath": base, "ExclusionProcess": ["ArcGISPro.exe"]}
+    windef = DEFENDER_NORMAL["Products"][0]
+    contoso = {"displayName": "Contoso AV", "productState": 0x041000,
+               "pathToSignedProductExe": r"C:\Program Files\Contoso\av.exe"}
+
+    def pf17(over=None, products=(), lists=ok_lists):
+        prefs = dict(DEFENDER_NORMAL, **lists)
+        prefs.update(over or {})
+        return decide_defender(prefs, None, base, exe, sysenv,
+                               describe_products(list(products),
+                                                 lambda p: True))
+
+    def seen(record):
+        return _join(record["observed"]) + "\n" + record["result"]
+
+    normal = pf17(products=[windef])
+    check(normal["status"] == "Pass"
+          and "Defender running mode: Normal" in seen(normal),
+          "Defender in Normal mode with the baseline excluded passes, and "
+          "says the mode it read")
+    check(pf17({"ExclusionPath": [], "ExclusionProcess": []})["status"]
+          == "Warn", "and in Normal mode missing exclusions still warn")
+    passive = pf17({"AMRunningMode": "Passive"}, [windef, contoso])
+    check(passive["status"] == "Info" and passive["measured"] is True
+          and "Contoso AV" in passive["result"]
+          and "cannot be read" in passive["result"],
+          "Defender in passive mode is Info that names the product Security "
+          "Center shows as on, and says Defender's exclusions cannot be read")
+    gap_lists = {"ExclusionPath": [], "ExclusionProcess": []}
+    check(pf17({"AMRunningMode": "Passive"}, [contoso],
+               gap_lists)["status"] == "Info"
+          and "NOT EXCLUDED" not in seen(
+              pf17({"AMRunningMode": "Passive"}, [contoso], gap_lists)),
+          "passive mode with no exclusions at all does not warn: another "
+          "product is the scanner  <-- pinned defect")
+    for text in ("SxS Passive Mode", "EDR Block Mode", "passive"):
+        check(pf17({"AMRunningMode": text}, [contoso],
+                   gap_lists)["status"] == "Info",
+              "the mode %r is read as passive, whatever its case, and "
+              "suppresses the exclusion warning" % text)
+    check("names no product" in pf17({"AMRunningMode": "EDR Block Mode"},
+                                     [])["result"]
+          and "Windows Defender" in pf17({"AMRunningMode": "Passive"},
+                                         [windef])["result"],
+          "a passive Defender with no other product on says so, and falls "
+          "back to the product Security Center lists")
+    empty = pf17({"AMRunningMode": ""}, [windef], gap_lists)
+    check(empty["status"] == "Info" and empty["measured"] is False,
+          "an empty running mode is Info and unmeasured, never a Warn off a "
+          "scanner nobody saw running  <-- pinned defect")
+    check("DisableRealtimeMonitoring" not in seen(decide_defender(
+        {"AMRunningMode": "Passive", "Errors": {}}, None, base, exe, sysenv,
+        [])), "a preference that was not read is not printed as a value")
+    missing = pf17({"AMRunningMode": None,
+                    "Errors": {"status": "CommandNotFoundException"}}, [],
+                   gap_lists)
+    check(missing["status"] == "Info" and missing["measured"] is False
+          and "not installed" in missing["result"],
+          "a Defender with no cmdlet (Server with the feature removed) is "
+          "Info: not installed")
+    dead = pf17({"AMRunningMode": None, "Errors": {
+        "status": "HRESULT 0x800106BA,Get-MpComputerStatus"}}, [contoso],
+        gap_lists)
+    check(dead["status"] == "Info" and dead["measured"] is True
+          and "Contoso AV" in seen(dead) and "not running" in dead["result"]
+          and "DisableRealtimeMonitoring = False" in seen(dead),
+          "a client whose Defender service is off, beside another product, "
+          "is Info that names it, and keeps the preferences it did read")
+    check(pf17({"AMRunningMode": "Not running"}, [], gap_lists)["measured"]
+          is False,
+          "Not running with no other product on is unmeasured")
+    boom = pf17({"AMRunningMode": None, "Errors": {"status": "Boom"}}, [],
+                gap_lists)
+    check(boom["status"] == "Info" and boom["measured"] is False,
+          "a status read that failed for any other reason is not read as "
+          "'not running'")
+    odd = pf17({"AMRunningMode": "Hybrid"}, [windef])
+    check(odd["status"] == "Pass" and "does not recognise" in seen(odd),
+          "an unrecognised mode keeps the exclusion verdict and adds an "
+          "Info note, and never falls back to Warn  <-- pinned defect")
+    check("not applicable" in seen(pf17(
+        {"Errors": {"products": "HRESULT 0x8004100e,Get-CimInstance"}}, [])),
+          "a Security Center namespace that is absent (Windows Server) is "
+          "not applicable")
+    check("not available" in seen(pf17({"Errors": {"products": "Boom"}}, []))
+          and "no product reported" in seen(pf17({}, [])),
+          "any other failure of that list is named, and an empty list says "
+          "so")
+    both = pf17(products=[windef, contoso])
+    check(both["status"] == "Pass" and "Contoso AV" in seen(both)
+          and "Windows Defender" in seen(both),
+          "a third-party product beside a working Defender keeps the "
+          "verdict and is named with Defender")
+    prefs_fault = decide_defender(
+        dict(DEFENDER_NORMAL, Errors={"prefs": "Boom"}), None, base, exe,
+        sysenv, [])
+    check(prefs_fault["status"] == "Info" and prefs_fault["measured"] is False
+          and "Boom" in seen(prefs_fault),
+          "a preferences read that threw is unmeasured and keeps the status "
+          "it did read")
+    legacy = decide_defender(dict(ok_lists), None, base, exe, sysenv)
+    check(legacy["status"] == "Pass"
+          and "running mode" not in seen(legacy),
+          "a read that never asked for the running mode claims none")
+    check("DisableScanningNetworkFiles = False" in seen(normal),
+          "DisableScanningNetworkFiles is shown as a fact and never graded")
+
+    def state_of(value, path=""):
+        return describe_products([{"displayName": "P", "productState": value,
+                                   "pathToSignedProductExe": path}],
+                                 lambda p: True)[0]
+
+    check(state_of(397568)["state"] == "on"
+          and state_of(397568)["current"] is True,
+          "productState 397568 (0x061100) is on and current: the middle-byte "
+          "rule reads it as off  <-- pinned defect")
+    check(state_of(0x061110)["current"] is False,
+          "0x061110 is on with signatures out of date")
+    check(state_of(0x2000)["state"] == "snoozed"
+          and state_of(0x3000)["state"] == "expired"
+          and state_of(0)["state"] == "off"
+          and state_of("x")["state"] == "unknown"
+          and state_of(True)["state"] == "unknown"
+          and state_of(0x4000)["state"] == "unknown",
+          "snoozed, expired and off are told apart, and a state that is "
+          "not a number or not one of them is not decoded")
+    check("not on (snoozed)" in seen(pf17(
+        {"AMRunningMode": "Passive"}, [dict(contoso, productState=0x2000)]))
+          and "state not decoded" in seen(pf17(
+              {"AMRunningMode": "Passive"},
+              [dict(contoso, productState="x")]))
+          and "signatures out of date" in seen(pf17(
+              {"AMRunningMode": "Passive"},
+              [dict(contoso, productState=0x061110)])),
+          "the report says snoozed, an undecoded state and old signatures "
+          "in words, and does not call a snoozed product off")
+    check(len(describe_products(contoso, lambda p: True)) == 1
+          and describe_products(None, lambda p: True) == []
+          and describe_products(["x"], lambda p: True) == []
+          and state_of(1)["name"] == "P"
+          and describe_products([{}], lambda p: True)[0]["name"]
+          == "unnamed product",
+          "a single product arrives as a bare object and is listed, and "
+          "nothing, a non-object or a nameless entry does not crash")
+    uri = describe_products([windef], lambda p: False)[0]
+    check(uri["stale"] is False and uri["defender"] is True,
+          "a windowsdefender:// path is a URI, never stale  <-- pinned defect")
+    asked = []
+    stale = describe_products(
+        [dict(contoso, pathToSignedProductExe='"C:\\Gone\\av.exe"')],
+        lambda p: asked.append(p) or False)[0]
+    check(stale["stale"] is True and asked == [r"C:\Gone\av.exe"],
+          "a product whose file path does not exist is stale, and the path is "
+          "unquoted before it is asked")
+    check(state_of(0x041000, "")["stale"] is False,
+          "a product with no file path is never stale")
+    stale_env = fake_healthy()
+    stale_env._ps["defender"] = (dict(DEFENDER_NORMAL, Products=[dict(
+        contoso, pathToSignedProductExe=r"%ProgramFiles%\Contoso\av.exe")]),
+        None)
+    check("program file is missing" in seen(probe_defender(stale_env, {})),
+          "the probe expands variables as the user and marks a missing file "
+          "stale")
+    stale_env._tree[_norm(r"C:\Program Files\Contoso")] = (
+        r"C:\Program Files\Contoso", [("av.exe", 10, 1, 0, False)])
+    check("program file is missing" not in seen(probe_defender(stale_env, {})),
+          "and a file that exists is not")
+    stale_env._tree[_norm(r"C:\Program Files\Contoso\av.exe")] = (
+        r"C:\Program Files\Contoso\av.exe", [])
+    del stale_env._tree[_norm(r"C:\Program Files\Contoso")]
+    check("program file is missing" not in seen(probe_defender(stale_env, {})),
+          "a folder that exists at that path is not stale either")
+
+    class CountingEnv(FakeEnv):
+        reads = 0
+
+        def defender_preferences(self):
+            CountingEnv.reads += 1
+            return FakeEnv.defender_preferences(self)
+
+    counted = fake_healthy()
+    counted.__class__ = CountingEnv
+    run(counted, opts_with())
+    check(CountingEnv.reads == 1,
+          "one run reads Defender once, and PF-17 and DL-14 share it")
+    shape, _why = Env().defender_preferences()
+    check(shape is None or ("Errors" in shape and "AMRunningMode" in shape
+                            and "Products" in shape),
+          "the Defender read always carries its status, product and error "
+          "fields, even when one part of it failed")
+
+    # ------------------------------------------------ DL-14
+    pro = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+    docs_proj = r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx"
+    defender_provider = "Microsoft-Windows-Windows Defender"
+
+    def cfa_event(eid, process, path=docs_proj, positional=False,
+                  user=r"EXAMPLE\jdoe"):
+        if positional:
+            data = ["Microsoft Defender Antivirus", "4.18",
+                    "2026-09-02T14:20:11", user, "x", "y", path, process]
+        else:
+            data = [("Product Name", "Microsoft Defender Antivirus"),
+                    ("User", user), ("Path", path),
+                    ("Process Name", process)]
+        return (defender_provider, eid, "2026-09-02T14:20:11", data, 3)
+
+    def cfa_case(over=None, events=(), log_error=None):
+        machine = fake_healthy()
+        machine._ps["defender"] = (dict(DEFENDER_NORMAL, **(over or {})), None)
+        machine._events = {CFA_LOG: (event_xml(*events), log_error)}
+        record = probe_cfa(machine, {"recent": [(docs_proj, "t", "LOCAL")]})
+        return dict(record, observed=_join(record["observed"]))
+
+    block = {"EnableControlledFolderAccess": 1}
+    check(cfa_case()["status"] == "Pass",
+          "Controlled Folder Access off (mode 0) is a Pass")
+    for text in ("Passive", "SxS Passive Mode"):
+        idle = cfa_case(dict(block, AMRunningMode=text))
+        check(idle["status"] == "Pass"
+              and "not active" in idle["result"],
+              "mode 1 with Defender %r is a Pass that says it is not active"
+              % text)
+    for over, word in (({"AMRunningMode": None, "Errors": {
+            "status": "HRESULT 0x800106ba,x"}}, "not running"),
+                       ({"AMRunningMode": None, "Errors": {
+                           "status": "CommandNotFoundException"}},
+                        "not installed"),
+                       ({"RealTimeProtectionEnabled": False},
+                        "Real-time protection is off"),
+                       ({"RealTimeProtectionEnabled": None,
+                         "DisableRealtimeMonitoring": True},
+                        "Real-time protection is off")):
+        idle = cfa_case(dict(block, **over))
+        check(idle["status"] == "Pass" and word in idle["result"],
+              "mode 1 with %s is a Pass: it enforces nothing" % word)
+    hit = cfa_case(block, [cfa_event(1123, pro)])
+    check(hit["status"] == "Fail" and hit["dataloss"] is True
+          and "Roads.aprx" in hit["observed"] and "1 time" in hit["result"],
+          "mode 1 and a 1123 for ArcGISPro.exe is a Fail that names the "
+          "file it could not write  <-- pinned defect")
+    check(cfa_case(block, [cfa_event(1123, r"C:\Windows\notepad.exe")])[
+              "status"] != "Fail",
+          "a block of an unrelated program is not Pro's data loss  "
+          "<-- pinned defect")
+    conda = r"C:\Users\editor\AppData\Local\ESRI\conda\envs\x\python.exe"
+    check(cfa_case(block, [cfa_event(1123, conda)])["status"] == "Fail"
+          and cfa_case(block, [cfa_event(1123,
+                                         r"C:\Program Files\ArcGIS\Pro\bin"
+                                         r"\Python\envs\arcgispro-py3"
+                                         r"\python.exe")])["status"]
+          == "Fail",
+          "a python.exe under a conda folder or the Pro install folder "
+          "counts as Pro")
+    disk_only = cfa_case(block, [cfa_event(1127, pro)])
+    check(disk_only["status"] == "Warn" and "might" in disk_only["result"]
+          and "Blocks of Pro" not in disk_only["observed"],
+          "event 1127, a disk-sector write, is not a block of a project save")
+    sectors = cfa_case(dict(block, EnableControlledFolderAccess=3))
+    check(sectors["status"] == "Pass" and "disk sectors only" in
+          sectors["result"],
+          "mode 3 can only touch boot sectors: Pass, disk sectors only  "
+          "<-- pinned defect")
+    check(cfa_case(dict(block, EnableControlledFolderAccess=4))["status"]
+          == "Pass" and "disk sector" in cfa_case(
+              dict(block, EnableControlledFolderAccess=4))["result"],
+          "and so can mode 4, which records them")
+    might = cfa_case(block)
+    check(might["status"] == "Warn" and "might" in might["result"]
+          and might["dataloss"] is True
+          and "hidden" in might["observed"],
+          "mode 1, no event, a project under Documents and a hidden allowed "
+          "list is a Warn worded as might, and never says Pro is not allowed")
+    allowed = {"ControlledFolderAccessAllowedApplications": [
+        r"%ProgramFiles%\ArcGIS\Pro\bin\ArcGISPro.exe"]}
+    check(cfa_case(dict(block, **allowed))["status"] == "Pass",
+          "ArcGISPro.exe on the allowed list, with no block, is a Pass")
+    check(cfa_case(dict(block, ControlledFolderAccessAllowedApplications=[
+        "arcgispro.EXE"]))["status"] == "Pass",
+          "and so is a bare program name, whatever its case")
+    elsewhere = cfa_case(dict(block, ControlledFolderAccessAllowedApplications=[
+        r"C:\Other\app.exe"]))
+    check(elsewhere["status"] == "Warn"
+          and "is not listed" in elsewhere["observed"],
+          "a visible allowed list that does not name Pro warns, and says it "
+          "is not listed")
+    check(cfa_case(dict(block, ControlledFolderAccessAllowedApplications=[
+        "N/A: Must be an administrator to view exclusions"]))["status"]
+          == "Warn",
+          "the hidden-list sentinel is never read as a program path")
+    restart = cfa_case(dict(block, **allowed), [cfa_event(1123, pro)])
+    check(restart["status"] == "Warn" and "Restart Pro" in restart["result"],
+          "a block of Pro that is on the allowed list now is a Warn: restart "
+          "Pro  <-- pinned defect")
+    stale_block = cfa_case(dict(block, EnableControlledFolderAccess=0),
+                           [cfa_event(1123, pro)])
+    check(stale_block["status"] == "Pass"
+          and "Earlier blocks of Pro" in stale_block["observed"]
+          and "Roads.aprx" in stale_block["observed"],
+          "mode 0 with an old block is a Pass that still lists the past "
+          "blocks  <-- pinned defect")
+    audit = cfa_case(dict(block, EnableControlledFolderAccess=2),
+                     [cfa_event(1124, pro)])
+    check(audit["status"] == "Info" and "would be blocked" in audit["result"]
+          and audit["dataloss"] is True,
+          "mode 2 with a 1124 for Pro is Info: blocked if enforced")
+    check(cfa_case(dict(block, EnableControlledFolderAccess=2))["status"]
+          == "Pass"
+          and "Earlier blocks" in cfa_case(
+              dict(block, EnableControlledFolderAccess=2),
+              [cfa_event(1123, pro)])["observed"],
+          "mode 2 with nothing audited passes, and still lists earlier "
+          "blocks")
+    unread_log = cfa_case(block, log_error="Access is denied.")
+    check(unread_log["status"] == "Info" and unread_log["measured"] is False,
+          "mode 1 with an unreadable log is Info and unmeasured")
+    check("was not read" in cfa_case(log_error="Access is denied.")[
+              "observed"],
+          "mode 0 with an unreadable log still passes and says the history "
+          "was not read")
+    check(cfa_case(block, [cfa_event(1123, pro)], log_error=None)["status"]
+          == "Fail",
+          "a log that answers is read")
+    for over in ({"AMRunningMode": ""}, {"AMRunningMode": "Hybrid"},
+                 {"AMRunningMode": None, "Errors": {"status": "Boom"}}):
+        check(cfa_case(dict(block, **over))["measured"] is False,
+              "Controlled Folder Access with a running mode of %r is "
+              "unmeasured" % (over["AMRunningMode"],))
+    for value in (None, "x", 7, True):
+        check(cfa_case({"EnableControlledFolderAccess": value})["measured"]
+              is False,
+              "an unreadable or unknown mode %r is unmeasured" % (value,))
+    check(cfa_case({"Errors": {"prefs": "Boom"}})["measured"] is False
+          and decide_cfa(None, "boom", {"error": None, "rows": []}, [], [],
+                         pro, lambda t: t, "")["measured"] is False,
+          "a preferences read that failed is unmeasured")
+    guess = cfa_case(block, [cfa_event(1123, pro, positional=True)])
+    check(guess["status"] == "Warn" and "UNCONFIRMED layout" in guess["result"]
+          and "UNCONFIRMED layout" in guess["observed"],
+          "a block read by position only is a Warn marked UNCONFIRMED layout "
+          "and never a Fail")
+    check(cfa_case(block, [cfa_event(1123, pro, positional=True),
+                           cfa_event(1123, pro)])["status"] == "Fail",
+          "one named block beside a positional one is still a Fail")
+    secret = cfa_case(block, [cfa_event(1123, pro, path=
+                                        r"C:\Users\jdoe\Documents\a.aprx",
+                                        user=r"EXAMPLE\jdoe")])
+    check("jdoe" not in json.dumps(secret) and "<user>" in secret["observed"],
+          "the User field is never printed, and another profile's name is "
+          "taken out of a path  <-- pinned defect")
+    sick_doc = run(fake_sick(), opts_with(sde_server="gisdb"))
+    check("jdoe" not in json.dumps(sick_doc)
+          and "jdoe" not in "\n".join(render(sick_doc, verbose=True))
+          and "jdoe" not in render_html(sick_doc)
+          and r"C:\Users\editor\Documents" not in _join(
+              by_id(sick_doc["checks"], "DL-14")["observed"])
+          and "DL-14" in sick_doc["act_first"],
+          "no report format carries the User value, the profile name is "
+          "scrubbed from the paths, and the Fail reaches the act-first list")
+    no_events = cfa_log(None, "x", [])
+    check(no_events["error"] == "x" and cfa_log(
+        "not xml", None, [])["error"] == "the reply was not XML",
+          "a log that is not XML is an unread log")
+    parsed_log = cfa_log(event_xml(
+        cfa_event(1123, pro), cfa_event(1124, r"C:\Windows\notepad.exe"),
+        (defender_provider, 1123, "2026-09-02T14:20:11", ["only"], 3),
+        (defender_provider, 1127, "2026-09-02T14:20:11", [], 3)),
+        None, [r"C:\Program Files\ArcGIS\Pro"])
+    check(parsed_log["total"] == 3 and len(parsed_log["rows"]) == 1
+          and parsed_log["other"] == 1 and parsed_log["unparsed"] == 1,
+          "each event is Pro's, another program's or unparsed, and 1127 is "
+          "not asked about")
+    check(cfa_log("<Events><Event xmlns='http://schemas.microsoft.com/win/"
+                  "2004/08/events/event'><EventData/></Event><Event "
+                  "xmlns='http://schemas.microsoft.com/win/2004/08/events/"
+                  "event'><System><EventID>x</EventID></System></Event>"
+                  "</Events>", None, [])["total"] == 0,
+          "an event with no System block or a non-numeric id is skipped")
+
+    def cfa_direct(over=None, rows=(), candidates=(), defaults=(), **log_kw):
+        log = {"error": None, "rows": list(rows), "other": 0, "unparsed": 0,
+               "total": len(rows)}
+        log.update(log_kw)
+        prefs = dict(DEFENDER_NORMAL, EnableControlledFolderAccess=1)
+        prefs.update(over or {})
+        return decide_cfa(prefs, None, log, list(defaults), list(candidates),
+                          pro, lambda t: t, "")
+
+    check(cfa_direct(candidates=[])["measured"] is False,
+          "with no project folder known there is nothing to compare, and "
+          "the check says so")
+    check(cfa_direct(candidates=[r"D:\GIS\Roads"],
+                     defaults=[r"C:\Users\x\Documents"])["status"] == "Pass",
+          "a project outside every protected folder is a Pass")
+    listed = {"ControlledFolderAccessProtectedFolders": [r"D:\GIS"]}
+    check(cfa_direct(listed, candidates=[r"D:\GIS\Roads"])["status"] == "Warn",
+          "a folder the user added protects its subfolders too")
+    check(cfa_direct(dict(listed, ControlledFolderAccessProtectedFolders=[
+        "N/A: Must be an administrator to view exclusions", None]),
+        candidates=[r"D:\GIS\Roads"])["status"] == "Pass",
+          "a hidden protected list adds no folder")
+    check("UNCONFIRMED" not in _join(cfa_direct(
+        candidates=[r"D:\GIS"], unparsed=2, total=EVENT_MAX)["observed"])
+          and "carried no process name" in _join(cfa_direct(
+              candidates=[r"D:\GIS"], unparsed=2)["observed"])
+          and "the cap" in _join(cfa_direct(
+              candidates=[r"D:\GIS"], total=EVENT_MAX)["observed"]),
+          "events without a process name and a log at its cap are both "
+          "reported")
+    check(cfa_mode("1") == 1 and cfa_mode(" 3 ") == 3
+          and cfa_mode(True) is None and cfa_mode("x") is None
+          and cfa_mode(None) is None,
+          "the mode is read from a number or a digit string only")
+    check(scrub_profile(r"C:\Users\editor\Documents\a.aprx",
+                        r"C:\Users\editor") == r"%USERPROFILE%\Documents\a.aprx"
+          and scrub_profile(r"C:\Users\someone\x") == r"C:\Users\<user>\x"
+          and scrub_profile(r"D:\data\a", r"C:\Users\editor") == r"D:\data\a"
+          and scrub_profile(r"C:\Users\editor", r"C:\Users\editor")
+          == "%USERPROFILE%" and scrub_profile(None) == "",
+          "a profile path loses the account name, and another path is left "
+          "alone")
+    check(cfa_default_folders("", None, r"C:\Users\Public")[0]
+          == r"C:\Users\Public\Documents"
+          and cfa_default_folders(r"C:\Users\e", None, r"C:\Users\Public")[0]
+          == r"C:\Users\e\Documents"
+          and cfa_default_folders(r"C:\Users\e", r"D:\Docs",
+                                  r"C:\Users\Public")[0] == r"D:\Docs"
+          and len(cfa_default_folders(r"C:\Users\e", r"D:\Docs",
+                                      r"C:\Users\Public")) == 9,
+          "the protected defaults follow a redirected Documents folder and "
+          "add Public")
+
+    # ------------------------------------------------ PF-51
+    def filters(services):
+        """services: {name: (Start, [Altitude value per instance])}."""
+        reg, subkeys = {}, {SERVICES_KEY: sorted(services)}
+        for name, (start, altitudes) in services.items():
+            base_key = SERVICES_KEY + "\\" + name
+            reg[base_key] = {"Start": start, "Group": "FSFilter Anti-Virus"}
+            subkeys[base_key + r"\Instances"] = [
+                "i%d" % n for n in range(len(altitudes))]
+            for n, value in enumerate(altitudes):
+                reg[base_key + r"\Instances\i%d" % n] = {"Altitude": value}
+        return FakeEnv(reg=reg, subkeys=subkeys)
+
+    def names(record):
+        return _join(record["observed"])
+
+    only = probe_minifilters(filters({"WdFilter": (0, ["328010"])}), {})
+    check(only["status"] == "Pass" and "WdFilter" in names(only),
+          "WdFilter alone is a Pass")
+    pair = probe_minifilters(filters({"WdFilter": (0, ["328010"]),
+                                      "CsAgent": (1, ["321410"])}), {})
+    check(pair["status"] == "Info" and "CsAgent" in pair["result"]
+          and "WdFilter" in pair["result"]
+          and "registered in the antivirus altitude range" in pair["result"]
+          and "UNCONFIRMED" in pair["impact"] and pair.get("measured", True),
+          "WdFilter plus CsAgent is Info that names both as registered, "
+          "never as scanning, and calls any slowdown UNCONFIRMED")
+    quiet = probe_minifilters(filters({
+        "WdFilter": (0, ["328010"]), "Backup": (0, ["409800"]),
+        "Odd": (0, ["abc"]), "Gone": (4, ["321410"]),
+        "Ucpd": (0, ["385250.5"])}), {})
+    check(quiet["status"] == "Pass" and "Backup" not in names(quiet)
+          and "Odd" not in names(quiet) and "Gone" not in names(quiet)
+          and "Ucpd" not in names(quiet),
+          "an altitude outside the range, one that is not a number, a "
+          "service with Start 4 and 385250.5 are all ignored  "
+          "<-- pinned defect")
+    check(altitude_in_range("328010.5") == "328010.5"
+          and altitude_in_range("320000") == "320000"
+          and altitude_in_range("329999.5") == "329999.5"
+          and altitude_in_range("330000") is None
+          and altitude_in_range("319999.9") is None
+          and altitude_in_range("385250.5") is None,
+          "the range is 320000 up to 330000, and a fractional altitude is "
+          "read as a decimal, not cut to an integer")
+    check(altitude_in_range(328010) is None
+          and altitude_in_range(b"328010") is None
+          and altitude_in_range(None) is None
+          and altitude_in_range("  ") is None
+          and altitude_in_range("NaN") is None
+          and altitude_in_range("-Infinity") is None,
+          "a DWORD, bytes, nothing, blank text, NaN and infinity are "
+          "ignored and do not crash  <-- pinned defect")
+    two_instances = probe_minifilters(filters({
+        "WdFilter": (0, ["328010", "328011"])}), {})
+    check(two_instances["status"] == "Pass"
+          and names(two_instances).count("WdFilter") == 1,
+          "one service with two instances counts once")
+    check(probe_minifilters(filters({"WdFilter": (0, ["328010"]),
+                                     "Disabled": ("4", ["321410"])}),
+                            {})["status"] == "Pass",
+          "a Start value read as text is compared as text")
+    nothing = probe_minifilters(FakeEnv(), {})
+    check(nothing["status"] == "Info" and nothing["measured"] is False,
+          "no Services subkeys is unmeasured, never a Pass")
+    none_in_range = probe_minifilters(filters({"Tcpip": (0, ["40000"])}), {})
+    check(none_in_range["status"] == "Pass"
+          and "No filter driver" in none_in_range["result"],
+          "services read and none in the range is a Pass")
+    check(not [r for r in (only, pair, nothing) if r.get("dataloss")]
+          and all([r["category"] == "Security" for r in (only, pair)]),
+          "PF-51 is a performance finding in the Security group")
 
     check(decide_aprx("running", [])["status"] == "Info",
           "Pro running: the project file is not opened")
@@ -14593,6 +18075,11 @@ def _self_test_body():
           ["status"] == "Warn", "a refresh timer warns")
     check(decide_aprx("closed", [project(gdb=("g", r"\\s\g", "NETWORK"))])
           ["status"] == "Warn", "a default geodatabase on a share warns")
+    check("on this computer" not in decide_aprx(
+        "closed", [project(gdb=("g", "D:/OneDrive/g.gdb", "ONEDRIVE"))])
+          ["result"],
+          "a default geodatabase in OneDrive is named as such, not as absent "
+          "from this computer  <-- pinned defect")
     capped_aprx = decide_aprx("closed", [project(truncated=True)])
     check(capped_aprx["status"] == "Info",
           "a project only partly read is Info, never Pass: the timer could be "
@@ -15764,6 +19251,8 @@ def _self_test_body():
         "DL-15": "Warn", "DL-16": "Warn", "PF-56": "Pass",
         "PF-44": "Warn", "PF-53": "Warn", "PF-58": "Info",
         "PF-43": "Info",
+        "DL-14": "Fail", "PF-51": "Info",
+        "PF-45": "Info", "PF-46": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -15946,6 +19435,16 @@ def _self_test_body():
           by_id(other_run["checks"], "PF-13")["observed"],
           "the volume holding the projects is measured as well as the system "
           "volume, because that is the one the caches and the scratch fill")
+
+    cache_drive = fake_healthy()
+    cache_drive._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "Cache Path"] = r"D:\ArcGISProCache"
+    cache_drive._disks[_norm("d:\\")] = (200 * 1024 ** 3, 100 * 1024 ** 3)
+    cache_run = run(cache_drive, opts_with())
+    check("D:\\ (cache) 100.00 GB free" in
+          by_id(cache_run["checks"], "PF-13")["observed"],
+          "the volume holding the Pro cache is measured too, not only the "
+          "system volume  <-- pinned defect")
 
     check(fix_cache_aside(fake_sick(), [], {}) is None,
           "a fix whose target has gone since the check ran does nothing rather "
@@ -16541,6 +20040,10 @@ def _self_test_body():
           "the report names every change that was made")
     check("To undo: reg delete" in applied_text,
           "and prints the undo for each one beside it")
+    applied_html = render_html(applied_run)
+    check("Changed by --apply:" in applied_html
+          and "To undo:" in applied_html and 'data-label="Copy"' in applied_html,
+          "the web page lists each change with its undo and a copy button")
     check(applying.isdir(cache_record["result"].split(" -> ")[1]),
           "the renamed folder is still there afterwards, with its contents")
     check(not applying.isdir(cache_record["result"].split(" -> ")[0]),
@@ -17016,9 +20519,20 @@ def _self_test_body():
     check((total_gb is None) == (free_gb is None),
           "memory answers both numbers or neither, so no check can compute a "
           "verdict from half a reading  <-- pinned defect")
-    guid, plan_name = live.power_plan()
-    check((guid is None) == (plan_name is None),
-          "and the power plan answers both parts or neither")
+    plan = live.power_plan()
+    check(len(plan) == 6 and (plan[0] is None or plan[2] in (None, 0, 1, 2)),
+          "and the power plan answers six parts, with a processor class of "
+          "0, 1 or 2 or none whenever it found a plan")
+    caps_type = power_capabilities_type()
+    check(ctypes.sizeof(caps_type) == 76 and caps_type.AoAc.offset == 20
+          and caps_type.SystemBatteriesPresent.offset == 30,
+          "the power capabilities structure is 76 bytes, with the standby "
+          "flag at byte 20 and the battery flag at byte 30")
+    check(live._power_capabilities() != (None, None) if live.windows else True,
+          "the power capabilities of this machine are read, which a "
+          "structure of the wrong size cannot do")
+    check(live.virtual_machine() in (True, False, None),
+          "the virtual machine question answers yes, no or unknown")
     live_version = live.file_version(sys.executable)
     check(live_version is None
           or re.match(r"^\d+\.\d+\.\d+\.\d+$", live_version) is not None,
@@ -17050,7 +20564,8 @@ def _self_test_body():
           and offline.network_drives() == []
           and offline.memory() == (None, None)
           and offline.file_version(sys.executable) is None
-          and offline.power_plan() == (None, None),
+          and offline.power_plan() == (None,) * 6
+          and offline.virtual_machine() is None,
           "off Windows every Windows read answers absence, never a guess")
     check(offline.defender_preferences()[0] is None
           and offline.nic_power()[1] and offline.smb_client()[1]
@@ -17087,6 +20602,59 @@ def _self_test_body():
             [(os.environ.get("SystemDrive") or "C:").upper()])
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
+    # DL-04 through its three sources, with the provider cmdlets replaced by
+    # stand-ins that fail the way a standard user's session does. This runs
+    # the real script text.
+    nic_stubs = (
+        "$CimThrows = %s; "
+        "function Get-NetAdapter { param([switch]$Physical) "
+        "foreach ($n in 'A','B','C','D','E','F') { [pscustomobject]@{ "
+        "Name = $n; Status = 'Up'; InterfaceDescription = 'nic ' + $n; "
+        "PnPDeviceID = 'pci\\ven_' + $n.ToLower() + '&dev_1\\4&1'; "
+        "InterfaceGuid = '{' + $n + '-GUID}' } } "
+        "[pscustomobject]@{ Name = 'Z'; Status = 'Disconnected' } }; "
+        "function Get-NetAdapterPowerManagement { param($Name, $ErrorAction) "
+        "if ($Name -eq 'A') { [pscustomobject]@{ "
+        "AllowComputerToTurnOffDevice = 'Disabled' } } else { "
+        "throw 'A device attached to the system is not functioning' } }; "
+        "function Get-CimInstance { param($Namespace, $ClassName, "
+        "$ErrorAction) if ($CimThrows) { throw 'Access denied' }; "
+        "[pscustomobject]@{ InstanceName = 'PCI\\VEN_B&DEV_1\\4&1_0'; "
+        "Enable = $true }; [pscustomobject]@{ "
+        "InstanceName = 'PCI\\VEN_F&DEV_1\\4&1_0'; Enable = $false } }; "
+        "function Get-ChildItem { [CmdletBinding()] param($LiteralPath) "
+        "Write-Error 'Requested registry access is not allowed'; "
+        "'k0','k1','k2' | ForEach-Object { [pscustomobject]@{ PSPath = $_ } } "
+        "}; "
+        "function Get-ItemProperty { param($LiteralPath, $ErrorAction) "
+        "switch ($LiteralPath) { "
+        "'k0' { [pscustomobject]@{ NetCfgInstanceId = '{c-guid}'; "
+        "PnPCapabilities = 280 } } "
+        "'k1' { [pscustomobject]@{ NetCfgInstanceId = '{d-guid}'; "
+        "PnPCapabilities = 256 } } "
+        "default { [pscustomobject]@{ DriverDesc = 'x' } } } }; ")
+    nic_states = []
+    for throws in ("$false", "$true"):
+        data, reason = live._powershell_json(nic_stubs % throws
+                                             + NIC_POWER_SCRIPT)
+        nic_states.append(None if reason else
+                          dict([(r["name"], r["state"]) for r in data]))
+    if live.windows:
+        check(nic_states[0] == {"A": "Disabled", "B": "Enabled",
+                                "C": "Disabled", "D": "Default", "E": None,
+                                "F": "Disabled"},
+              "each adapter is read from the first source that answers: the "
+              "provider, then WMI matched by device id in any case, then the "
+              "class key matched by interface guid even though one of its "
+              "subkeys refuses a standard user, and a down adapter is left "
+              "out  <-- pinned defect")
+        check(nic_states[1] == {"A": "Disabled", "B": None, "C": "Disabled",
+                                "D": "Default", "E": None, "F": None},
+              "and when WMI throws, the class key still answers, and the "
+              "adapters only WMI knew are unreadable, not Pass or Warn")
+    else:
+        check(nic_states == [None, None],
+              "off Windows the DL-04 script is not run")
     check(live.events("Prostall-No-Such/Log", "*", 1)[1],
           "a log that does not exist is an error, not an empty timeline  "
           "<-- pinned defect")
@@ -17508,11 +21076,19 @@ def _self_test_body():
         subprocess.check_output = tasklist_says(
             b"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  "
             b"(Balanced)\r\n")
-        plan_read = winenv.power_plan()
+        winenv._oem_codec = lambda: "cp850"
+        plan_read = winenv._powercfg_scheme()
+        subprocess.check_output = tasklist_says(
+            b"Energieschema-GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  "
+            b"(H\x94chstleistung (Dock))\r\n")
+        plan_german = winenv._powercfg_scheme()
+        subprocess.check_output = tasklist_says(
+            b"381b4222-f694-41f0-9685-ff5bb260df2e\r\n")
+        plan_bare = winenv._powercfg_scheme()
         subprocess.check_output = tasklist_says(b"nothing useful\r\n")
-        plan_unparsed = winenv.power_plan()
+        plan_unparsed = winenv._powercfg_scheme()
         subprocess.check_output = tasklist_fails
-        plan_failed = winenv.power_plan()
+        plan_failed = winenv._powercfg_scheme()
     finally:
         subprocess.check_output = real_check_output
         del winenv.session_id
@@ -17537,10 +21113,122 @@ def _self_test_body():
           "while tasklist failing is None, not an empty list  "
           "<-- pinned defect")
     check(plan_read == ("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
-          "the active power scheme is read from powercfg")
+          "the fallback reads the active power scheme from powercfg")
+    check(plan_german == ("381b4222-f694-41f0-9685-ff5bb260df2e",
+                          u"H\u00f6chstleistung (Dock)"),
+          "a localized label is skipped, the accent in the name is decoded "
+          "from the console code page, and a name with parentheses is kept "
+          "whole  <-- pinned defect")
+    check(plan_bare == ("381b4222-f694-41f0-9685-ff5bb260df2e", ""),
+          "a guid with no name is a guid with an empty name")
     check(plan_unparsed == (None, None) and plan_failed == (None, None),
           "and a powercfg answer that is not a scheme, or that failed, is "
           "unread")
+    check(live._oem_codec().startswith("cp") if live.windows else True,
+          "the console code page is named for the codec")
+    winenv._powercfg_scheme = lambda: ("g2", "n2")
+    winenv._power_capabilities = lambda: (False, True)
+    winenv._power_scheme = lambda: ("g", "n", 1, "o")
+    check(winenv.power_plan() == ("g", "n", 1, False, True, "o"),
+          "the power plan is powrprof's scheme with the capabilities added")
+    winenv._power_scheme = lambda: None
+    check(winenv.power_plan() == ("g2", "n2", None, False, True, None),
+          "and powercfg's guid and name, with no processor class, when "
+          "powrprof gives nothing")
+    # The powrprof reads, against a stand-in library: the failure branches
+    # cannot be made to happen on a real machine.
+    import uuid
+
+    class PowerDll(object):
+        """What powrprof and kernel32 answer, one field per call."""
+
+        def __init__(self, scheme=0, name_rc=0, ac_rc=0, ac_value=1,
+                     overlay="ded574b5-45a0-4f42-8737-46345c09c238",
+                     caps_rc=0, aoac=0, battery=1):
+            self.guid = uuid.UUID("8ae61178-2c55-43f2-afb2-f83725823657")
+            self.name = (u"optimizerDuck PowerPlan".encode("utf-16-le")
+                         + b"\0\0")
+            self.scheme, self.name_rc, self.ac_rc = scheme, name_rc, ac_rc
+            self.ac_value, self.caps_rc = ac_value, caps_rc
+            self.aoac, self.battery = aoac, battery
+            self.freed = []
+            if overlay is not False:
+                self.PowerGetEffectiveOverlayScheme = (
+                    lambda arg: self._put(arg, overlay))
+
+        def _put(self, arg, text):
+            target = getattr(arg, "_obj", None) or arg.contents
+            ctypes.memmove(ctypes.addressof(target),
+                           uuid.UUID(text or "0" * 32).bytes_le, 16)
+            return 0
+
+        def PowerGetActiveScheme(self, root, arg):
+            if self.scheme:
+                return self.scheme
+            self.held = arg._obj._type_()
+            arg._obj.contents = self.held
+            return self._put(ctypes.pointer(self.held), str(self.guid))
+
+        def LocalFree(self, pointer):
+            self.freed.append(pointer)
+
+        def PowerReadFriendlyName(self, root, scheme, a, b, buffer, size):
+            size._obj.value = len(self.name)
+            if buffer is None:
+                return 234
+            ctypes.memmove(buffer, self.name, len(self.name))
+            return self.name_rc
+
+        def PowerReadACValueIndex(self, root, scheme, sub, setting, value):
+            value._obj.value = self.ac_value
+            return self.ac_rc
+
+        def CallNtPowerInformation(self, level, a, b, arg, size):
+            arg._obj.AoAc = self.aoac
+            arg._obj.SystemBatteriesPresent = self.battery
+            return self.caps_rc
+
+    real_windll = getattr(ctypes, "WinDLL", None)
+
+    def with_dll(dll, call):
+        ctypes.WinDLL = lambda name: dll
+        try:
+            return call()
+        finally:
+            if real_windll is None:
+                del ctypes.WinDLL
+            else:
+                ctypes.WinDLL = real_windll
+
+    raw = Env()
+    dll = PowerDll()
+    check(with_dll(dll, raw._power_scheme)
+          == (duck_power[0], duck_power[1], 1, POWER_OVERLAY_BEST)
+          and len(dll.freed) == 1,
+          "the active scheme is read as guid, utf-16 name, processor class "
+          "and power mode overlay, and the guid pointer is freed")
+    check(with_dll(PowerDll(overlay=None), raw._power_scheme)[3] is None
+          and with_dll(PowerDll(overlay=False), raw._power_scheme)[3]
+          is None,
+          "an all-zero overlay and a Windows without the call are both no "
+          "overlay")
+    check(with_dll(PowerDll(ac_rc=5), raw._power_scheme)[2] is None
+          and with_dll(PowerDll(name_rc=5), raw._power_scheme)[1] is None,
+          "a processor class or a name that cannot be read is None, and the "
+          "rest of the scheme is still returned")
+    check(with_dll(PowerDll(scheme=5), raw._power_scheme) is None
+          and with_dll(None, raw._power_scheme) is None,
+          "an active scheme that cannot be read, or a library that is not "
+          "there, is None, not a traceback")
+    check(with_dll(PowerDll(aoac=1, battery=0), raw._power_capabilities)
+          == (True, False)
+          and with_dll(PowerDll(aoac=0, battery=1),
+                       raw._power_capabilities) == (False, True),
+          "the standby model and the battery flag come from named fields")
+    check(with_dll(PowerDll(caps_rc=-1073741789), raw._power_capabilities)
+          == (None, None)
+          and with_dll(None, raw._power_capabilities) == (None, None),
+          "capabilities that cannot be read are (None, None)")
     unknown = decide_pro_running(None)
     check(unknown["status"] == "Info" and unknown["measured"] is False
           and unknown["dataloss"] is True
@@ -17589,6 +21277,7 @@ def _self_test_body():
     check(decide_events([smb_row, pro_row], [], 3, [])["status"] == "Warn",
           "an SMB event beside a Pro hang still warns")
     smb_env = fake_sick()
+    smb_env._admin = True   # only an elevated run reads the SMB log
     smb_env._events = {
         "Application": (event_xml(), None), "System": (event_xml(), None),
         "Microsoft-Windows-SMBClient/Connectivity": (event_xml(
@@ -17599,6 +21288,28 @@ def _self_test_body():
           and "DL-13" not in smb_run["act_first"],
           "in a whole run an SMB-only log leaves DL-13 out of the act-first "
           "list")
+    check(SMB_EVENT_PREFIX in _join(by_id(smb_run["checks"], "DL-13")
+                                    ["observed"]),
+          "and that run did read the SMB log, so the test is not vacuous")
+    vm_env = fake_healthy()
+    vm_env._events = {
+        "Application": (event_xml(), None),
+        "System": (event_xml((LOW_VM_PROVIDER, 2004, "2026-09-02T14:29:55",
+                              [("Process_0_Name", "ArcGISPro.exe")], 3)),
+                   None),
+        "Microsoft-Windows-SMBClient/Connectivity": (event_xml(), None)}
+    vm_env._mem = (31.73, 12.0)
+    vm_run = run(vm_env, opts_with())
+    check(by_id(vm_run["checks"], "DL-13")["status"] == "Warn"
+          and by_id(vm_run["checks"], "PF-12")["status"] == "Warn"
+          and "1 low virtual memory event(s)"
+          in by_id(vm_run["checks"], "PF-12")["result"],
+          "in a whole run the DL-13 count of event 2004 reaches PF-12, "
+          "because DL-13 runs first")
+    quiet_run = run(fake_healthy(), opts_with())
+    check("not read" not in by_id(quiet_run["checks"], "PF-12")["observed"]
+          .split("Low virtual memory events")[1].split("\n")[0],
+          "and a quiet System log gives PF-12 a count, not a not-read")
     forty = [("2026-09-01 00:%02d:00" % n, "e%d" % n) for n in range(40)]
     check("more event(s)" not in
           _join(decide_events(forty, [], 3, [])["observed"]),
@@ -18192,6 +21903,255 @@ def _self_test_body():
     finally:
         shutil.rmtree(state_root, ignore_errors=True)
 
+    def with_win_dll(fake, fn):
+        """fn() with ctypes.WinDLL replaced, then put back as it was."""
+        saved = vars(ctypes).get("WinDLL", absent)
+        ctypes.WinDLL = fake
+        try:
+            return fn()
+        finally:
+            vars(ctypes).pop("WinDLL", None)
+            vars(ctypes).update(
+                dict([("WinDLL", saved)][:int(saved is not absent)]))
+
+    def fill_perf(ref, size):
+        info = ref._obj
+        info.CommitTotal, info.CommitLimit = 6, 10
+        info.CommitPeak, info.PhysicalTotal, info.PageSize = 8, 4, 4096
+        return size > 0
+
+    def fail_perf(ref, size):
+        return 0
+
+    def load_kernel32(func):
+        return lambda name: types.SimpleNamespace(K32GetPerformanceInfo=func)
+
+    def no_library(name):
+        raise OSError("no kernel32")
+
+    check(with_win_dll(load_kernel32(fill_perf), winenv.perf_info)
+          == {"commit_total": 6 * 4096, "commit_limit": 10 * 4096,
+              "commit_peak": 8 * 4096, "physical_total": 4 * 4096},
+          "the commit figures are read in bytes, each page count times the "
+          "page size")
+    check(with_win_dll(load_kernel32(fail_perf), winenv.perf_info) is None
+          and with_win_dll(no_library, winenv.perf_info) is None,
+          "and a call that reports failure, or a library that will not "
+          "load, is unread")
+
+    # PF-45 and PF-46 reads, reached with stand-ins.
+    def fill_power(ref):
+        ref._obj.ACLineStatus = 0
+        ref._obj.SystemStatusFlag = 1
+        return 1
+
+    check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        GetSystemPowerStatus=fill_power)), winenv.power_status) == (0, 1),
+        "the power state is the mains status and the Battery saver flag")
+    check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        GetSystemPowerStatus=lambda ref: 0)), winenv.power_status) is None
+        and with_windll(_BrokenWindll(), winenv.power_status) is None
+        and offline.power_status() is None,
+        "and a call that fails, raises, or runs off Windows is unread")
+
+    sessions = {os.getpid(): 1, 100: 1, 101: 2, 102: 1, 103: 1, 105: 1}
+    closed = []
+
+    def to_session(pid, ref):
+        if pid not in sessions:
+            return 0
+        ref._obj.value = sessions[pid]
+        return 1
+
+    def open_process(access, inherit, pid):
+        return 0 if pid == 102 else 1000 + pid
+
+    def priority_of(handle):
+        if handle == 1105:
+            raise OSError("the process ended")
+        return 0x40 if handle == 1100 else 0x20
+
+    def throttle_of(handle, kind, ref, size):
+        if handle == 1103:
+            return 0
+        ref._obj.ControlMask = 1
+        ref._obj.StateMask = 1 if handle == 1100 else 0
+        return 1
+
+    process_kernel = types.SimpleNamespace(
+        OpenProcess=open_process, GetPriorityClass=priority_of,
+        GetProcessInformation=throttle_of, ProcessIdToSessionId=to_session,
+        CloseHandle=lambda handle: closed.append(handle))
+    listing = (b'"ArcGISPro.exe","100","Console","1","1 K"\r\n'
+               b'"ArcGISPro.exe","101","RDP-Tcp#2","2","1 K"\r\n'
+               b'"ArcGISPro.exe","102","Console","1","1 K"\r\n'
+               b'"ArcGISPro.exe","103","Console","1","1 K"\r\n'
+               b'"ArcGISPro.exe","104","Console","1","1 K"\r\n')
+    try:
+        subprocess.check_output = tasklist_says(listing)
+        pro_state = with_windll(types.SimpleNamespace(
+            kernel32=process_kernel), lambda: winenv.process_power(
+                "ArcGISPro.exe"))
+        subprocess.check_output = tasklist_says(
+            b"INFO: No tasks are running which match the specified "
+            b"criteria.\r\n")
+        no_pro = with_windll(types.SimpleNamespace(kernel32=process_kernel),
+                             lambda: winenv.process_power("ArcGISPro.exe"))
+        subprocess.check_output = tasklist_says(
+            b'"ArcGISPro.exe","105","Console","1","1 K"\r\n')
+        ended = with_windll(types.SimpleNamespace(kernel32=process_kernel),
+                            lambda: winenv.process_power("ArcGISPro.exe"))
+        subprocess.check_output = tasklist_fails
+        no_list = with_windll(types.SimpleNamespace(kernel32=process_kernel),
+                              lambda: winenv.process_power("ArcGISPro.exe"))
+        subprocess.check_output = tasklist_says(listing)
+        sessions.pop(os.getpid())
+        no_session = with_windll(types.SimpleNamespace(
+            kernel32=process_kernel), lambda: winenv.process_power(
+                "ArcGISPro.exe"))
+    finally:
+        subprocess.check_output = real_check_output
+    check(pro_state == [(100, 0x40, True), (102, None, None),
+                        (103, 0x20, None), (104, None, None)],
+          "each Pro process in this session is read for its priority class "
+          "and EcoQoS bit; one in another session is left out; one that "
+          "cannot be opened, or whose session cannot be told, is unread and "
+          "not normal; a failed EcoQoS read is None  <-- pinned defect")
+    check(no_pro == [] and no_list is None and no_session is None
+          and offline.process_power("ArcGISPro.exe") is None,
+          "no Pro is an empty list, while a failed process list, an unknown "
+          "own session, or a platform without Windows is None")
+    check(closed.count(1100) == 1 and closed.count(1103) == 1
+          and 1000 not in closed and closed.count(1105) == 1
+          and ended is None,
+          "every handle that opened is closed once, even when the read "
+          "raises, and a handle that never opened is not closed")
+
+    def native_info(kind):
+        def get(buf):
+            ctypes.memmove(buf, struct.pack("<H", kind), 2)
+        return get
+
+    def sized(relationship_data):
+        def get(kind, buf, ref):
+            if buf is None:
+                ref._obj.value = len(relationship_data)
+                return 0
+            ctypes.memmove(buf, relationship_data, len(relationship_data))
+            return 1
+        return get
+
+    def fills_nothing(kind, buf, ref):
+        ref._obj.value = 64
+        return 0
+
+    def wow2(native):
+        def get(handle, process, machine):
+            process._obj.value = 0
+            machine._obj.value = native
+            return 1 if native else 0
+        return get
+
+    def cpu_kernel(**over):
+        parts = dict(
+            GetActiveProcessorCount=lambda group: 24,
+            IsProcessorFeaturePresent=lambda n: {39: 1, 40: 0}[n],
+            GetLogicalProcessorInformationEx=sized(
+                core(0, 32) + core(0, 32) + core(2, 32)),
+            IsWow64Process2=wow2(MACHINE_ARM64),
+            GetCurrentProcess=lambda: -1,
+            GetNativeSystemInfo=native_info(9))
+        parts.update(over)
+        return types.SimpleNamespace(kernel32=types.SimpleNamespace(**parts))
+
+    def cpu_with(**over):
+        return with_windll(cpu_kernel(**over), winenv.cpu_info)
+
+    check(cpu_with() == dict(logical=24, physical=2, avx=True, avx2=False,
+                             native=MACHINE_ARM64),
+          "the processor read gives logical and physical counts, the AVX and "
+          "AVX2 answers, and the hardware's machine type from "
+          "IsWow64Process2")
+    no_wow2 = dict(IsWow64Process2=None)
+    check(cpu_with(**no_wow2)["native"] == MACHINE_AMD64
+          and cpu_with(IsWow64Process2=wow2(0))["native"] == MACHINE_AMD64
+          and cpu_with(IsWow64Process2=wow2(0),
+                       GetNativeSystemInfo=native_info(12))["native"]
+          == MACHINE_ARM64
+          and cpu_with(IsWow64Process2=wow2(0),
+                       GetNativeSystemInfo=native_info(0))["native"] is None,
+          "without IsWow64Process2, or when it fails, the architecture "
+          "comes from GetNativeSystemInfo, where 12 is ARM64 and an unknown "
+          "code is unread")
+    check(cpu_with(GetActiveProcessorCount=lambda group: 0)["logical"]
+          == os.cpu_count()
+          and cpu_with(GetLogicalProcessorInformationEx=sized(b""))[
+              "physical"] is None
+          and cpu_with(GetLogicalProcessorInformationEx=fills_nothing)[
+              "physical"] is None,
+          "a failed active-processor count falls back to os.cpu_count, and a "
+          "failed core count is unread, not half of the logical count")
+
+    def raises_os(*args):
+        raise OSError("no such export")
+
+    broken_cpu = cpu_with(
+        GetActiveProcessorCount=raises_os, IsProcessorFeaturePresent=raises_os,
+        GetLogicalProcessorInformationEx=raises_os,
+        GetNativeSystemInfo=raises_os, IsWow64Process2=None)
+    check(broken_cpu == dict(logical=os.cpu_count(), physical=None, avx=None,
+                             avx2=None, native=None)
+          and with_windll(_BrokenWindll(), winenv.cpu_info)["avx"] is None
+          and offline.cpu_info() is None,
+          "every failing call leaves its own field unread and the others "
+          "intact, and off Windows there is no answer")
+
+    nt_key = {"CurrentBuild": "26100", "UBR": 9711,
+              "InstallationType": "Client", "EditionID": "Professional"}
+    build_env = FakeEnv(reg={WINDOWS_NT_KEY: nt_key})
+    check(build_env.windows_build() == (26100, 9711, "Client", "Professional"),
+          "the Windows build is read as numbers from the registry, with the "
+          "installation type, and never from ProductName")
+    odd_env = FakeEnv(reg={WINDOWS_NT_KEY: dict(nt_key, UBR="x")})
+    check(odd_env.windows_build()[1] is None
+          and FakeEnv(reg={WINDOWS_NT_KEY: dict(nt_key, CurrentBuild="x")})
+          .windows_build() is None
+          and FakeEnv().windows_build() is None
+          and offline.windows_build() is None,
+          "an unreadable UBR is None, and an unreadable build is no answer")
+
+    # The two checks inside a whole run.
+    cores = dict(logical=16, physical=8, avx=True, avx2=True,
+                 native=MACHINE_AMD64)
+    powered = fake_healthy()
+    powered._reg[_norm(WINDOWS_NT_KEY)] = nt_key
+    powered._reg[_norm(PRO_REG_KEY)] = {"RealVersion": "3.8.0"}
+    # PF-04 reads the release from the exe first, so the exe says 3.8 too.
+    powered._fileversions[_norm(
+        r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe")] = "3.8.0.4371"
+    powered._power_state = (1, 0)
+    powered._proc_power = []
+    powered._cpu = cores
+    powered_run = run(powered, opts_with())
+    check(by_id(powered_run["checks"], "PF-45")["status"] == "Pass"
+          and by_id(powered_run["checks"], "PF-46")["status"] == "Pass",
+          "a whole run on a stand-in machine with Windows 11, a good "
+          "processor and nothing throttling Pro passes both checks")
+    powered._reg[_norm(WINDOWS_NT_KEY)] = dict(nt_key, CurrentBuild="19045")
+    powered._proc_power = [(7, IDLE_PRIORITY_CLASS, True)]
+    sick_run = run(powered, opts_with())
+    check(by_id(sick_run["checks"], "PF-45")["status"] == "Warn"
+          and by_id(sick_run["checks"], "PF-46")["status"] == "Warn"
+          and "PF-45" not in sick_run["act_first"]
+          and "PF-46" not in [c["id"] for c in sick_run["checks"]
+                              if c["autofixable"]],
+          "Windows 10 under Pro 3.8 and Pro in Efficiency mode warn in a "
+          "whole run, bear on no lost edit, and offer no fix to apply")
+    check(probe_platform(powered, {"pro_release": "3.6.1"})["status"] == "Pass"
+          and probe_platform(powered, {})["status"] == "Warn",
+          "the release the version check published wins over the registry "
+          "one, and the registry one is the fallback")
+
     registry_calls = []
 
     class _Key(object):
@@ -18286,6 +22246,109 @@ def _self_test_body():
           == "exit code 4",
           "a child's exit code, output and first error line are returned, "
           "and a silent failure still gets a reason")
+
+    check(decode_output(u"caf\u00e9".encode("utf-8")) == u"caf\u00e9"
+          and decode_output(b"\xef\xbb\xbf{}").lstrip(u"\ufeff") == "{}",
+          "output that is valid UTF-8, with or without a BOM, is read as "
+          "UTF-8")
+    check(decode_output(u"\u00e9t\u00e9".encode("cp850"), "cp850")
+          == u"\u00e9t\u00e9",
+          "output in the console's OEM codepage is decoded with it, not "
+          "turned into replacement characters  <-- pinned defect")
+    check(decode_output(b"\x82", "prostall-no-such-codec") == u"\ufffd"
+          and len(decode_output(b"\x82")) == 1,
+          "a machine with no OEM codec gets replacement characters instead "
+          "of a traceback")
+    check(without_psmodulepath({"PSModulePath": "a", "Path": "b"})
+          == {"Path": "b"}
+          and without_psmodulepath({"PSMODULEPATH": "a", "Path": "b"})
+          == {"Path": "b"}
+          and without_psmodulepath({"Path": "b"}) == {"Path": "b"},
+          "PSModulePath is dropped from a copy of the environment in any "
+          "case, and an environment without it is unchanged  <-- pinned "
+          "defect")
+
+    captured = []
+
+    class FakeProcess(object):
+        returncode = 0
+
+        def __init__(self, argv, **kwargs):
+            captured.append((argv[0], kwargs.get("env")))
+
+        def communicate(self, timeout=None):
+            return b"{}", b""
+
+    real_popen = subprocess.Popen
+    saved_environ = dict(os.environ)
+    os.environ["PSModulePath"] = "C:\\PowerShell7\\Modules"
+    subprocess.Popen = FakeProcess
+    try:
+        spy = Env()
+        spy.windows = True
+        spy._powershell_json("1")
+        spy.events("System", "*", 1)
+    finally:
+        subprocess.Popen = real_popen
+        os.environ.clear()
+        os.environ.update(saved_environ)
+    passed_env = captured[0][1] or {}
+    check(captured[0][0] == spy.powershell and passed_env
+          and not [k for k in passed_env if k.upper() == "PSMODULEPATH"],
+          "Windows PowerShell is started without PowerShell 7's module path "
+          "and with the rest of the environment  <-- pinned defect")
+    check(captured[1] == (spy.wevtutil, None),
+          "and every other child keeps the environment it inherits")
+
+    modes = []
+
+    class ModeEnv(Env):
+        windows = True
+
+        def __init__(self, answer):
+            self.answer = answer
+
+        def _powershell_json(self, script):
+            modes.append(script)
+            return self.answer
+
+    check(ModeEnv(({"LanguageMode": "ConstrainedLanguage"}, None))
+          .language_mode() == "ConstrainedLanguage"
+          and ModeEnv((None, "no PowerShell")).language_mode() is None
+          and ModeEnv(([1], None)).language_mode() is None
+          and ModeEnv(({"LanguageMode": 4}, None)).language_mode() is None,
+          "the language mode is the enum string PowerShell reports, or "
+          "absent when it could not be read")
+    mode_env = ModeEnv(({"LanguageMode": "FullLanguage"}, None))
+    del modes[:]
+    mode_env.language_mode()
+    mode_env.language_mode()
+    check(len(modes) == 1 and "LanguageMode" in modes[0],
+          "it is read once per run, by its own script")
+    class ConstrainedEnv(Env):
+        """Windows PowerShell that starts in Constrained Language Mode."""
+
+        def _run(self, argv, timeout=120, env=None):
+            lock = "$ExecutionContext.SessionState.LanguageMode = "                    "'ConstrainedLanguage'; "
+            return Env._run(self, argv[:-1] + [lock + argv[-1]], timeout, env)
+
+    # Real PowerShell runs on Windows only. Elsewhere the same two checks
+    # assert that nothing is run and nothing is guessed, so every platform
+    # counts the same assertions.
+    constrained = ConstrainedEnv()
+    on_windows = (os.name == "nt")
+    check(constrained._powershell_json(
+        "ConvertTo-Json -Compress -InputObject @{a = 1}")
+          == (({"a": 1}, None) if on_windows
+              else (None, "PowerShell is read on Windows only")),
+          "a PowerShell that starts in Constrained Language Mode still "
+          "answers: the output-encoding switch no longer ends the "
+          "script  <-- pinned defect (Windows); elsewhere it is not run")
+    check(constrained.language_mode()
+          == ("ConstrainedLanguage" if on_windows else None)
+          and isinstance(winenv.language_mode(), str) == on_windows,
+          "and each PowerShell reports its own language mode, or none "
+          "where PowerShell is not read")
 
     lines, code = summarize(3, ["it broke"])
     check(code == 1 and lines == ["4 assertions, 1 failed",
@@ -18506,8 +22569,11 @@ def _self_test_body():
           "the power plan script records the active plan before it changes "
           "it, switches to the High performance GUID, checks the exit code, "
           "and prints the way back")
-    check(plan is not None
-          and in_order(plan, "$LASTEXITCODE", "Write-Warning", "return",
+    # Read from the exit-code check on: the script also warns earlier, when
+    # the old plan cannot be read.
+    check(plan is not None and "$LASTEXITCODE" in plan
+          and in_order(plan[plan.find("$LASTEXITCODE"):], "$LASTEXITCODE",
+                       "Write-Warning", "return",
                        "    powercfg /getactivescheme\n"),
           "and stops with a warning, before it reports the new plan, when the "
           "plan is hidden")
@@ -18605,6 +22671,14 @@ def _self_test_body():
           and "Turn off ODBC tracing" not in healthy_html,
           "a step for a new check carries its own scripts, and only on the "
           "machine that needs them")
+    switch_back = [code for c in sick_doc["checks"]
+                   for t, w, code in cleanup_scripts(c)
+                   if t.startswith("Switch Pro back")]
+    check(len(switch_back) == 1 and "$env:ProgramW6432" in switch_back[0]
+          and switch_back[0].index("$env:ProgramW6432")
+          < switch_back[0].index("$env:ProgramFiles"),
+          "the Pro folder a script falls back to is the 64-bit Program Files "
+          "when the shell is 32-bit  <-- pinned defect")
 
     # ------------------------------------------ script targets come from facts
     print("-" * 70)
@@ -20410,6 +24484,94 @@ def _self_test_body():
         check("no desktop" in (quiet.open_file(target) or ""),
               "off Windows with no desktop it declines rather than start a "
               "text browser in the terminal")
+        check(quiet.reg_values(r"HKCU\Environment") == {},
+              "and off Windows the registry has no values to read")
+
+        # open_file starts the viewer on each platform, with the starters
+        # stubbed so that no window or process opens during the test.
+        import subprocess
+        starts = []
+        absent = object()
+        real_startfile = getattr(os, "startfile", absent)
+        real_popen = subprocess.Popen
+        real_platform = sys.platform
+        os.startfile = lambda path: starts.append(("startfile", path))
+        subprocess.Popen = lambda argv, **kw: starts.append(("popen", argv))
+        try:
+            opener = Env()
+            opener.windows = True
+            opened_ok = opener.open_file(target)
+            opener.windows = False
+            sys.platform = "darwin"
+            mac_ok = opener.open_file(target)
+            sys.platform = "linux"
+            opener.getenv = lambda name: "x" if name == "DISPLAY" else None
+            linux_ok = opener.open_file(target)
+
+            def refuse(path):
+                raise OSError("the viewer is missing")
+
+            os.startfile = refuse
+            opener.windows = True
+            refused_why = opener.open_file(target)
+        finally:
+            sys.platform = real_platform
+            subprocess.Popen = real_popen
+            if real_startfile is absent:
+                del os.startfile
+            else:
+                os.startfile = real_startfile
+        check(opened_ok is None and starts[0] == ("startfile",
+                                                  os.path.abspath(target)),
+              "on Windows the page opens through the shell association")
+        check(mac_ok is None and starts[1][1][0] == "open"
+              and linux_ok is None and starts[2][1][0] == "xdg-open",
+              "on macOS it uses open, and on Linux with a display xdg-open")
+        check("viewer is missing" in (refused_why or ""),
+              "a viewer that cannot start is reported, not raised")
+
+        # resolve returns every address once, or the reason it failed.
+        def repeated_address(*args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.1", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.1", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.2", 0))]
+
+        def no_such_host(*args, **kwargs):
+            raise socket.gaierror(11001, "getaddrinfo failed")
+
+        real_lookup = socket.getaddrinfo
+        socket.getaddrinfo = repeated_address
+        try:
+            found_addresses = Env().resolve("twice.example")
+            socket.getaddrinfo = no_such_host
+            lost_name = Env().resolve("nowhere.example")
+        finally:
+            socket.getaddrinfo = real_lookup
+        check(found_addresses[0] == ["10.0.0.1", "10.0.0.2"]
+              and found_addresses[2] is None,
+              "a name that resolves lists each address once")
+        check(lost_name[0] is None and "getaddrinfo failed" in lost_name[2],
+              "and one that does not gives the reason and no addresses")
+
+        bad_target = os.path.join(target, "inside", "report.html")
+        code, out, err = with_env(fake_healthy, ["--html", bad_target])
+        check(code == USAGE_ERROR and "could not write the HTML report" in err,
+              "a page that cannot be written is exit 64 with the reason, "
+              "not a traceback")
+
+        def no_browser():
+            stand_in = fake_healthy()
+            stand_in.open_file = lambda path: "no browser is installed"
+            return stand_in
+
+        code, out, err = with_env(no_browser, ["--html", target])
+        check("Could not open the web page automatically" in out
+              and "no browser is installed" in out,
+              "when the page cannot be opened the report says so and names "
+              "the file to open by hand")
         code, out, err = with_env(fake_healthy, ["--json", "--html", target])
         check(json.loads(out)["prostall"] == 2 and "web page" in err,
               "with --json the page is still written and stdout stays one "
