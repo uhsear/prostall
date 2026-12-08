@@ -443,10 +443,13 @@ recovery lead for the lost work into the performance section and out of the act-
   every `.gdb` is listed on its own, so a geodatabase's hundreds of files do not use up the
   project folder's budget. A listing that reaches its limit, or a folder that cannot be read, is
   `Info`, never `Pass`. Esri's own `_aprx.status` and `cloudStatus` files do not match. The exact
-  suffix OneDrive writes for a long or localized computer name is not confirmed.
+  suffix OneDrive writes for a long or localized computer name is not confirmed. A junction or
+  symbolic link is read from the link itself, not its target, and is not followed.
 - **DL-16, OneDrive support.** The account type comes from the `Personal` and `Business<N>`
   subkeys under `HKCU\Software\Microsoft\OneDrive\Accounts`. Protected access is an administrator
-  setting, so a missing `OptInOneDrive`, or no `AdminSettingsPath`, is read as off and warns.
+  setting, so for a work or school account a missing `OptInOneDrive`, or no `AdminSettingsPath`,
+  is read as off and warns. A project under no account folder has an unknown account type, which
+  is `Info` unless `OptInOneDrive` is explicitly false.
   `AdminSettingsPath` names a folder, and the file in it is parsed without resolving external
   entities. A settings file that is missing or malformed is `Info`. A run under the wrong account
   (DL-00) is `Info`, because the OneDrive account list belongs to the other user.
@@ -456,7 +459,8 @@ recovery lead for the lost work into the performance section and out of the act-
   and never graded, because Microsoft does not document most of them.
 - **PF-56, path length.** Folders are listed through the `\\?\` prefix, because a plain listing
   cannot see the paths over 259 characters this check looks for. `LongPathsEnabled` is shown and
-  does not change the verdict: Esri recommends staying under 260 characters even with it on.
+  does not change the verdict: Esri recommends staying under 260 characters even with it on. A
+  `.gdb` that is a junction or symbolic link is not followed.
   Error 001409 concerns a tool's output path, so the 200-character margin leaves room for it.
 
 Three checks were deleted rather than rewritten. Two read a geodatabase the workstation cannot see,

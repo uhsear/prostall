@@ -206,6 +206,7 @@ LONG_PATHS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\FileSystem"
 EXTENDED_PREFIX = "\\\\?\\"
 EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
 # =============================================================================
 # THE STATUS CONTRACT. This is the whole point of the tool.
@@ -1261,7 +1262,8 @@ def decide_onedrive_support(projects, accounts, minor, admin, wrong_account):
     notes = []
     lines = ["%-9s %s" % (kind or "unknown", path) for path, kind in projects]
     personal = [p for p, kind in projects if kind == "Personal"]
-    others = [p for p, kind in projects if kind != "Personal"]
+    business = [p for p, kind in projects if kind == "Business"]
+    unknown = [p for p, kind in projects if kind is None]
     modern = minor is not None and minor >= ONEDRIVE_PROTECTED_FROM
     if minor is None:
         lines.append("Pro version: unknown")
@@ -1284,30 +1286,35 @@ def decide_onedrive_support(projects, accounts, minor, admin, wrong_account):
     else:
         lines.append("Protected access: OptInOneDrive = %s in %s"
                      % (admin["value"], admin["path"]))
-    if modern and others:
+    # Only a work or school account is known to need the administrator
+    # setting, so a missing setting is a verdict for Business alone. An
+    # explicit false is measured whatever the account.
+    if modern and (business or unknown):
         if admin["state"] == "unset":
-            findings.append("Protected access is off: no administrator "
-                            "settings file is set up on this computer.")
+            if business:
+                findings.append("Protected access is off: no administrator "
+                                "settings file is set up on this computer.")
         elif admin["state"] == "unreadable":
             notes.append("the administrator settings file could not be read")
         elif admin["value"] is None:
-            findings.append("Protected access is off: Pro.settingsConfig does "
-                            "not set OptInOneDrive.")
+            if business:
+                findings.append("Protected access is off: Pro.settingsConfig "
+                                "does not set OptInOneDrive.")
         elif admin["value"] == "false":
             findings.append("Protected access is off: OptInOneDrive is "
                             "false.")
         elif admin["value"] != "true":
             notes.append("OptInOneDrive holds %r, which is neither true nor "
                          "false" % admin["value"])
-        elif [p for p, kind in projects if kind is None]:
-            notes.append("protected access is on, but the account type of a "
-                         "project is unknown, so a personal account is not "
-                         "ruled out")
     if not accounts:
         lines.append("OneDrive accounts: none found under HKCU")
-        if not findings:
-            notes.append("OneDrive path but account type could not be read: "
-                         "no account folder was found in the registry")
+    if unknown:
+        notes.append("OneDrive path but account type could not be read: %s, "
+                     "so a personal account is not ruled out"
+                     % ("no account folder was found in the registry"
+                        if not accounts else
+                        "no account folder holds %d project(s)"
+                        % len(unknown)))
     detail = ("Python scripts get no protection: file types Pro protects "
               "(.aprx, .gdb, .geodatabase, .atbx, .tbx, .shp, rasters except "
               ".crf, .stylx) are not protected in Python. Protected access "
@@ -3365,13 +3372,25 @@ class Env(object):
             for name in children + list(names):
                 path = os.path.join(folder, name)
                 try:
-                    st = os.stat(path)
+                    # os.stat follows a junction or symlink and reports the
+                    # target, with no reparse bit. The link itself is read
+                    # with lstat and the bit is set here, so a caller that
+                    # must not follow links can tell one from a folder.
+                    # Other reparse points (OneDrive placeholders) are not
+                    # links and keep the attributes stat gives them.
+                    link = os.lstat(path)
+                    is_link = (os.path.islink(path)
+                               or getattr(link, "st_reparse_tag", 0)
+                               == IO_REPARSE_TAG_MOUNT_POINT)
+                    st = link if is_link else os.stat(path)
                 except OSError as exc:
                     unreadable.append("%s: %s" % (path, exc))
                     continue
+                attrs = getattr(st, "st_file_attributes", 0)
+                if is_link:
+                    attrs |= FILE_ATTRIBUTE_REPARSE_POINT
                 entries.append(Entry(path, name, st.st_size, st.st_mtime,
-                                     getattr(st, "st_file_attributes", 0),
-                                     os.path.isdir(path)))
+                                     attrs, os.path.isdir(path)))
                 if len(entries) >= limit:
                     return entries, unreadable
         return entries, unreadable
@@ -7741,9 +7760,23 @@ def self_test():
     stray = support(folder=r"D:\Other", opt=su_opt("true"))[0]
     check(stray["status"] == "Info" and "unknown" in stray["observed"],
           "a OneDrive-class path under no account root is Info")
+    check(support(folder=r"D:\Other", opt=su_opt("false"))[0]["status"]
+          == "Warn",
+          "but an explicit OptInOneDrive false is still a warning")
     check(support(folder=r"D:\Other", opt=su_xml("<Authentication/>"))[0][
-              "status"] == "Warn",
-          "but with protection off it is still a warning")
+              "status"] == "Info",
+          "an unset OptInOneDrive is no verdict when the account type is "
+          "unknown  <-- pinned defect")
+    nothing = support(kind=None, admin=None)[0]
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "account type could not be read" in nothing["result"],
+          "no account subkey and no AdminSettingsPath on Pro 3.8 is Info, "
+          "not a protected-access warning  <-- pinned defect")
+    check(support(kind=None, admin=None, version="3.7.2")[0]["status"]
+          == "Warn",
+          "but an unknown account on Pro 3.7 is still a warning")
+    check(support(kind=None, opt=su_opt("false"))[0]["status"] == "Warn",
+          "and an explicit false is a warning whatever the account")
     sibling = support(folder=ox_root[:-1], opt=su_opt("true"))[0]
     check(sibling["status"] == "Info",
           "an account root that is only a prefix of the path does not match  "
@@ -8007,6 +8040,68 @@ def self_test():
                         "skipped on this host")
     finally:
         shutil.rmtree(extended_path(lp_root) if os.name == "nt" else lp_root)
+
+    # A real link, not a hand-set attribute bit: os.stat follows a junction
+    # and reports its target, so the bit has to come from lstat.
+    class LinkedEnv(FakeEnv):
+        scanned = []
+        isdir = Env.isdir
+
+        def scan(self, root, depth=3, limit=5000):
+            LinkedEnv.scanned.append(strip_extended(root))
+            return Env.scan(self, root, depth, limit)
+
+    lk_root = tempfile.mkdtemp()
+    lk_proj = os.path.join(lk_root, "proj")
+    lk_far = os.path.join(lk_root, "far")
+    lk_links = [os.path.join(lk_proj, "Link.gdb"),
+                os.path.join(lk_proj, "LinkSub")]
+    try:
+        os.makedirs(os.path.join(lk_proj, "Real.gdb"))
+        os.makedirs(lk_far)
+        for name in (os.path.join(lk_proj, "P.aprx"),
+                     os.path.join(lk_proj, "Real.gdb", "a1.gdbtable"),
+                     os.path.join(lk_far, "x-WS01.gdbtable"),
+                     os.path.join(lk_far, "P-WS01.aprx")):
+            open(name, "w").close()
+        made = True
+        for link in lk_links:
+            if os.name == "nt":
+                import subprocess
+                made = made and subprocess.call(
+                    ["cmd", "/c", "mklink", "/J", link, lk_far],
+                    stdout=open(os.devnull, "w")) == 0
+            else:
+                os.symlink(lk_far, link)
+        check(made, "the test built two real links")
+        listed = dict((e.name, e) for e in Env().scan(lk_proj, depth=1)[0])
+        check(listed["Link.gdb"].attrs & FILE_ATTRIBUTE_REPARSE_POINT
+              and listed["Link.gdb"].isdir
+              and not listed["Real.gdb"].attrs & FILE_ATTRIBUTE_REPARSE_POINT,
+              "the real reader marks a junction or symlink as a reparse "
+              "point and an ordinary folder not  <-- pinned defect")
+        lk_env = LinkedEnv(envvars={"COMPUTERNAME": "WS01"},
+                           reg={PRO_REG_KEY: {"RealVersion": "3.8.0"}})
+        lk_aprx = os.path.join(lk_proj, "P.aprx")
+        got15 = make_check(**probe_conflicts(
+            lk_env, {"recent": [(lk_aprx, "x", "ONEDRIVE")]}))
+        check(got15["status"] == "Pass"
+              and not [r for r in LinkedEnv.scanned if r.startswith(lk_links[0])
+                       or r.startswith(lk_links[1])],
+              "DL-15 does not list or follow a real junction  "
+              "<-- pinned defect")
+        del LinkedEnv.scanned[:]
+        probe_path_length(lk_env, {"recent": [(lk_aprx, "x", "LOCAL")]})
+        check(strip_extended(os.path.join(lk_proj, "Real.gdb"))
+              in LinkedEnv.scanned
+              and lk_links[0] not in LinkedEnv.scanned,
+              "PF-56 lists a real geodatabase but not a junction named .gdb  "
+              "<-- pinned defect")
+    finally:
+        for link in lk_links:
+            if os.path.lexists(link):
+                (os.rmdir if os.name == "nt" else os.unlink)(link)
+        shutil.rmtree(lk_root)
 
     # the rarer branches of the same checks
     import socket
