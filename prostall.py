@@ -1502,7 +1502,7 @@ def cache_triggers(total_bytes, files, cache_files, stale_files):
 # =============================================================================
 
 def decide_session(me, profile, current_has_data, others, unreadable,
-                   elevated):
+                   elevated, profiles_root=""):
     """DL-00. Is this diagnostic reading the profile that actually edits?
 
     Pro leaves a roaming ESRI folder per profile. If a profile other than the
@@ -1517,6 +1517,10 @@ def decide_session(me, profile, current_has_data, others, unreadable,
     carry the folder; unreadable are the ones this account could not look
     inside. Two profiles with Pro data, or any profile that could not be read,
     is Info: the tool cannot tell which one the editor uses.
+
+    profiles_root is the folder whose sibling profiles were looked in. A
+    profile on another volume, or a redirected one, is outside it, so the
+    Pass sentence names that folder and claims no more.
     """
     title = "Account being checked"
     lines = ["Running as: %s  (elevated: %s)" % (me, elevated),
@@ -1578,8 +1582,9 @@ def decide_session(me, profile, current_has_data, others, unreadable,
     return dict(
         cid="DL-00", category="Session", dataloss=True, status="Pass",
         title=title,
-        result="prostall ran as %s, and no other account on this computer "
-               "has ArcGIS Pro data." % me,
+        result="prostall ran as %s, and no other profile under %s has "
+               "ArcGIS Pro data." % (me, profiles_root or "the profiles "
+                                                         "folder"),
         observed=lines,
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
@@ -11572,7 +11577,7 @@ def probe_session(env, facts):
     # The same condition decide_session calls the wrong account (Fail).
     facts["wrong_account"] = bool(others) and current is False
     return decide_session(me, profile, current, others, unreadable,
-                          env.elevated())
+                          env.elevated(), profiles_root)
 
 
 def probe_backup(env, facts):
@@ -18285,6 +18290,11 @@ def _self_test_body():
           "unmeasured, not a Pass off a folder nobody found  "
           "<-- pinned defect")
     named = decide_session("jsmith", "jsmith.CORP", True, [], [], False)
+    check("no other profile under C:/Users has" in decide_session(
+              "jsmith", "jsmith.CORP", True, [], [], False,
+              "C:/Users")["result"]
+          and "no other account" not in named["result"],
+          "dl-00 names the profile folder it looked in  <-- pinned defect")
     check(named["status"] == "Pass"
           and "Profile folder: jsmith.CORP" in _join(named["observed"]),
           "and the report names the profile folder, which is not the user "

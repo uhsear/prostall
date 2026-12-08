@@ -458,7 +458,7 @@ silent edit loss outranks every performance finding.
 
 | Id | What it measures |
 |---|---|
-| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
+| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It looks only in the folder that holds the running profile, and the `Pass` names that folder. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
 | DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. When such a project sits in a OneDrive folder, or its path is 248 characters or longer, DL-05 is `Info`, not `Pass`, because it may still exist where it matters. A OneDrive project in a setup Esri supports (Pro 3.8 or later, a work or school account, protected access on) is not counted as off the disk. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
@@ -931,7 +931,7 @@ PROBLEM      Where projects are stored  [DL-05]
                ONEDRIVE 2026-09-16 20:59  C:\Users\editor\OneDrive - Example\Documents\...
 
 OK           Account being checked  [DL-00]
-             prostall ran as editor, and no other account on this computer has
+             prostall ran as editor, and no other profile under C:\Users has
              ArcGIS Pro data.
 ```
 
