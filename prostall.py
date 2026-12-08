@@ -868,8 +868,23 @@ def decide_storage(entries, info=None):
     scanned = info.get("scanned") or []
     listed = info.get("listed", len(entries))
     online_only = set(ntpath.normcase(p) for p in info.get("online_only") or [])
+    missing = info.get("missing") or []
+    gone = ["Not checked, file not found or drive not connected: %s" % p
+            for p in missing]
     title = "Where projects are stored"
     if not entries:
+        if missing:
+            return dict(
+                cid="DL-05", category="Storage", dataloss=True,
+                status="Info", measured=False, title=title,
+                result="Could not check: the %d recent project(s) named "
+                       "could not be found, and nothing else was found."
+                       % len(missing),
+                observed=gone,
+                expected="Projects used for active editing on a local disk.",
+                fix="Ask the editor to open their project, then look at "
+                    "Project > Options > General > Current Settings > Home "
+                    "Folder.")
         return dict(
             cid="DL-05", category="Storage", dataloss=True, status="Info",
             measured=False, title=title,
@@ -889,6 +904,7 @@ def decide_storage(entries, info=None):
         lines.append("%-8s %s  %s%s" % (cls, when, path, note))
         if cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
+    lines.extend(gone)
     if remote:
         noun = ("recent project(s)" if listed
                 else "project(s) found under %s" % ", ".join(scanned))
@@ -915,10 +931,13 @@ def decide_storage(entries, info=None):
                                                           len(entries)))
     if not listed:
         folders = ", ".join(scanned)
-        lines.insert(0, "Neither Pro's recent-project list nor the Windows "
-                        "shortcuts named a project, so only %s was scanned. "
-                        "A project opened from anywhere else was not "
-                        "measured." % folders)
+        named = ("Pro's recent-project list and the Windows shortcuts named "
+                 "only projects that could not be found"
+                 if missing else
+                 "Neither Pro's recent-project list nor the Windows "
+                 "shortcuts named a project")
+        lines.insert(0, "%s, so only %s was scanned. A project opened from "
+                        "anywhere else was not measured." % (named, folders))
         return dict(
             cid="DL-05", category="Storage", dataloss=True, status="Info",
             measured=False, title=title,
@@ -932,7 +951,10 @@ def decide_storage(entries, info=None):
     return dict(
         cid="DL-05", category="Storage", dataloss=True, status="Pass",
         title=title,
-        result="Every recent project is stored on this computer."
+        result=("Every recent project that could be checked is stored on "
+                "this computer. %d listed project(s) could not be found "
+                "and were not checked." % len(missing) if missing
+                else "Every recent project is stored on this computer.")
                + (" Also scanned: %s." % ", ".join(scanned) if scanned
                   else ""),
         observed=lines,
@@ -3445,7 +3467,14 @@ def recent_projects(env, limit=12):
     recent list, the .aprx shortcuts Windows keeps, and a scan of the default
     Documents\\ArcGIS\\Projects folder. entries are (path, when, class).
     info names what was read, how many entries came from a real recent list,
-    which folders were scanned and which files are online-only.
+    which folders were scanned, which files are online-only and which
+    entries are missing.
+
+    An entry that is not on a share and whose file cannot be stat-ed is
+    missing: the project was deleted, or its drive letter is no longer
+    mapped. Nothing was measured about it, so it is left out of the entries
+    and named in info["missing"]. Otherwise it would count as a local
+    project and take one of the slots PF-22 reads.
 
     Ranked in three tiers. A project with a shortcut comes first, by the
     shortcut's time. A project only in Pro's list follows, in Pro's own order,
@@ -3487,12 +3516,16 @@ def recent_projects(env, limit=12):
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
                 add(e.path, None, e.mtime, e.attrs, SOURCE_FOLDER)
-    for item in merged.values():
+    missing = []
+    for key, item in list(merged.items()):
         if (item["attrs"] is None
                 and path_class(item["path"], onedrive, network) != "NETWORK"):
             seen = env.stat_file(item["path"])
             if seen:
                 item["mtime"], item["attrs"] = seen
+            else:
+                missing.append(item["path"])
+                del merged[key]
     position = {}
     for index, path in enumerate(pro_list):
         position.setdefault(ntpath.normcase(path), index)
@@ -3512,6 +3545,7 @@ def recent_projects(env, limit=12):
                         path_class(item["path"], onedrive, network)))
     info = {
         "scanned": scanned,
+        "missing": missing,
         "listed": len([i for i in ranked
                        if i["sources"] != [SOURCE_FOLDER]]),
         "sources": [name for name in (SOURCE_PRO, SOURCE_LINKS, SOURCE_FOLDER)
@@ -7197,6 +7231,7 @@ def self_test():
                          ("Cloud.aprx", 5, 0.5,
                           FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, False),
                          ("readme.txt", 5, 0, 0, False)],
+              r"D:\Delta": [("Delta.aprx", 5, 3, 0, False)],
               r"C:\GIS": [("Gamma.aprx", 5, 9, 0, False),
                           ("Hydr.aprx", 5, 10,
                            FILE_ATTRIBUTE_RECALL_ON_OPEN, False)]},
@@ -7215,7 +7250,7 @@ def self_test():
           "case, appears once  <-- pinned defect")
     check(r"D:\Delta\Delta.aprx" in found_paths
           and r"Z:\Maps\Mapped.aprx" in found_paths
-          and len(found_paths) == 9
+          and len(found_paths) == 8
           and projects + r"\Roads.aprx" in found_paths
           and r"Z:\Share\Alpha.aprx" in found_paths,
           "the list, the shortcuts and the default folder all contribute")
@@ -7237,9 +7272,11 @@ def self_test():
             discovery._clock - 2 * 86400.0),
         "the time shown is the shortcut's, which is when it was last opened, "
         "and not the project file's")
-    check(by_path[r"c:\gone\missing.aprx"][0] == "unknown",
-          "an entry in Pro's list whose file cannot be found stays listed, "
-          "with an unknown time")
+    check(r"c:\gone\missing.aprx" not in by_path
+          and found_info["missing"] == [r"C:\Gone\Missing.aprx"],
+          "an entry in Pro's list whose file cannot be found is not ranked "
+          "as a local project, and info names it as missing  "
+          "<-- pinned defect")
     check(found_paths.index(r"D:\Delta\Delta.aprx")
           < found_paths.index(projects + r"\Roads.aprx"),
           "entries are newest first")
@@ -7252,7 +7289,7 @@ def self_test():
           "the limit applies to the merged list")
     check(found_info["sources"] == [SOURCE_PRO, SOURCE_LINKS, SOURCE_FOLDER]
           and found_info["scanned"] == [projects]
-          and found_info["listed"] == 7,
+          and found_info["listed"] == 6,
           "the info names every source read, the folder scanned and how "
           "many entries came from a real list")
     check(sorted(found_info["online_only"]) == sorted(
@@ -7350,6 +7387,54 @@ def self_test():
           "nothing was listed  <-- pinned defect")
     check(probe_storage(FakeEnv(), {})["status"] == "Info",
           "a machine with no list, no shortcuts and no folder has none")
+    ghosts = FakeEnv(
+        envvars={"APPDATA": home + r"\AppData\Roaming"},
+        reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+             r"Shell Folders": {"Personal": docs},
+             r"HKCU\Software\ESRI\ArcGISPro\Settings":
+                 {"UserConfigLocationRoaming": cfg_path}},
+        tree={ntpath.dirname(cfg_path): [("user.config", 900, 1, 0, False)],
+              r"C:\GIS": [("P%d.aprx" % n, 5, n, 0, False)
+                          for n in range(4)]},
+        text={cfg_path: with_recent(
+            USER_CONFIG_XML % ("False", "10", "OFF", "False"),
+            r"C:\GIS_Work\ihm.aprx", r"Y:\Old\share.aprx", r"C:\GIS\P0.aprx",
+            r"C:\GIS\P1.aprx", r"C:\GIS\P2.aprx", r"C:\GIS\P3.aprx")},
+        zips=dict([(r"C:\GIS\P%d.aprx" % n, (aprx_texts(".", "G.gdb", 0), False))
+                   for n in range(4)]))
+    ghost_facts = {"pro_running": False}
+    ghost_storage = probe_storage(ghosts, ghost_facts)
+    check([p for p, _w, _c in ghost_facts["recent"]]
+          == [r"C:\GIS\P%d.aprx" % n for n in range(4)],
+          "listed projects whose files are gone or whose drive is not "
+          "mapped are not entries, so they cannot rank first as local  "
+          "<-- pinned defect")
+    probe_aprx(ghosts, ghost_facts)
+    check(ghosts.zip_reads == [r"C:\GIS\P%d.aprx" % n for n in range(3)],
+          "PF-22 spends its three reads on projects that exist  "
+          "<-- pinned defect")
+    check(ghost_storage["status"] == "Pass"
+          and "could be checked" in ghost_storage["result"]
+          and "2 listed project(s) could not be found" in ghost_storage[
+              "result"]
+          and r"C:\GIS_Work\ihm.aprx" in _join(ghost_storage["observed"])
+          and r"Y:\Old\share.aprx" in _join(ghost_storage["observed"]),
+          "DL-05 passes only for the projects it measured, and says which "
+          "listed projects it did not check  <-- pinned defect")
+    all_gone = decide_storage([], {"missing": [r"Y:\Old\share.aprx"]})
+    check(all_gone["status"] == "Info" and all_gone["measured"] is False
+          and r"Y:\Old\share.aprx" in _join(all_gone["observed"]),
+          "when every listed project is missing the check is Info and not "
+          "measured, never a Pass  <-- pinned defect")
+    scan_only = decide_storage(
+        [(r"C:\GIS\a.aprx", "t", "LOCAL")],
+        {"scanned": [r"C:\Docs"], "listed": 0, "sources": [SOURCE_FOLDER],
+         "online_only": [], "missing": [r"Y:\Old\share.aprx"]})
+    check(scan_only["status"] == "Info" and scan_only["measured"] is False
+          and "could not be found" in _join(scan_only["observed"]),
+          "when the list named only missing projects and the scan found "
+          "one, the check is Info and the report says the list entries "
+          "could not be found  <-- pinned defect")
     no_appdata = FakeEnv(
         reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
              r"Shell Folders": {"Personal": docs}},
