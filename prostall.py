@@ -16476,6 +16476,17 @@ def _self_test_body():
               "%s ran the %d case(s) its SKIP line stands for on other hosts"
               % (block, cases))
 
+    def run_child(argv, **kwargs):
+        """subprocess.run with the output decoded as Env._run decodes it.
+        Windows PowerShell writes a pipe in the OEM codepage, so text mode,
+        which reads the ANSI one, garbles a non-ASCII TEMP or profile."""
+        import subprocess
+        done = subprocess.run(argv, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, **kwargs)
+        done.stdout, done.stderr = [decode_output(raw).replace("\r\n", "\n")
+                                    for raw in (done.stdout, done.stderr)]
+        return done
+
     def raises(fn, label, kind=ValueError):
         try:
             fn()
@@ -27412,7 +27423,6 @@ def _self_test_body():
     if not pin_ps:
         skip(2, "the pin script is run only where powershell.exe is found")
     else:
-        import subprocess
         pin_box = tempfile.mkdtemp(prefix="prostall-pin-")
         try:
             real_root = os.path.join(pin_box, "ArcGIS", "Projects")
@@ -27423,13 +27433,16 @@ def _self_test_body():
             gone_root = os.path.join(pin_box, "gone", "ArcGIS", "Projects")
             pin_run = cleanup_scripts(make_check(**decide_placeholders(
                 [gone_root, real_root], 9, ["x"])))[0][2]
-            ran_pin = subprocess.run(
+            ran_pin = run_child(
                 [pin_ps, "-NoProfile", "-NonInteractive", "-Command", pin_run],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120)
+                timeout=120)
             said = ran_pin.stdout + ran_pin.stderr
-            check("There is no folder at %s" % gone_root in said
-                  and "everything under %s" % gone_root not in said,
+            # Write-Warning wraps at 120 columns when redirected, even inside
+            # a path, so the text is compared with every space taken out.
+            squash = lambda text: "".join(text.split())
+            check(squash("There is no folder at %s" % gone_root) in squash(said)
+                  and squash("everything under %s" % gone_root)
+                  not in squash(said),
                   "run against a folder that is not there, the pin script "
                   "says so and claims nothing  <-- pinned defect")
             undo_line = [line.split("To undo, run: ", 1)[1]
@@ -27441,11 +27454,9 @@ def _self_test_body():
                 skip(1, "attrib +P did not set the pinned bit here (%s)"
                         % said.strip().replace("\n", " | "))
             else:
-                subprocess.run(
+                run_child(
                     [pin_ps, "-NoProfile", "-NonInteractive", "-Command",
-                     undo_line[0] if undo_line else "exit 1"],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    universal_newlines=True, timeout=120)
+                     undo_line[0] if undo_line else "exit 1"], timeout=120)
                 check(len(undo_line) == 1
                       and not pinned(real_root)
                       and not pinned(os.path.join(real_root, "Roads", "a.txt")),
@@ -27866,7 +27877,7 @@ def _self_test_body():
                 with io.open(path, "w", encoding="ascii") as handle:
                     handle.write(u"%s\n" % code)
                 names.append(path)
-            parse = subprocess.run(
+            parse = run_child(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
                  "try { $bad = 0; foreach ($f in Get-ChildItem -LiteralPath "
                  "'%s' -Filter *.ps1) { $t = $null; $e = $null; "
@@ -27875,9 +27886,7 @@ def _self_test_body():
                  "$bad++; Write-Output ('BAD ' + $f.Name + ' ' + "
                  "$e[0].Message) } }; Write-Output ('PARSED ' + %d + ' BAD ' "
                  "+ $bad) } catch { Write-Output 'UNAVAILABLE' }"
-                 % (box.replace("'", "''"), len(names))],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120)
+                 % (box.replace("'", "''"), len(names))], timeout=120)
             parsed_all = "PARSED %d BAD 0" % len(names) in parse.stdout
             if "PARSED" in parse.stdout:
                 check(parsed_all, "every generated script parses as "
@@ -27896,11 +27905,9 @@ def _self_test_body():
                 with io.open(os.path.join(cache, "rebuilt", "new.bin"),
                              "w") as handle:
                     handle.write(u"new")
-                undo = subprocess.run(
+                undo = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     moved["undo"]], stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, universal_newlines=True,
-                    timeout=120)
+                     moved["undo"]], timeout=120)
                 beside = os.listdir(os.path.join(box, name))
                 kept = [d for d in beside if ".rebuilt-" in d]
                 check(not undo.stderr.strip()
@@ -27915,11 +27922,9 @@ def _self_test_body():
                       "'%s' puts the old folder back after Pro rebuilt it, "
                       "keeps the rebuilt one beside it, and nests nothing  "
                       "<-- pinned defect" % name.replace(u"\u2019", "'"))
-                again = subprocess.run(
+                again = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     moved["undo"]], stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, universal_newlines=True,
-                    timeout=120)
+                     moved["undo"]], timeout=120)
                 check("Undo stopped" in again.stdout + again.stderr
                       and os.path.isfile(os.path.join(cache, "g0.cache")),
                       "and running the undo a second time stops with a "
@@ -27938,10 +27943,9 @@ def _self_test_body():
                        .replace("@REBUILT@", _ps_quote(gp_cache + ".gp-rebuilt-"))
                        .replace("@DEST@", _ps_quote(gp_aside))
                        .replace("@CACHE@", _ps_quote(gp_cache)))
-            gp_run = subprocess.run(
+            gp_run = run_child(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command", gp_undo],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120)
+                timeout=120)
             gp_kept = [d for d in os.listdir(os.path.join(box, "gp"))
                        if ".gp-rebuilt-" in d]
 
@@ -27962,10 +27966,9 @@ def _self_test_body():
             def guard_says(folder):
                 code = ("& {\n    $cache = %s\n" % _ps_quote(folder)
                         + _CACHE_GUARD + "    Write-Output \"WHY=$why\"\n}")
-                done = subprocess.run(
+                done = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    universal_newlines=True, timeout=120)
+                     code], timeout=120)
                 return done.stdout.strip()
             absent = os.path.join(box, "no such cache")
             check(guard_says(absent) == "WHY=",
@@ -27985,10 +27988,9 @@ def _self_test_body():
             shut = os.path.join(locked, "shut")
             os.makedirs(shut)
             who = os.environ.get("USERNAME", "")
-            denied = subprocess.run(
+            denied = run_child(
                 ["icacls", shut, "/deny", "%s:(OI)(CI)(RX)" % who],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=60)
+                timeout=60)
             try:
                 if denied.returncode == 0 and who:
                     check("could not be read" in guard_says(locked),
@@ -28018,10 +28020,9 @@ def _self_test_body():
                                                   _ps_quote(roaming)))
                      + _everything_script(r"\\srv\share\cache").replace(
                          _PRO_CLOSED, ""))
-            every_run = subprocess.run(
+            every_run = run_child(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command", every],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120, env=sandboxed)
+                timeout=120, env=sandboxed)
             every_out = every_run.stdout + every_run.stderr
             check("UNSAFE" not in every_out
                   and "leaves it alone" in every_out
@@ -28062,12 +28063,11 @@ def _self_test_body():
                 return sorted(found)
 
             def pf07_run(code):
-                done = subprocess.run(
+                done = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
                      "if ($env:TEMP -ne %s) { 'UNSAFE'; exit 3 }\n%s"
                      % (_ps_quote(pf07_temp), code)],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    universal_newlines=True, timeout=120,
+                    timeout=120,
                     env=dict(os.environ, TEMP=pf07_temp, TMP=pf07_temp))
                 return done.stdout + done.stderr
 
