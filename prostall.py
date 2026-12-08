@@ -15622,6 +15622,95 @@ def fake_bare():
     return FakeEnv(envvars={}, tree={})
 
 
+# The user.config version folders fake_release leaves behind, with each file's
+# age in days. The installed release's file is never the newest or the oldest
+# written, and 3.5 and 3.9 bracket the releases under test.
+RELEASE_FOLDERS = (("3.5", 1), ("3.6", 20), ("3.7", 25), ("3.8", 30),
+                   ("3.9", 400))
+
+
+def fake_release(version, real, exe, updates=()):
+    """The healthy machine with one Pro release installed, or none readable.
+
+    Every input a version-gated check reads is set to the value whose verdict
+    changes with the release: Concurrent Use licensing, Windows 10, no
+    WebView2, a project in a work OneDrive with no administrator file, and
+    one user.config per release folder, found by the APPDATA search. Each
+    file's backup interval is its release without the dot, so a report shows
+    which file was read. 3.7 uses Vulkan. The 3.5 and 3.7 files hold no
+    RecentProjects setting, as in a profile without one; every real file
+    from 3.1 to 3.8 on the machine this was written on held it. version
+    None leaves no version in the registry or the exe.
+    """
+    env = fake_healthy()
+    home = r"C:\Users\editor"
+    old = home + r"\Documents"
+    root = home + r"\OneDrive - Example"
+    docs = root + r"\Documents"
+    for sub in ("", r"\ArcGIS", r"\ArcGIS\Projects"):
+        env._tree[_norm(docs + sub)] = (docs + sub,
+                                        env._tree[_norm(old + sub)][1])
+    env._tree[_norm(root)] = (root, [("Documents", 0, 0, 0, True)])
+    env._tree[_norm(home)][1].append(("OneDrive - Example", 0, 0, 0, True))
+    project = docs + r"\ArcGIS\Projects\Roads.aprx"
+    env._zips[_norm(project)] = env._zips[_norm(old + r"\ArcGIS\Projects"
+                                                r"\Roads.aprx")]
+    env._env.update(OneDrive=root, COMPUTERNAME="WS01")
+    env._subkeys[_norm(ONEDRIVE_ACCOUNTS_KEY)] = ["Business1"]
+    env._reg[_norm(ONEDRIVE_ACCOUNTS_KEY + r"\Business1")] = {
+        "UserFolder": root}
+    env._reg[_norm(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
+                   r"\User Shell Folders")] = {"Personal": docs}
+    del env._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "UserConfigLocationRoaming"]
+    del env._reg[_norm(WEBVIEW2_KEYS[0][1])]
+    env._reg[_norm(WINDOWS_NT_KEY)].update(CurrentBuild="19045", UBR=5000)
+    env._cpu = dict(logical=16, physical=8, avx=True, avx2=True,
+                    native=MACHINE_AMD64)
+    env._reg[_norm(PRO_USER_KEY + r"\Licensing")] = {
+        "AUTHORIZATION_TYPE": "CONCURRENT_USE", "LICENSE_SERVER": "@lic01"}
+    pro = env._reg[_norm(PRO_REG_KEY)]
+    for name in ("Version", "RealVersion", "BuildNumber"):
+        del pro[name]
+    if version:
+        pro.update(Version=version, RealVersion=real,
+                   BuildNumber=version.split(".")[-1])
+    exe_path = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+    del env._fileversions[_norm(exe_path)]
+    if exe:
+        env._fileversions[_norm(exe_path)] = exe
+    updates_key = PRO_REG_KEY + r"\Updates"
+    env._subkeys[_norm(updates_key)] = [u[0] for u in updates]
+    for name, title, qfe in updates:
+        env._reg[_norm(updates_key + "\\" + name)] = {"Name": title,
+                                                      "QFE_ID": qfe}
+    esri = home + r"\AppData\Roaming\ESRI"
+    strong = esri + r"\ArcGISPro_StrongName_abc"
+    env._tree[_norm(esri)][1].append(("ArcGISPro_StrongName_abc", 0, 0, 0,
+                                      True))
+    env._tree[_norm(strong)] = (strong, [(r + ".0.0", 0, age, 0, True)
+                                         for r, age in RELEASE_FOLDERS])
+    for release, age in RELEASE_FOLDERS:
+        folder = strong + "\\" + release + ".0.0"
+        env._tree[_norm(folder)] = (folder,
+                                    [("user.config", 900, age, 0, False)])
+        added = ('<setting name="CreateProjectBackupsIntervalMinutes" '
+                 'serializeAs="String"><value>%s</value></setting>'
+                 % release.replace(".", ""))
+        if release in ("3.8", "3.9"):
+            text = USER_CONFIG_38_XML
+        else:
+            added += ('<setting name="CreateProjectBackups" serializeAs='
+                      '"String"><value>True</value></setting>')
+            text = USER_CONFIG_36_XML.replace(
+                "DirectX12", "Vulkan" if release == "3.7" else "DirectX12")
+        if release not in ("3.5", "3.7"):
+            text = with_recent(text, project)
+        env._text[_norm(folder + r"\user.config")] = text.replace(
+            "</ArcGIS.Desktop.Settings>", added + "</ArcGIS.Desktop.Settings>")
+    return env
+
+
 DEFAULT_OPTS = {"sde_server": None, "sde_port": 1433, "portal": None,
                 "timeout": 4000, "apply": False}
 
@@ -30141,6 +30230,154 @@ def _self_test_body():
           "a skip prints one SKIP line with its reason and counts its cases "
           "as skipped, never as passes, and a host-only block that ran fewer "
           "cases than its SKIP line stands for fails  <-- pinned defect")
+
+    # --------------------------------------- every check on every Pro release
+    print("-" * 70)
+    print("every check on Pro 3.6, 3.7, 3.8, 3.8 Patch 1 and an unknown "
+          "release")
+    patch1 = ("3.8_0_1", "ArcGIS Pro 3.8 Patch 1 (3.8.1)",
+              "QFE-38-PRO-Update381")
+    # label: (Version, RealVersion, exe version, updates, folder read)
+    releases = (("3.6", ("3.6.0.59466", "3.6.0", "3.6.0.59466", (), "3.6")),
+                ("3.7", ("3.7.0.60000", "3.7.0", "3.7.0.60000", (), "3.7")),
+                ("3.8", ("3.8.0.4371", "3.8.0", "3.8.0.4371", (), "3.8")),
+                ("3.8 Patch 1", ("3.8.0.4371", "3.8.0", "3.8.1.4371",
+                                 (patch1,), "3.8")),
+                # no release to match, so the newest file written is read
+                ("an unknown release", (None, None, None, (), "3.5")))
+    # Opt-in network checks, and PF-50, which has no remote data to read.
+    opt_in = ["DL-10", "PF-19", "PF-32", "PF-40", "PF-50", "PF-57"]
+    matrix = {}
+    for label, (version, real, exe, updates, _folder) in releases:
+        env = fake_release(version, real, exe, updates)
+        document = attempt(run, env, opts_with())
+        if isinstance(document, Exception):
+            check(False, "a whole run on %s finishes  [%r]"
+                  % (label, document))
+            continue
+        matrix[label] = dict([(c["id"], c) for c in document["checks"]])
+        skipped = sorted([c["id"] for c in document["checks"]
+                          if c["status"] == "Skipped"])
+        check(skipped == sorted(opt_in),
+              "on %s no check crashes or turns skipped, beyond the opt-in "
+              "network checks  [skipped %s]" % (label, ", ".join(skipped)))
+        check(sorted(matrix[label]) == sorted(check_ids()),
+              "and every registered check gives one record on %s" % label)
+        check([c["id"] for c in document["checks"]
+               if c["status"] in DETERMINED
+               and says_unmeasured(c["observed"])] == [],
+              "and no verdict on %s sits on text saying nothing was measured"
+              % label)
+
+    def verdict(label, cid):
+        found = matrix.get(label, {}).get(cid)
+        if not found:
+            return None, "", ""
+        return found["status"], found["result"], _join(found["observed"])
+
+    for label, (_v, _r, _e, _u, folder) in releases:
+        status, result, observed = verdict(label, "DL-03")
+        check(("%s.0.0" % folder) in observed and "every %s minutes"
+              % folder.replace(".", "") in result,
+              "on %s user.config is read from the %s.0.0 folder, not the "
+              "newest or oldest one present" % (label, folder))
+        check(("version folder %s.0.0" % folder)
+              in verdict(label, "PF-05")[2],
+              "and PF-05 names the %s.0.0 folder it read on %s"
+              % (folder, label))
+    for label, want in (("3.6", "Info"), ("3.7", "Warn"), ("3.8", "Warn"),
+                        ("3.8 Patch 1", "Warn"),
+                        ("an unknown release", "Info")):
+        status, result, _o = verdict(label, "PF-36")
+        check(status == want and ("not valid" in result) == (want == "Warn"),
+              "licensing set to Concurrent Use on %s is %s: invalid from "
+              "3.7 on"
+              % (label, want))
+    check("valid before Pro 3.7" in verdict("3.6", "PF-36")[1]
+          and "unknown" in verdict("an unknown release", "PF-36")[1],
+          "and the Info says why: valid on 3.6, not judged when unknown")
+    for label, want in (("3.6", "Pass"), ("3.7", "Pass"), ("3.8", "Warn"),
+                        ("3.8 Patch 1", "Warn"),
+                        ("an unknown release", "Pass")):
+        status, result, observed = verdict(label, "PF-46")
+        check(status == want and (("Windows 10" in result) == (want == "Warn"))
+              and ("Windows list was not applied" in observed)
+              == (want == "Pass"),
+              "a Windows 10 build on %s is %s: the OS list is a 3.8 rule"
+              % (label, want))
+    for label, want in (("3.6", "Info"), ("3.7", "Info"), ("3.8", "Warn"),
+                        ("3.8 Patch 1", "Warn"),
+                        ("an unknown release", "Info")):
+        status, result, _o = verdict(label, "PF-39")
+        check(status == want and "WebView2" in result,
+              "a missing WebView2 on %s is %s: it is a 3.8 requirement"
+              % (label, want))
+    for label in ("3.6", "3.7"):
+        status, result, _o = verdict(label, "DL-16")
+        check(status == "Warn" and "Pro %s does not support" % label
+              in result and "Protected access is off" not in result,
+              "a work OneDrive project on %s is unsupported, not a protected "
+              "access question" % label)
+    for label in ("3.8", "3.8 Patch 1"):
+        status, result, _o = verdict(label, "DL-16")
+        check(status == "Warn" and "Protected access is off" in result
+              and "does not support" not in result,
+              "a work OneDrive project on %s warns that protected access is "
+              "off, not that OneDrive is unsupported" % label)
+    check(verdict("an unknown release", "DL-16")[0] == "Info"
+          and not matrix.get("an unknown release", {}).get(
+              "DL-16", {}).get("measured", True),
+          "and with the release unknown DL-16 gives no verdict")
+    for label in ("3.6", "3.7", "3.8", "3.8 Patch 1", "an unknown release"):
+        stays = "are not synced" in verdict(label, "DL-03")[1]
+        check(stays == label.startswith("3.8"),
+              "backups of a OneDrive project are said to stay local on %s "
+              "only from 3.8" % label)
+    check("RenderingMode = Vulkan  (user.config)"
+          in verdict("3.7", "PF-05")[2]
+          and verdict("3.7", "PF-05")[0] == "Info",
+          "a Vulkan engine on 3.7 is shown as read and not graded")
+    check(verdict("3.8", "PF-05")[0] == "Info"
+          and not matrix.get("3.8", {}).get("PF-05", {}).get("measured", True),
+          "the 3.8 user.config holds no display setting, so PF-05 gives no "
+          "verdict there")
+    for label in ("3.7", "an unknown release"):
+        status, _r, observed = verdict(label, "DL-05")
+        check(status == "Fail" and SOURCE_PRO not in observed
+              and SOURCE_FOLDER in observed,
+              "with no RecentProjects in the user.config read on %s the "
+              "project is still found, by the folder scan alone" % label)
+    for label in ("3.6", "3.8", "3.8 Patch 1"):
+        check(SOURCE_PRO in verdict(label, "DL-05")[2],
+              "on %s Pro's own RecentProjects list is read" % label)
+    check("3.8.1" in verdict("3.8 Patch 1", "PF-04")[1]
+          and "Patch 1" in verdict("3.8 Patch 1", "PF-04")[1]
+          and "Patch" not in verdict("3.8", "PF-04")[1],
+          "the version check names Patch 1 only where it is installed")
+    check(verdict("an unknown release", "PF-04")[0] == "Info"
+          and not matrix.get("an unknown release", {}).get(
+              "PF-04", {}).get("measured", True),
+          "and says it could not read an unknown release")
+    admin_dir = r"C:\ProgramData\ProAdmin"
+    vulkan = fake_release("3.8.0.4371", "3.8.0", "3.8.1.4371", (patch1,))
+    vulkan._reg[_norm(PRO_SETTINGS_MACHINE)] = {"AdminSettingsPath": admin_dir}
+    vulkan._tree[_norm(admin_dir)] = (admin_dir, [(SETTINGS_CONFIG_FILE, 900,
+                                                   1, 0, False)])
+    vulkan._text[_norm(admin_dir + "\\" + SETTINGS_CONFIG_FILE)] = (
+        ADMIN_SETTINGS_XML.replace(">DirectX<", ">Vulkan<"))
+    vulkan_checks = attempt(run_checks, vulkan, opts_with())
+    vulkan_checks = ([] if isinstance(vulkan_checks, Exception)
+                     else vulkan_checks[0])
+    pf05 = by_id(vulkan_checks, "PF-05") or {"observed": "", "status": None}
+    check(pf05["status"] == "Info" and "RenderingMode = Vulkan  (set by "
+          "administrator" in _join(pf05["observed"]),
+          "a Vulkan engine set by the administrator on 3.8 Patch 1 is shown "
+          "and not graded")
+    dl16 = by_id(vulkan_checks, "DL-16") or {"result": "", "status": None}
+    check(dl16["status"] == "Warn"
+          and "does not set OptInOneDrive" in dl16["result"],
+          "and an administrator file without OptInOneDrive still leaves "
+          "protected access off on 3.8")
 
     # ----------------------------------------------- the configuration block
     print("-" * 70)
