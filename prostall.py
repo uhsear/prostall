@@ -1490,7 +1490,7 @@ def decide_session(me, profile, current_has_data, others, unreadable,
     for name in others:
         lines.append("Other profile carrying ArcGIS Pro user data: %s" % name)
     for name in unreadable:
-        lines.append("Profile that could not be read from this account: %s"
+        lines.append("Profile this account could not open: %s"
                      % name)
     if current_has_data is None:
         return dict(
@@ -17279,10 +17279,11 @@ def _self_test_body():
     check("editor" in wrong["fix"], "and the fix names the profile to re-run in")
     wrong_blind = decide_session("helpdesk", "helpdesk", False, ["editor"],
                                  ["other"], True)
-    check(wrong_blind["status"] == "Fail"
+    check(make_check(**wrong_blind)["status"] == "Fail"
           and "other" in _join(wrong_blind["observed"]),
           "a profile that could not be read does not hide one that was seen "
-          "carrying the data: still Fail, and the unread one is listed")
+          "carrying the data: still Fail through make_check, and the unread "
+          "one is listed  <-- pinned defect")
     both = decide_session("jsmith", "jsmith.CORP", True, ["helpdesk"], [],
                           False)
     check(both["status"] == "Info" and "measured" not in both
