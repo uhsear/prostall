@@ -3386,7 +3386,11 @@ def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
     for name in env.subdirs(temp):
-        if not name.lower().startswith("arcgisprotemp"):
+        low_name = name.lower()
+        if not low_name.startswith("arcgisprotemp"):
+            continue
+        # the PF-07 script and its undo leave these behind on purpose
+        if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
         root = ntpath.join(temp, name)
         entries, _ = env.scan(root, depth=4, limit=4000)
@@ -6878,6 +6882,25 @@ def self_test():
           "not a recovery lead  <-- pinned defect")
     check("ArcGISProTemp67890" not in leftovers["detail"],
           "so the husk is not on the list of folders to open first")
+    moved_temp = r"C:\Users\editor\AppData\Local\Temp"
+    moved_env = FakeEnv(
+        envvars={"TEMP": moved_temp},
+        tree={moved_temp: [("ArcGISProTemp1.aside-20260101", 0, 20, 0, True),
+                           ("ArcGISProTemp2.rebuilt-20260101", 0, 20, 0, True),
+                           ("ArcGISProTemp3", 0, 20, 0, True)],
+              moved_temp + r"\ArcGISProTemp1.aside-20260101":
+                  [("scratch.aprx", 180000, 20, 0, False)],
+              moved_temp + r"\ArcGISProTemp2.rebuilt-20260101":
+                  [("scratch.aprx", 180000, 20, 0, False)],
+              moved_temp + r"\ArcGISProTemp3":
+                  [("scratch.aprx", 180000, 20, 0, False)]})
+    moved_check = probe_protemp(moved_env, {})
+    check("1 of 1 folder(s) still hold" in _join(moved_check["observed"])
+          and ".aside-" not in moved_check["detail"]
+          and ".rebuilt-" not in moved_check["detail"],
+          "a session folder already renamed aside or rebuilt is not counted "
+          "as a leftover again, so a re-run after the cleanup stops warning "
+          "about folders the script moved  <-- pinned defect")
     check("readme.txt" not in by_id(document["checks"], "DL-09")["observed"],
           "a file that is not a dump is not counted as one, because a Windows "
           "name filter also matches the short alias  <-- pinned defect")
