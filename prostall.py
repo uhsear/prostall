@@ -19048,6 +19048,24 @@ def _self_test_body():
     check(eff(status=(0, 1), procs=[(10, idle, True)])["status"] == "Warn"
           and eff()["fix"] == "" and eff(status=(1, 1))["fix"] != "",
           "a Pass carries no fix text and a Warn does")
+    # Literal keys, not the constants: a wrong hive or value name must fail.
+    eff_reg = {
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes": {
+            "ActiveOverlayAcPowerScheme": performance,
+            "ActiveOverlayDcPowerScheme": battery_mode},
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling": {
+            "PowerThrottlingOff": 1}}
+    on_mains = make_check(**probe_power_efficiency(
+        FakeEnv(reg=eff_reg, power_state=(1, 0), proc_power=[]), {}))
+    on_battery = make_check(**probe_power_efficiency(
+        FakeEnv(reg=eff_reg, power_state=(0, 0), proc_power=[]), {}))
+    check("Better Battery" not in on_mains["result"]
+          and performance in on_mains["observed"]
+          and "Better Battery" in on_battery["result"]
+          and "PowerThrottlingOff = 1" in on_mains["observed"],
+          "the PF-45 probe reads the mains and battery power modes and "
+          "PowerThrottlingOff from their own registry values  "
+          "<-- pinned defect")
 
     # PF-46: Windows, processor and architecture.
     full_cpu = dict(logical=16, physical=8, avx=True, avx2=True,
@@ -31202,6 +31220,12 @@ def _self_test_body():
     check("hardware encryption" in st_hw["observed"]
           and "no speed" in st_hw["result"],
           "method 5 is hardware encryption and costs no speed")
+    st_sw = [st_bl({"C:": (1, method), "D:": (2, None)})["result"]
+             for method in (6, None)]
+    check(all("Software encryption can cost some speed" in r
+              and "hardware encryption" not in r for r in st_sw),
+          "a software method or an unread one never claims hardware "
+          "encryption costs no speed  <-- pinned defect")
     check("unknown method" in st_bl({"C:": (1, 99), "D:": (2, None)})["observed"],
           "a method outside 0 to 7 is called unknown and does not raise")
     check("administrator" in st_bl({"C:": (1, None), "D:": (2, None)})["observed"],
