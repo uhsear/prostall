@@ -8731,9 +8731,9 @@ def self_test():
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
-        check("reg query" in batch and "(3, 9)" in batch,
-              "it finds Pro through the registry, and accepts only a Python "
-              "3.9 or later  <-- pinned defect")
+        check("reg query" in batch,
+              "it asks the registry where Pro is, which the runs below prove "
+              "by behaviour")
 
     if os.name == "nt" and os.path.isfile(launcher):
         # Run a copy of the real launcher beside a stand-in prostall.py that
@@ -8749,15 +8749,16 @@ def self_test():
                          u"sys.exit(int(os.environ['STUB_EXIT']))\n")
             handle.close()
 
-            def launch(args, code=0):
+            def launch(args, code=0, bat="prostall.bat", path=None):
                 """(exit code, output) of the launcher, with no keyboard."""
                 env = dict(os.environ, STUB_EXIT=str(code))
                 # This interpreter is on the path, so the launcher can always
                 # find one even on a machine with neither Pro nor py.
-                env["PATH"] = (os.path.dirname(sys.executable) + os.pathsep
-                               + env.get("PATH", ""))
+                env["PATH"] = path if path is not None else (
+                    os.path.dirname(sys.executable) + os.pathsep
+                    + env.get("PATH", ""))
                 done = subprocess.run(
-                    ["cmd", "/c", ".\\prostall.bat"] + args, cwd=bat_dir,
+                    ["cmd", "/c", ".\\" + bat] + args, cwd=bat_dir,
                     env=env, stdin=subprocess.DEVNULL, timeout=120,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     universal_newlines=True)
@@ -8821,6 +8822,58 @@ def self_test():
                   "options typed after the launcher are passed on, and "
                   "when one is --report the launcher does not name its "
                   "own folder  <-- pinned defect")
+
+            def variant(name, *swaps):
+                """Write a copy of the launcher with each (old, new) swapped."""
+                text = batch
+                for old, new in swaps:
+                    check(old in text, "the launcher still holds %r, which "
+                          "the variant runs rewrite" % old)
+                    text = text.replace(old, new)
+                handle = open(os.path.join(bat_dir, name), "wb")
+                try:
+                    handle.write(text.encode("ascii"))
+                finally:
+                    handle.close()
+
+            # A PATH of System32 alone holds no python and no py launcher.
+            bare = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
+                                "System32")
+            no_pro = (
+                ("HKLM\\SOFTWARE\\ESRI\\ArcGISPro",
+                 "HKLM\\SOFTWARE\\prostall-none"),
+                ("HKCU\\Software\\ESRI\\ArcGISPro",
+                 "HKCU\\Software\\prostall-none"),
+                ("%ProgramFiles%\\ArcGIS\\Pro", "%ProgramFiles%\\prostall-none"),
+                ("%LOCALAPPDATA%\\Programs\\ArcGIS\\Pro",
+                 "%LOCALAPPDATA%\\prostall-none"))
+            variant("gate.bat", ("(3, 9)", "(99, 0)"))
+            code, shown = launch([], bat="gate.bat")
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "STUB RAN" not in shown,
+                  "a Python older than 3.9 is refused by the version gate, so "
+                  "the script never runs on it  <-- pinned defect")
+            variant("nopython.bat", *no_pro)
+            code, shown = launch([], bat="nopython.bat", path=bare)
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "Install ArcGIS Pro or Python" in shown
+                  and "STUB RAN" not in shown,
+                  "with no Pro and no Python anywhere it says so and exits "
+                  "64  <-- pinned defect")
+            # Point the registry answer at this interpreter's folder. Only the
+            # InstallDir lookup can then reach a Python. The parentheses stop
+            # echo from adding a space to the path, as reg query never does;
+            # the caret keeps the closing one out of the for loop's own list.
+            variant("registry.bat", no_pro[2], no_pro[3],
+                    ('reg query "HKLM\\SOFTWARE\\ESRI\\ArcGISPro" /v InstallDir',
+                     "(echo InstallDir REG_SZ " + os.path.dirname(sys.executable)
+                     + "^)"),
+                    ("%PROINST%\\bin\\Python\\envs\\arcgispro-py3\\python.exe",
+                     "%PROINST%\\" + os.path.basename(sys.executable)))
+            code, shown = launch([], bat="registry.bat", path=bare)
+            check(code == 0 and "STUB RAN" in shown,
+                  "the Python is found through the registry InstallDir alone, "
+                  "with nothing on the PATH  <-- pinned defect")
         finally:
             shutil.rmtree(bat_dir, ignore_errors=True)
 
