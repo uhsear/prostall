@@ -25450,6 +25450,19 @@ def _self_test_body():
         "and a call that fails, raises, or runs off Windows is unread")
     check(live.session_id() is None or live.session_id() >= 0,
           "the real session number is a number, or None where there is none")
+    own_session = live.session_id()
+    if not live.windows:
+        check(live.session_user(0) is None,
+              "off Windows the owner of a session is unread")
+    elif own_session is None:
+        skip(1, "this Windows process has no session number to look up")
+    else:
+        owner = live.session_user(own_session)
+        check(isinstance(owner, str) and owner
+              and same_account(owner, account_name(live)),
+              "the real WTS read names this session's owner as the account "
+              "running the self-test, which AP-01's Pro-elsewhere check "
+              "relies on  <-- pinned defect")
 
     state_root = tempfile.mkdtemp(prefix="prostall-state-")
     try:
@@ -28811,6 +28824,22 @@ def _self_test_body():
                                   capped)
 
         nv = r"PCI\VEN_10DE&DEV_2786"
+        check(_adapter_line(card("Card A", nv, 8 * 1024 ** 3,
+                                 date="7-25-2024"))
+              == "Card A: real adapter, NVIDIA, driver 1.0 dated 2024-07-25, "
+                 "8.0 GB video memory",
+              "an adapter's evidence line gives the 64-bit memory in GB and "
+              "the driver date as year, month, day  <-- pinned defect")
+        check(_adapter_line(card("Card B", nv, 4 * 1024 ** 3, capped=True))
+              .endswith("video memory reads 4.0 GB, a 32-bit value capped "
+                        "at 4 GB")
+              and _adapter_line(card("Card C", nv))
+              .endswith("video memory not reported")
+              and "an unrecognised date" in _adapter_line(
+                  card("Card D", nv, date="25-7-2024")),
+              "a 32-bit memory value is shown as capped, a missing one as not "
+              "reported, and a date that is not M-D-YYYY as unrecognised  "
+              "<-- pinned defect")
         gfx = lambda adapters, modes=None, console=True: make_check(
             **decide_graphics(adapters, modes, console, 1700000000.0))
         stand_in = with_gpu(FakeEnv(), [RTX_4070, VIRTUAL_DISPLAY],
