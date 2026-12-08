@@ -28684,6 +28684,7 @@ def _self_test_body():
             return []
 
     sep_box = tempfile.mkdtemp(prefix="prostall-sep-")
+    sep_start = tally()
     try:
         for n, sep in enumerate(("\\", "/") if os.name == "nt" else ("/",)):
             folder = os.path.join(sep_box, "Local Caches %d" % n)
@@ -28704,6 +28705,11 @@ def _self_test_body():
                   % ("backslash" if sep == "\\" else "slash"))
     finally:
         shutil.rmtree(sep_box, ignore_errors=True)
+    if os.name != "nt":
+        skip(1, "the AP-01 backslash case runs only on Windows")
+    check(tally() - sep_start == 2,
+          "the AP-01 trailing-separator loop counts 2 cases on every host, "
+          "run or skipped  <-- pinned defect")
     check(trim_separators("D:\\Cache\\") == r"D:\Cache"
           and trim_separators("D:/Cache//") == "D:/Cache"
           and trim_separators("D:\\") == "D:\\"
@@ -33474,7 +33480,8 @@ def _self_test_body():
         undocumented = [f for f in flags if "| `%s" % f not in readme]
         undocumented += [cid for cid in list(check_ids()) + list(fix_ids())
                          if "| %s |" % cid not in readme]
-        undocumented += [str(code) for code in (0, 1, 2, 3, USAGE_ERROR)
+        undocumented += [str(code) for code in (0, 1, 2, 3, USAGE_ERROR,
+                                    UNEXPECTED_ERROR)
                          if "| %d |" % code not in readme]
         check(flags != [] and undocumented == [],
               "the README has a row for every flag, check id, fix id and exit "
