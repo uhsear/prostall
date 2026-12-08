@@ -2935,6 +2935,28 @@ def cache_target_problem(path, shell_folders, names):
     return None
 
 
+def cache_listing_problem(truncated, unreadable):
+    """Why a cache listing cannot clear the folder for a rename, or None.
+
+    A project or geodatabase past the entry cap, or in a folder the walk
+    could not open, would not be seen, so the folder is not shown to hold
+    none. unreadable is the number of folders the walk could not open.
+    """
+    if truncated:
+        return ("its listing stopped at 30000 entries, so a project or "
+                "geodatabase past that point would not be seen")
+    if unreadable:
+        return ("%d folder(s) in it could not be opened, so a project or "
+                "geodatabase in them would not be seen" % unreadable)
+    return None
+
+
+def trim_separators(path):
+    """path without a trailing separator, except at a drive root (C:\\)."""
+    trimmed = path.rstrip("\\/")
+    return path if re.match(r"^[A-Za-z]:$", trimmed) else trimmed
+
+
 def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
                   stale_files, problem=None, default=None, newest=None,
                   location="LOCAL", configured=False):
@@ -2964,7 +2986,9 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
     """
     title = "Pro local cache"
     off_machine = location in ("NETWORK", "ONEDRIVE")
-    where = "location: %s (%s)" % (location, "set in Pro" if configured
+    admin_set = configured == "set by administrator"
+    where = "location: %s (%s)" % (location, configured if admin_set
+                                   else "set in Pro" if configured
                                    else "the default")
     extra = []
     if default and default["files"]:
@@ -2976,7 +3000,9 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
         return dict(
             cid="PF-06", category="Cache", status="Info",
             title=title,
-            result=("The cache folder set in Pro does not exist, so Pro falls "
+            result=("The cache folder set by the administrator does not "
+                    "exist." if admin_set else
+                    "The cache folder set in Pro does not exist, so Pro falls "
                     "back to the default under local app data."
                     if configured else
                     "There is no local cache folder yet."),
@@ -4478,10 +4504,11 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
             fix="Once the upgraded environment works in Pro, delete the "
                 ".tar.bz2 archive to free the space. Keep it until then: it "
                 "is the way back.",
-            autofixable=False)
+            autofixable=False, paths=[cache_path] if cache_path else [])
     return dict(
         cid="PF-30", category="ArcGISPro", status=status, title=title,
         measured=measured, result=result, observed=observed,
+        paths=[cache_path] if cache_path else [],
         expected="No Python variables set for every program, Pro using its "
                  "own environment or a clone made under this release, and a "
                  "geoprocessing cache built once per release in seconds.",
@@ -11449,21 +11476,36 @@ def probe_rendering(env, facts):
                             facts.get("admin_state", "absent"))
 
 
-def cache_locations(env):
-    """(the cache folder Pro uses, the default cache folder, configured).
+def cache_locations(env, facts=None):
+    """(the cache folder Pro uses, the default cache folder, source).
 
-    Reads "Cache Path", the one value Esri documents for it, and expands any
-    %VAR% in it, because Esri says the path may be typed with variables. An
-    unexpanded one reads as a folder that does not exist. configured is True
-    when the folder came from that setting and False for the default.
-    LocalCachePath and DisplayCachePath sit beside it in the registry on a
-    current install, but no Esri page documents them, so they are never read.
+    PF-06, PF-30, AP-01 and the cache scripts all take the folder from here,
+    so they measure and move the same folder. The administrator's
+    LocalCacheFolderPath in Pro.settingsConfig comes first, then "Cache
+    Path", the one registry value Esri documents for it, then the default.
+    Any %VAR% is expanded, because Esri says the path may be typed with
+    variables; an unexpanded one reads as a folder that does not exist. A
+    trailing separator is dropped, so a folder renamed beside the cache
+    lands beside it and not inside it. source is "set by administrator",
+    "set in Pro", or None for the default. facts["admin"] is used when DL-03
+    has read the administrator file. LocalCachePath and DisplayCachePath sit
+    beside Cache Path in the registry on a current install, but no Esri page
+    documents them, so they are never read.
     """
     default = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
                           "Local Caches")
-    raw = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
-    path = expand_vars(env, "%s" % raw) if raw else ""
-    return path or default, default, bool(path)
+    admin = (facts or {}).get("admin")
+    if admin is None:
+        admin = admin_settings(env)[0]
+    value = (admin.get((SETTING_SECTIONS["LocalCacheFolderPath"],
+                        "LocalCacheFolderPath")) or ("",))[0]
+    path = expand_vars(env, value.strip()) if value and value.strip() else ""
+    source = "set by administrator" if path else None
+    if not path:
+        raw = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
+        path = expand_vars(env, "%s" % raw) if raw else ""
+        source = "set in Pro" if path else None
+    return trim_separators(path) or default, default, source
 
 
 def scan_cache(env, path):
@@ -11484,8 +11526,9 @@ def scan_cache(env, path):
 
 
 def probe_caches(env, facts):
-    path, default, configured = cache_locations(env)
+    path, default, configured = cache_locations(env, facts)
     facts["cache_path"] = path
+    facts["cache_source"] = configured
     location = path_class(path, onedrive_roots(env), env.network_drives())
     facts["cache_path_class"] = location
     other = None
@@ -11501,11 +11544,12 @@ def probe_caches(env, facts):
         return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other,
                              location=location, configured=configured)
     (entries, files, total, newest, oldest, cache_files, stale,
-     _limited, unreadable) = scan_cache(env, path)
+     limited, unreadable) = scan_cache(env, path)
     return note_unreadable(
         decide_caches(path, True, total, len(files), stamp(oldest),
                       cache_files, stale,
-                      cache_problem(env, path, [x.name for x in entries]),
+                      cache_problem(env, path, [x.name for x in entries])
+                      or cache_listing_problem(limited, unreadable),
                       other, newest, location, configured),
         unreadable)
 
@@ -11583,7 +11627,8 @@ def storage_roles(env, facts):
     if system:
         paths.append(("system drive", system))
     paths.append(("Pro install folder", pro_reg(env, "InstallDir")))
-    paths.append(("cache", facts.get("cache_path") or cache_locations(env)[0]))
+    paths.append(("cache", facts.get("cache_path")
+                  or cache_locations(env, facts)[0]))
     for name, _source, _raw, path, _cls, _exists in temp_report(env, facts):
         if path:
             paths.append(("ARCTMPDIR" if name == "ARCTMPDIR" else "TEMP", path))
@@ -11813,7 +11858,7 @@ def probe_disk(env, facts):
     add(exe, "install")
     # PF-06 may be off, so the cache folder is read again here rather than
     # dropped: the volume most likely to fill is the one the user chose.
-    add(facts.get("cache_path") or cache_locations(env)[0], "cache")
+    add(facts.get("cache_path") or cache_locations(env, facts)[0], "cache")
     add(env.getenv("TEMP"), "TEMP")
     local = env.getenv("LOCALAPPDATA") or ""
     add(ntpath.join(local, "ESRI", "conda", "envs") if local else "", "conda")
@@ -12062,13 +12107,13 @@ def active_env_missing(env, active, roots):
 def probe_geoprocessing(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     appdata = env.getenv("APPDATA") or ""
-    cache = facts.get("cache_path")
-    cache_source = None
-    admin_cache = (facts.get("admin") or {}).get(
-        (SETTING_SECTIONS["LocalCacheFolderPath"], "LocalCacheFolderPath"))
-    if admin_cache and admin_cache[0]:
-        cache = expand_vars(env, admin_cache[0])
-        cache_source = "set by administrator"
+    # The same folder PF-06 measured and the scripts move.
+    if "cache_path" in facts:
+        cache, cache_source = facts["cache_path"], facts.get("cache_source")
+    else:
+        cache, _default, cache_source = cache_locations(env, facts)
+    if cache_source != "set by administrator":
+        cache_source = None
     gp_files = None
     if cache and env.isdir(cache):
         entries, unreadable, _ = env.scan(cache, depth=1, limit=30000)
@@ -13023,8 +13068,12 @@ def fix_cache_aside(env, checks, facts):
         return None   # a rename would move the cache across the network
     if not path or not env.isdir(path):
         return None
-    entries, _, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
-    why = cache_problem(env, path, [x.name for x in entries])
+    path = trim_separators(path)
+    entries, unreadable, truncated = env.scan(path, depth=CACHE_SCAN_DEPTH,
+                                              limit=30000)
+    why = (cache_problem(env, path, [x.name for x in entries])
+           or cache_listing_problem(truncated or len(entries) >= 30000,
+                                    len(unreadable)))
     if why:
         raise ValueError("%s was not renamed: %s" % (path, why))
     # DL-12 ran minutes ago, before the slower probes. Ask again right before
@@ -13628,12 +13677,16 @@ _ASIDE = (
     "        return $true\n"
     "    }\n")
 
-_CACHE_PATH = (
+# Used only when the report has no measured cache folder (PF-06 turned off):
+# it cannot see an administrator's LocalCacheFolderPath.
+_CACHE_READ = (
     "    $cache = (Get-ItemProperty -LiteralPath "
     "'HKCU:\\Software\\ESRI\\ArcGISPro\\Settings' -Name 'Cache Path' "
     "-ErrorAction SilentlyContinue).'Cache Path'\n"
     "    if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA "
-    "'ESRI\\Local Caches' }\n"
+    "'ESRI\\Local Caches' }\n")
+
+_CACHE_LOCAL = (
     # a trailing backslash would put the dated folder inside the cache
     "    $cache = $cache.TrimEnd('\\')\n"
     # A rename or move across a share, or out of OneDrive, is not offered:
@@ -13669,10 +13722,13 @@ _CACHE_GUARD = (
     "            }\n"
     "        }\n"
     "        $held = Get-ChildItem -LiteralPath $p -Recurse -Depth %d -Force "
-    "-ErrorAction SilentlyContinue |\n"
+    "-ErrorAction SilentlyContinue -ErrorVariable walkErr |\n"
     "                Where-Object { $_.Name -match "
     "'\\.(aprx|gdb|gdbtable|atbx)$' } | Select-Object -First 1\n"
     "        if ($held) { return \"it holds $($held.FullName)\" }\n"
+    # A folder the walk could not open may hold a project it did not see.
+    "        if ($walkErr) { return \"$($walkErr.Count) folder(s) in it could "
+    "not be read, so a project in them would not be seen\" }\n"
     "    }\n"
     "    $why = if ($cache) { & $cacheUnsafe $cache }\n"
     % (CACHE_SCAN_DEPTH - 1))
@@ -13734,21 +13790,29 @@ _CACHE_REFUSED = ("    if ($why) { Write-Warning \"Not touching $cache because "
                   "$why.\"; return }\n")
 
 
-def _gp_cache_script():
-    return ("& {\n" + _PRO_CLOSED + _STAMP + _QUOTE + _CACHE_PATH
+def _cache_path(cache=None):
+    """The lines that set $cache: the folder the report measured, or, with
+    none, the registry value read when the script runs."""
+    source = ("    $cache = %s\n" % _ps_quote(cache) if cache
+              else _CACHE_READ)
+    return source + _CACHE_LOCAL
+
+
+def _gp_cache_script(cache=None):
+    return ("& {\n" + _PRO_CLOSED + _STAMP + _QUOTE + _cache_path(cache)
             + "    if (-not $cache) { return }\n" + _CACHE_GUARD
             + _CACHE_REFUSED + _GP_FILES + "}")
 
 
-def _whole_cache_script():
-    return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
+def _whole_cache_script(cache=None):
+    return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _cache_path(cache)
             + _CACHE_GUARD + _CACHE_REFUSED
             + "    if ($cache) { $null = & $aside $cache }\n}")
 
 
-def _everything_script():
+def _everything_script(cache=None):
     exprs = dict(_FOLDERS)
-    return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
+    return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _cache_path(cache)
             + _CACHE_GUARD
             + "    $failed = 0\n"
             + "    if ($why) { Write-Warning \"Not touching $cache because "
@@ -13819,24 +13883,31 @@ _SOFT_RESET = (
     "}")
 
 
-def optional_scripts():
+def measured_cache(document):
+    """The cache folder PF-06 measured in this run, or None."""
+    check = by_id(document["checks"], "PF-06")
+    return (check.get("paths") or [None])[0] if check else None
+
+
+def optional_scripts(cache=None):
     """[(title, what it does, PowerShell)] offered on every report.
 
     Lightest first. These are the folders Pro rebuilds on its own, so a
     person may clear them whatever the checks found: a cache can be the
     cause while every measurement reads healthy. The last one resets Pro's
-    settings, and says so before it does anything.
+    settings, and says so before it does anything. cache is the folder the
+    run measured; the cache scripts act on it.
     """
     return [
         ("Clear the geoprocessing cache files",
          "Moves only the g*.cache files out of the local cache, into a dated "
          "folder beside it. Pro builds them again once, at its next start. "
          "Try this first when Pro sits at \"Creating geoprocessing cache\".",
-         _gp_cache_script()),
+         _gp_cache_script(cache)),
         ("Move the whole local cache aside",
          "Renames the local cache folder (map, tile and geoprocessing "
          "caches). Maps draw more slowly for a while as Pro refills it.",
-         _whole_cache_script()),
+         _whole_cache_script(cache)),
         ("Rebuild the search index",
          "Renames the Catalog search index so Pro builds a new one. Searching "
          "in Catalog is incomplete until it finishes.",
@@ -13853,7 +13924,7 @@ def optional_scripts():
         ("Do all of the above at once",
          "Moves the local cache, the search index, the add-in cache and the "
          "geoprocessing logs aside in one go, and prints how to undo each.",
-         _everything_script()),
+         _everything_script(cache)),
         ("Reset ArcGIS Pro's settings (soft reset)",
          "Esri's soft reset: renames Pro's settings folders and backs up and "
          "moves aside its registry settings. Projects and data are not "
@@ -13868,7 +13939,8 @@ def _check_scripts(check):
     """The scripts for the checks added for geoprocessing and start-up."""
     cid = check["id"]
     out = []
-    by_title = dict([(t, (t, w, c)) for t, w, c in optional_scripts()])
+    by_title = dict([(t, (t, w, c)) for t, w, c in optional_scripts(
+        (check.get("paths") or [None])[0] if cid == "PF-30" else None)])
     if cid == "PF-30":
         if re.search(r"^PYTHON\w+ = ", check["observed"], re.MULTILINE):
             out.append((
@@ -14659,7 +14731,7 @@ def render_html(document):
                'them, with ArcGIS Pro closed. They are listed lightest '
                'first; the last one resets your Pro settings.</p>'
                '<details><summary>Show the clean-up scripts</summary>')
-    out.extend(_html_scripts(optional_scripts(), ids))
+    out.extend(_html_scripts(optional_scripts(measured_cache(document)), ids))
     out.append('<p class="tip">To run a script: open Windows PowerShell from '
                'the Start menu (not as administrator), paste it, and press '
                'Enter.</p></details></section>')
@@ -26295,6 +26367,127 @@ def _self_test_body():
                                  fix="f")], "PF-06", False)[0] is False,
           "the apply gate refuses a check that is not marked auto-fixable")
 
+    # A listing cut at its cap, or with a folder it could not open, cannot
+    # show that the folder holds no project, so it never clears a rename.
+    def cut_scan(env, truncated, unreadable):
+        whole = env.scan
+
+        def scan(root, depth=3, limit=5000):
+            entries, bad, _cut = whole(root, depth, limit)
+            return entries, bad + unreadable, truncated
+        env.scan = scan
+        return env
+
+    for label, truncated, unreadable in (
+            ("stopped at its cap", True, []),
+            ("met a folder it could not open", False,
+             [r"D:\Work\zz_projects: [WinError 5] Access is denied"])):
+        work = cut_scan(cache_machine(r"D:\Work", stale_files), truncated,
+                        unreadable)
+        work_run = run(work, opts_with(apply=True))
+        work_check = by_id(work_run["checks"], "PF-06")
+        check(work_check["autofixable"] is False
+              and "would not be seen" in work_check["observed"]
+              and cleanup_scripts(work_check) == []
+              and [w for w in work.written if w[0] == "rename"] == [],
+              "a cache listing that %s offers no rename and --apply renames "
+              "nothing: a project past it would go unseen  <-- pinned defect"
+              % label)
+        late_cut = cut_scan(cache_machine(r"D:\Work", stale_files),
+                            truncated, unreadable)
+        raises(lambda: fix_cache_aside(late_cut, [],
+                                       {"cache_path": r"D:\Work"}),
+               "and AP-01 itself refuses a listing that %s  <-- pinned defect"
+               % label)
+    check(cache_listing_problem(False, 0) is None
+          and "30000" in cache_listing_problem(True, 0)
+          and "2 folder(s)" in cache_listing_problem(False, 2),
+          "a whole listing clears the folder; a cut one or an unreadable "
+          "folder is named as the reason")
+    class QuietEnv(Env):
+        """The real file system, with no Pro running anywhere."""
+
+        def processes(self, image):
+            return []
+
+        def processes_elsewhere(self, image):
+            return []
+
+    sep_box = tempfile.mkdtemp(prefix="prostall-sep-")
+    try:
+        for n, sep in enumerate(("\\", "/") if os.name == "nt" else ("/",)):
+            folder = os.path.join(sep_box, "Local Caches %d" % n)
+            os.makedirs(os.path.join(folder, "map"))
+            try:
+                record = fix_cache_aside(QuietEnv(), [],
+                                         {"cache_path": folder + sep})
+                moved_to = record["result"].split(" -> ")[1]
+            except OSError as exc:
+                moved_to = "failed: %s" % exc
+            check(os.path.dirname(moved_to) == sep_box
+                  and os.path.basename(moved_to).startswith(
+                      "Local Caches %d.prostall-" % n)
+                  and os.path.isdir(os.path.join(moved_to, "map"))
+                  and not os.path.exists(folder),
+                  "AP-01 renames a real cache folder named with a trailing "
+                  "%s to a sibling, not into itself  <-- pinned defect"
+                  % ("backslash" if sep == "\\" else "slash"))
+    finally:
+        shutil.rmtree(sep_box, ignore_errors=True)
+    check(trim_separators("D:\\Cache\\") == r"D:\Cache"
+          and trim_separators("D:/Cache//") == "D:/Cache"
+          and trim_separators("D:\\") == "D:\\"
+          and trim_separators("") == "",
+          "a trailing separator is dropped, but a drive root keeps its own")
+    slash_env = cache_machine("D:\\Slash\\", stale_files)
+    slash_env._tree[_norm(r"D:\Slash")] = (r"D:\Slash", stale_files)
+    slash_facts = {}
+    probe_caches(slash_env, slash_facts)
+    check(slash_facts["cache_path"] == r"D:\Slash",
+          "a Cache Path typed with a trailing backslash is read as the "
+          "folder itself  <-- pinned defect")
+
+    # One folder for PF-06, PF-30, AP-01 and the scripts: the administrator's
+    # LocalCacheFolderPath wins over the registry and the default.
+    admin_box = cache_machine(r"D:\UserCache", stale_files)
+    admin_box._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+        "AdminSettingsPath": r"C:\Admin"}
+    admin_box._tree[_norm(r"C:\Admin")] = (
+        r"C:\Admin", [("Pro.settingsConfig", 900, 1, 0, False)])
+    admin_box._text[_norm(r"C:\Admin\Pro.settingsConfig")] = (
+        ADMIN_SETTINGS_XML.replace(r"%LOCALAPPDATA%\AdminCache",
+                                   "D:\\AdminCache\\"))
+    admin_box._tree[_norm(r"D:\AdminCache")] = (
+        r"D:\AdminCache", stale_files + [("g7.ABC.cache", 9, 1, 0, False)])
+    admin_run = run(admin_box, opts_with(apply=True))
+    admin_06 = by_id(admin_run["checks"], "PF-06")
+    admin_30 = by_id(admin_run["checks"], "PF-30")
+    admin_gp = [c for t, w, c in cleanup_scripts(admin_30)
+                if t == "Clear the geoprocessing cache files"]
+    admin_doc_scripts = [c for t, w, c in optional_scripts(
+        measured_cache(admin_run))]
+    check(admin_06["paths"] == [r"D:\AdminCache"]
+          and "set by administrator" in admin_06["observed"]
+          and admin_30["paths"] == [r"D:\AdminCache"]
+          and r"D:\AdminCache (set by administrator)" in admin_30["observed"],
+          "PF-06 and PF-30 measure the administrator's cache folder, not the "
+          "Cache Path the user set  <-- pinned defect")
+    check(admin_gp and "$cache = 'D:\\AdminCache'\n" in admin_gp[0]
+          and "Get-ItemProperty" not in admin_gp[0]
+          and all(["$cache = 'D:\\AdminCache'\n" in code
+                   for code in admin_doc_scripts[:2] + admin_doc_scripts[-2:-1]]),
+          "and the PF-30 script and the optional cache scripts are built from "
+          "that measured folder  <-- pinned defect")
+    check([w[1] for w in admin_box.written if w[0] == "rename"]
+          == [r"D:\AdminCache"],
+          "and AP-01 renames that folder, never the registry one  "
+          "<-- pinned defect")
+    check("Get-ItemProperty" in _gp_cache_script()
+          and "'HKCU:\\Software\\ESRI\\ArcGISPro\\Settings'"
+          in _whole_cache_script(),
+          "with no measured folder the scripts still read Cache Path when "
+          "they run")
+
     # the same refusal, inside the generated PowerShell
     cache_scripts = [("whole", _whole_cache_script()),
                      ("gp", _gp_cache_script()),
@@ -26311,6 +26504,11 @@ def _self_test_body():
                and "-Depth %d " % (CACHE_SCAN_DEPTH - 1) in code
                for name, code in cache_scripts]),
           "and for the same file types, to the same depth, as the probe")
+    check(all(["-ErrorVariable walkErr" in code
+               and "if ($walkErr) { return" in code
+               for name, code in cache_scripts]),
+          "and a folder the walk could not read refuses the move, as the "
+          "probe does  <-- pinned defect")
     check(all([code.index("& $cacheUnsafe") < code.index(move)
                for name, code in cache_scripts
                for move in ("& $aside $cache", "& $aside $Cache",

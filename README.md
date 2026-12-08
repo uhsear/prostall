@@ -580,8 +580,10 @@ recovery lead for the lost work into the performance section and out of the act-
   is a community mapping and not confirmed. Any other value is unknown, and one unknown drive
   beside an off drive stops a `Pass`. The encryption method needs an elevated session and is shown
   only then. The text never suggests undoing the encryption.
-- **PF-06, cache location.** `Cache Path` is expanded, so a path typed with `%LOCALAPPDATA%` is not
-  reported as missing. `LocalCachePath` is never read: no Esri page documents it. A cache on a
+- **PF-06, cache location.** The cache folder is the administrator's `LocalCacheFolderPath` in
+  `Pro.settingsConfig`, else `Cache Path`, else the default. PF-06, PF-30, AP-01 and the cache
+  scripts all use that one folder. The value is expanded, so a path typed with `%LOCALAPPDATA%` is not
+  reported as missing, and a trailing separator is dropped. `LocalCachePath` is never read: no Esri page documents it. A cache on a
   share or in OneDrive warns and is not renamed by `--apply` or by the offered scripts. Esri allows
   a share, and the OneDrive reasoning is this tool's own. A configured folder that does not exist
   is `Info`, because Pro falls back to the default under local app data.
@@ -805,7 +807,7 @@ command that undoes them.
 
 | Id | Acts on | What it does |
 |---|---|---|
-| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. Also refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). PF-06 still warns about such a folder but offers no fix. |
+| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. Also refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). A listing that stops at 30000 entries, or meets a folder it cannot open, is refused too, because a project there would go unseen. PF-06 still warns about such a folder but offers no fix. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro, keeping any other flag already in the value, such as `SwapEffectUpgradeEnable=1;`. Refused when Pro's exe is not on disk. |
 
 Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
