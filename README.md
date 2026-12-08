@@ -138,7 +138,8 @@ PASS  a file that is not a dump is not counted as one, because a Windows name fi
 PASS  a project folder the walk could not open is reported as unreadable rather than as clean: a scan that returns nothing for a folder it could not read says the tree is fine when it has no idea  <-- pinned defect
 PASS  and every per-user fix is refused under that profile, even with --apply, rather than reporting success and changing nothing for the editor  <-- pinned defect
 PASS  nothing is promoted to the act-first list off an unread machine  <-- pinned defect
-PASS  exactly three checks can still answer on a machine that reads back nothing: who is running the tool, whether Pro is open, and a graphics preference whose absence IS the finding. Every other check reports Info or Skipped rather than a verdict  <-- pinned defect
+PASS  exactly one check can still answer on a machine that reads back nothing: whether Pro is open. The graphics preference is Info with no Pro to set it for. Every other check reports Info or Skipped rather than a verdict  <-- pinned defect
+PASS  the account check is Info when no profile folder can be found: it was a Pass that said no other account had Pro data, off a profiles folder nobody listed  <-- pinned defect
 PASS  the cache folder is renamed aside, never deleted  <-- pinned defect
 PASS  when there was a previous value, the undo restores that value rather than deleting the setting  <-- pinned defect
 ...
@@ -320,7 +321,7 @@ and run as usual.
 | Thresholds | as listed in the file | Memory, disk, cache, latency, event window, share listing and `.aprx` bounds. |
 | `OPEN_HTML` | `True` | Open the HTML report in the default browser after writing it. `False` never opens it. |
 | `HTML_ORG_NAME` | `""` | The line above the title of the HTML report. `""` prints none. |
-| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. |
+| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. prostall reads `InstallDir` from the all-users key, then the per-user key, then tries this path and `%LOCALAPPDATA%\Programs\ArcGIS\Pro`, and uses the first `ArcGISPro.exe` that exists. |
 
 A check turned off is still in both reports, as Skipped with "turned off in CHECKS_ENABLED". A
 check that vanished would read as one that passed. A fix whose check is off is refused, even under
@@ -367,7 +368,7 @@ silent edit loss outranks every performance finding.
 | PF-05 | The display settings, read only. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
 | PF-08 | The catalog search index, and whether it indexes network connections. |
-| PF-11 | Which graphics adapter Windows hands Pro. |
+| PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (software and virtual display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
@@ -497,7 +498,7 @@ command that undoes them.
 | Id | Acts on | What it does |
 |---|---|---|
 | AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). PF-06 still warns about such a folder but offers no fix. |
-| AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro. |
+| AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro, keeping any other flag already in the value, such as `SwapEffectUpgradeEnable=1;`. Refused when Pro's exe is not on disk. |
 
 Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
 `Fail` (an `Info` check is refused as not determined, never called healthy), it must be marked

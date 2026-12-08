@@ -259,6 +259,16 @@ GPU_PREFERENCE_WANTED = "GpuPreference=2;"
 PRO_REG_KEY = r"HKLM\SOFTWARE\ESRI\ArcGISPro"
 PRO_USER_KEY = r"HKCU\Software\ESRI\ArcGISPro"
 
+# The display adapter class in the registry. Each adapter is a four-digit
+# subkey with a DriverDesc. Names holding one of these markers are software
+# adapters: Windows' fallback, a remote session's, or a virtual monitor's.
+# None of them can be the "high performance" choice, so they are not counted.
+DISPLAY_CLASS_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control\Class"
+                     r"\{4d36e968-e325-11ce-bfc1-08002be10318}")
+SOFTWARE_ADAPTER_MARKERS = ("basic display", "basic render", "remote display",
+                            "virtual display", "indirect display", "citrix",
+                            "vmware svga", "hyper-v video")
+
 # Where Windows keeps the environment variables a newly started Pro inherits.
 # Read from the registry and not from this process: the launcher that started
 # prostall may have set Python variables of its own.
@@ -1778,12 +1788,30 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
              if status == "Warn" else ""))
 
 
-def decide_gpu_preference(exe, value, readable=True):
+def gpu_preference_flags(value):
+    """The entries of a UserGpuPreferences string, 'A=1;B=2;' as ['A=1', 'B=2']."""
+    return [part.strip() for part in (value or "").split(";") if part.strip()]
+
+
+def merge_gpu_preference(value):
+    """The value with GpuPreference=2 set and every other flag kept.
+
+    Windows keeps more than the adapter choice in this one string, for example
+    SwapEffectUpgradeEnable=1;. Writing the bare wanted value would erase them.
+    """
+    kept = [flag for flag in gpu_preference_flags(value)
+            if not flag.lower().startswith("gpupreference=")]
+    return "".join([flag + ";" for flag in kept]) + GPU_PREFERENCE_WANTED
+
+
+def decide_gpu_preference(exe, value, readable=True, exe_found=True,
+                          adapters=None):
     """PF-11. Which adapter Windows hands ArcGIS Pro.
 
     With no value Windows decides, and on a hybrid laptop that regularly means
     the integrated adapter. Setting it is one registry string, it is per-user,
-    and it is exactly what the Graphics page of Settings writes.
+    and it is exactly what the Graphics page of Settings writes. adapters is
+    the list of hardware display adapters, or None when it could not be read.
     """
     title = "Graphics card used by Pro"
     if not readable:
@@ -1797,16 +1825,50 @@ def decide_gpu_preference(exe, value, readable=True):
                      "not an absent one.",
             expected="%s, high performance." % GPU_PREFERENCE_WANTED,
             fix="Look under Settings > System > Display > Graphics.")
-    if not value:
+    if not exe_found:
+        return dict(
+            cid="PF-11", category="Hardware", status="Info", measured=False,
+            title=title,
+            result="Could not check: ArcGIS Pro was not found, so there is no "
+                   "program to set a graphics card for.",
+            observed="No ArcGISPro.exe exists at %s. The graphics preference "
+                     "is stored per program path, so a value for a program "
+                     "that is not there would change nothing." % exe,
+            expected="An installed ArcGIS Pro.",
+            fix="Confirm where ArcGIS Pro is installed, then run prostall "
+                "again.")
+    if adapters is not None and len(adapters) <= 1:
+        return dict(
+            cid="PF-11", category="Hardware", status="Info",
+            title=title,
+            result=("This machine has one graphics adapter, so there is no "
+                    "other card for Pro to be given." if adapters else
+                    "This machine has no hardware graphics adapter, only a "
+                    "software one."),
+            observed=["Hardware display adapters: %s"
+                      % (", ".join(adapters) or "<none>"),
+                      "%s = %s" % (exe, value or "<absent>")],
+            expected="Two adapters before the per-program graphics setting "
+                     "means anything.",
+            impact="The setting cannot change which adapter Pro uses."
+                   if adapters else
+                   "Maps draw on the processor, which is slow. This is "
+                   "common in a remote session or a virtual machine.",
+            fix="" if adapters else
+                "Run Pro on the machine's own display, or ask for a virtual "
+                "machine with a graphics card.")
+    if not any([f.lower().startswith("gpupreference=")
+                for f in gpu_preference_flags(value)]):
         return dict(
             cid="PF-11", category="Hardware", status="Warn",
             title=title,
             result="ArcGIS Pro is not set to use the high-performance "
                    "graphics card, so Windows may give it the slower "
                    "built-in one.",
-            observed="No value named %s under %s, so Windows picks the adapter "
-                     "automatically, which on a hybrid machine can mean the "
-                     "integrated one." % (exe, GPU_PREFERENCE_KEY),
+            observed="No GpuPreference under %s for %s (value: %s), so "
+                     "Windows picks the adapter automatically, which on a "
+                     "hybrid machine can mean the integrated one."
+                     % (GPU_PREFERENCE_KEY, exe, value or "<absent>"),
             expected="%s, high performance." % GPU_PREFERENCE_WANTED,
             impact="Maps draw slowly and may not redraw properly. It does not "
                    "affect saved data.",
@@ -1814,7 +1876,7 @@ def decide_gpu_preference(exe, value, readable=True):
                 "undo), or set it yourself: Settings > System > Display > "
                 "Graphics > ArcGIS Pro > High performance.",
             autofixable=True)
-    good = GPU_PREFERENCE_WANTED.rstrip(";") in value
+    good = GPU_PREFERENCE_WANTED.rstrip(";") in gpu_preference_flags(value)
     return dict(
         cid="PF-11", category="Hardware", status="Pass" if good else "Warn",
         title=title,
@@ -1828,8 +1890,7 @@ def decide_gpu_preference(exe, value, readable=True):
                  % GPU_PREFERENCE_WANTED,
         impact="" if good else "Maps draw more slowly.",
         fix="Run prostall with --apply to set it, or set it yourself in "
-            "Settings > System > Display > Graphics. If the machine has only "
-            "one graphics card, also check the card maker's control panel.",
+            "Settings > System > Display > Graphics.",
         autofixable=True)
 
 
@@ -3671,12 +3732,68 @@ class Env(object):
 # THE PROBES. Each gathers facts and hands them to its decision function.
 # =============================================================================
 
+def pro_reg(env, name):
+    """A Pro registry value: the all-users key first, then the per-user key."""
+    return env.reg(PRO_REG_KEY, name) or env.reg(PRO_USER_KEY, name)
+
+
+def pro_exe_candidates(env):
+    """Every place ArcGISPro.exe may be, most specific first, no repeats.
+
+    The registry InstallDir comes first, the all-users key before the per-user
+    key, then the two default folders prostall.bat looks in.
+    """
+    exe = ntpath.join("bin", "ArcGISPro.exe")
+    found = []
+    for key in (PRO_REG_KEY, PRO_USER_KEY):
+        install = env.reg(key, "InstallDir")
+        if install:
+            found.append(ntpath.join(install.rstrip("\\/"), exe))
+    found.append(DEFAULT_PRO_EXE)
+    for var, tail in (("ProgramFiles", r"ArcGIS\Pro"),
+                      ("LOCALAPPDATA", r"Programs\ArcGIS\Pro")):
+        base = env.getenv(var)
+        if base:
+            found.append(ntpath.join(base, tail, exe))
+    out = []
+    for path in found:
+        if path.lower() not in [p.lower() for p in out]:
+            out.append(path)
+    return out
+
+
 def pro_exe_path(env):
-    """Where ArcGIS Pro is installed, falling back to the default location."""
-    install = env.reg(PRO_REG_KEY, "InstallDir")
-    if install:
-        return ntpath.join(install.rstrip("\\/"), "bin", "ArcGISPro.exe")
-    return DEFAULT_PRO_EXE
+    """The ArcGISPro.exe that exists, else the first place it should be.
+
+    A caller that needs the program to be there still has to ask isfile: the
+    fallback is a path for a message, not a promise.
+    """
+    candidates = pro_exe_candidates(env)
+    for path in candidates:
+        if env.isfile(path):
+            return path
+    return candidates[0]
+
+
+def display_adapters(env):
+    """Names of the hardware display adapters, or None when unreadable.
+
+    Read from the display class key. None is not zero: a class key that could
+    not be listed says nothing about how many adapters the machine has.
+    """
+    names = []
+    listed = False
+    for sub in env.reg_subkeys(DISPLAY_CLASS_KEY):
+        if not sub.isdigit():
+            continue
+        desc = env.reg(DISPLAY_CLASS_KEY + "\\" + sub, "DriverDesc")
+        if not desc:
+            continue
+        listed = True
+        low = desc.lower()
+        if not any([m in low for m in SOFTWARE_ADAPTER_MARKERS]):
+            names.append(desc)
+    return names if listed else None
 
 
 def user_config_path(env):
@@ -4112,16 +4229,15 @@ def probe_protemp(env, facts):
 
 
 def probe_pro_version(env, facts):
-    install = env.reg(PRO_REG_KEY, "InstallDir")
     exe = pro_exe_path(env)
     facts["pro_exe"] = exe
     exe_version = None
     if env.isfile(exe):
         exe_version = "present on disk"
-    return decide_pro_version(env.reg(PRO_REG_KEY, "Version"),
-                              env.reg(PRO_REG_KEY, "RealVersion"),
-                              env.reg(PRO_REG_KEY, "BuildNumber"),
-                              install, exe_version)
+    return decide_pro_version(pro_reg(env, "Version"),
+                              pro_reg(env, "RealVersion"),
+                              pro_reg(env, "BuildNumber"),
+                              pro_reg(env, "InstallDir"), exe_version)
 
 
 def probe_rendering(env, facts):
@@ -4174,7 +4290,8 @@ def probe_gpu_preference(env, facts):
     facts["pro_exe"] = exe
     facts["gpu_previous"] = env.reg(GPU_PREFERENCE_KEY, exe)
     return decide_gpu_preference(exe, facts["gpu_previous"],
-                                env.registry_readable())
+                                env.registry_readable(), env.isfile(exe),
+                                display_adapters(env))
 
 
 def probe_memory(env, facts):
@@ -4652,10 +4769,11 @@ def fix_cache_aside(env, checks, facts):
 def fix_gpu_preference(env, checks, facts):
     """Pin ArcGIS Pro to the high-performance graphics adapter."""
     exe = facts.get("pro_exe")
-    if not exe:
+    if not exe or not env.isfile(exe):
         return None
     previous = facts.get("gpu_previous")
-    env.reg_write(GPU_PREFERENCE_KEY, exe, GPU_PREFERENCE_WANTED)
+    wanted = merge_gpu_preference(previous)
+    env.reg_write(GPU_PREFERENCE_KEY, exe, wanted)
     if previous:
         undo = ('reg add "%s" /v "%s" /t REG_SZ /d "%s" /f'
                 % (GPU_PREFERENCE_KEY, exe, previous))
@@ -4665,7 +4783,7 @@ def fix_gpu_preference(env, checks, facts):
             "what": "Pinned ArcGIS Pro to the high-performance graphics "
                     "adapter.",
             "result": "%s = %s  (previous: %s)"
-                      % (exe, GPU_PREFERENCE_WANTED, previous or "<none>"),
+                      % (exe, wanted, previous or "<none>"),
             "undo": undo,
             "when": stamp(env.now())}
 
@@ -8577,6 +8695,217 @@ def _self_test_body():
           "than guessing at a path  <-- pinned defect")
     check(fix_gpu_preference(fake_sick(), [], {}) is None,
           "and so does the graphics fix")
+
+    # ------------------------------------------ where Pro is, and the GPU fix
+    print("-" * 70)
+    print("finding ArcGIS Pro, and the graphics preference")
+    home_dir = r"C:\Users\editor"
+    user_pro = home_dir + r"\AppData\Local\Programs\ArcGIS\Pro"
+    all_users_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+
+    def two_adapters(env):
+        env._subkeys[_norm(DISPLAY_CLASS_KEY)] = [
+            "0000", "0001", "Configuration", "Properties"]
+        env._reg[_norm(DISPLAY_CLASS_KEY + r"\0000")] = {
+            "DriverDesc": "Intel(R) UHD Graphics"}
+        env._reg[_norm(DISPLAY_CLASS_KEY + r"\0001")] = {
+            "DriverDesc": "NVIDIA GeForce RTX 4070"}
+        return env
+
+    pro38 = fake_sick()
+    pro38._reg[_norm(PRO_REG_KEY)] = {
+        "Version": "3.8.0.4371", "RealVersion": "3.8.0",
+        "BuildNumber": "4371", "InstallDir": "C:\\Program Files\\ArcGIS\\Pro\\",
+        "PythonCondaEnv": "arcgispro-py3"}
+    pro38_facts = {}
+    pro38_check = probe_pro_version(pro38, pro38_facts)
+    check(pro38_check["result"] == "ArcGIS Pro 3.8.0 is installed, build 4371.",
+          "Pro 3.8.0.4371 is read as release 3.8.0, build 4371, from the "
+          "Version, RealVersion and BuildNumber values")
+    check("Version = 3.8.0.4371" in pro38_check["observed"]
+          and "InstallDir = C:\\Program Files\\ArcGIS\\Pro\\"
+          in pro38_check["observed"],
+          "and the report keeps the four-part version and the InstallDir, "
+          "trailing backslash and all")
+    check(pro38_facts["pro_exe"] == all_users_exe,
+          "an InstallDir with a trailing backslash resolves to bin\\ArcGISPro.exe "
+          "without a doubled separator")
+
+    per_user = fake_sick()
+    per_user._reg.pop(_norm(PRO_REG_KEY))
+    per_user._reg[_norm(PRO_USER_KEY)]["InstallDir"] = user_pro
+    per_user._tree.pop(_norm(r"C:\Program Files\ArcGIS\Pro\bin"))
+    per_user._tree[_norm(user_pro + r"\bin")] = (
+        user_pro + r"\bin", [("ArcGISPro.exe", 900000, 30, 0, False)])
+    check(pro_exe_path(per_user) == user_pro + r"\bin\ArcGISPro.exe",
+          "no all-users key and a per-user InstallDir: Pro is found under the "
+          "per-user key  <-- pinned defect")
+    custom_dir = r"D:\Apps\ArcGIS\Pro"
+    per_user._reg[_norm(PRO_USER_KEY)]["InstallDir"] = custom_dir
+    per_user._tree[_norm(custom_dir + r"\bin")] = (
+        custom_dir + r"\bin", [("ArcGISPro.exe", 900000, 30, 0, False)])
+    check(pro_exe_path(per_user) == custom_dir + r"\bin\ArcGISPro.exe",
+          "a per-user InstallDir outside every default folder is found from "
+          "the registry alone  <-- pinned defect")
+    per_user._reg[_norm(PRO_USER_KEY)].pop("InstallDir")
+    check(pro_exe_path(per_user) == user_pro + r"\bin\ArcGISPro.exe",
+          "with no InstallDir anywhere, the per-user default folder is "
+          "searched too  <-- pinned defect")
+    per_user._reg[_norm(PRO_USER_KEY)]["InstallDir"] = user_pro
+    per_user_run = run(per_user, opts_with())
+    check(user_pro in by_id(per_user_run["checks"], "PF-11")["observed"]
+          and by_id(per_user_run["checks"], "PF-11")["status"] == "Warn",
+          "a per-user install is judged at its own path, not at the Program "
+          "Files default  <-- pinned defect")
+    check(by_id(per_user_run["checks"], "PF-04")["measured"] is not False,
+          "and PF-04 no longer says Pro is not installed")
+    check(pro_reg(per_user, "InstallDir") == user_pro,
+          "the version values fall back to the per-user key the same way")
+
+    both_keys = fake_sick()
+    both_keys._reg[_norm(PRO_USER_KEY)]["InstallDir"] = user_pro
+    both_keys._tree[_norm(user_pro + r"\bin")] = (
+        user_pro + r"\bin", [("ArcGISPro.exe", 900000, 30, 0, False)])
+    check(pro_exe_path(both_keys) == all_users_exe,
+          "with both keys set, the all-users install wins")
+    check(len(pro_exe_candidates(both_keys))
+          == len(set([c.lower() for c in pro_exe_candidates(both_keys)])),
+          "and no candidate path is listed twice")
+    absent_pro = FakeEnv(envvars={}, tree={})
+    check(pro_exe_path(absent_pro) == DEFAULT_PRO_EXE,
+          "with no key and no file, the default path is the one named in the "
+          "message")
+
+    no_pro = fake_sick()
+    no_pro._procs = []
+    no_pro._tree.pop(_norm(r"C:\Program Files\ArcGIS\Pro\bin"))
+    no_pro_run = run(no_pro, opts_with(apply=True))
+    no_pro_gpu = by_id(no_pro_run["checks"], "PF-11")
+    check(no_pro_gpu["status"] == "Info" and no_pro_gpu["measured"] is False
+          and not no_pro_gpu.get("autofixable"),
+          "Pro's exe missing gives PF-11 Info, unmeasured, with no fix "
+          "offered  <-- pinned defect")
+    check([n for n in no_pro_run["notes"] if n.startswith("skip [AP-02]")]
+          and "AP-02" not in [r["id"] for r in no_pro_run["applied"]]
+          and not [w for w in no_pro.written if w[0] == GPU_PREFERENCE_KEY],
+          "and --apply refuses AP-02 and writes no preference for a program "
+          "that is not there  <-- pinned defect")
+    check(fix_gpu_preference(no_pro, [], {"pro_exe": all_users_exe}) is None
+          and not [w for w in no_pro.written if w[0] == GPU_PREFERENCE_KEY],
+          "the fix itself also declines a missing exe, in case the gate is "
+          "ever bypassed  <-- pinned defect")
+
+    check(display_adapters(fake_sick()) is None,
+          "an unreadable display class key is None, not zero adapters")
+    check(display_adapters(two_adapters(fake_sick()))
+          == ["Intel(R) UHD Graphics", "NVIDIA GeForce RTX 4070"],
+          "the display class key lists its four-digit adapters and skips the "
+          "Configuration and Properties subkeys")
+    virtual = fake_sick()
+    virtual._subkeys[_norm(DISPLAY_CLASS_KEY)] = ["0000", "0001", "0002"]
+    for number, desc in (("0000", "NVIDIA GeForce RTX 4070"),
+                         ("0001", "Virtual Display Driver"),
+                         ("0002", "Microsoft Remote Display Adapter")):
+        virtual._reg[_norm(DISPLAY_CLASS_KEY + "\\" + number)] = {
+            "DriverDesc": desc}
+    check(display_adapters(virtual) == ["NVIDIA GeForce RTX 4070"],
+          "a virtual display and a remote display adapter are not counted "
+          "as graphics cards, as on a machine with a virtual monitor "
+          "driver  <-- pinned defect")
+    basic = FakeEnv(subkeys={DISPLAY_CLASS_KEY: ["0000"]},
+                    reg={DISPLAY_CLASS_KEY + r"\0000":
+                         {"DriverDesc": "Microsoft Basic Display Adapter"}})
+    check(display_adapters(basic) == [],
+          "a machine with only the Basic Display Adapter has no hardware "
+          "adapter: an empty list, not None")
+    blank = FakeEnv(subkeys={DISPLAY_CLASS_KEY: ["0000", "0001"]},
+                    reg={DISPLAY_CLASS_KEY + r"\0000": {"DriverDesc": ""},
+                         DISPLAY_CLASS_KEY + r"\0001":
+                         {"DriverDesc": "NVIDIA GeForce RTX 4070"}})
+    check(display_adapters(blank) == ["NVIDIA GeForce RTX 4070"],
+          "a display subkey with an empty DriverDesc is skipped, not "
+          "listed as an unnamed adapter")
+    check(display_adapters(FakeEnv(
+              subkeys={DISPLAY_CLASS_KEY: ["0000"]},
+              reg={DISPLAY_CLASS_KEY + r"\0000": {"DriverDesc": ""}})) is None,
+          "display subkeys that all lack a DriverDesc are None, not zero "
+          "adapters")
+
+    one_card = decide_gpu_preference("e", None, adapters=["NVIDIA"])
+    check(one_card["status"] == "Info" and not one_card.get("autofixable"),
+          "one hardware adapter and no preference is Info with no fix: there "
+          "is no other card to choose  <-- pinned defect")
+    check(decide_gpu_preference("e", "GpuPreference=1;",
+                                adapters=["NVIDIA"])["status"] == "Info",
+          "and one adapter stays Info whatever value is stored")
+    check(decide_gpu_preference("e", None, adapters=[])["status"] == "Info",
+          "no hardware adapter at all is Info too, explaining the software "
+          "rendering")
+    check(decide_gpu_preference("e", None, adapters=["A", "B"])["status"]
+          == "Warn",
+          "two adapters and no preference still warns: the hybrid laptop "
+          "case")
+    check(decide_gpu_preference("e", None, adapters=None)["status"] == "Warn",
+          "an adapter count that could not be read keeps the earlier warning "
+          "rather than claiming a single card")
+    check(decide_gpu_preference("e", None, exe_found=False,
+                                adapters=["A", "B"])["status"] == "Info",
+          "a missing exe is Info before the adapter count is considered")
+    flags_only = decide_gpu_preference("e", "SwapEffectUpgradeEnable=1;",
+                                       adapters=["A", "B"])
+    check(flags_only["status"] == "Warn" and flags_only["autofixable"]
+          and "other than high performance" not in flags_only["result"],
+          "a value with other flags but no GpuPreference is reported as "
+          "unset, not as a different graphics option  <-- pinned defect")
+    check(decide_gpu_preference(
+              "e", "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+              adapters=["A", "B"])["status"] == "Pass",
+          "GpuPreference=2 among other flags passes")
+
+    check(merge_gpu_preference(None) == "GpuPreference=2;",
+          "with no value the preference is just GpuPreference=2;")
+    check(merge_gpu_preference("SwapEffectUpgradeEnable=1;")
+          == "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+          "another flag survives the merge  <-- pinned defect")
+    check(merge_gpu_preference("GpuPreference=1;SwapEffectUpgradeEnable=1;")
+          == "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+          "power saving is replaced and the other flag kept, with no "
+          "second GpuPreference")
+    check(merge_gpu_preference("gpupreference=2")
+          == "GpuPreference=2;",
+          "an existing preference is matched without case or a trailing "
+          "semicolon")
+
+    merged = two_adapters(fake_sick())
+    merged._procs = []
+    merged._reg[_norm(GPU_PREFERENCE_KEY)] = {
+        all_users_exe: "SwapEffectUpgradeEnable=1;"}
+    merged_run = run(merged, opts_with(apply=True))
+    check(merged._reg[_norm(GPU_PREFERENCE_KEY)][all_users_exe]
+          == "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+          "--apply merges GpuPreference=2; into the stored value and "
+          "SwapEffectUpgradeEnable=1; survives  <-- pinned defect")
+    merged_undo = [r["undo"] for r in merged_run["applied"]
+                   if r["id"] == "AP-02"][0]
+    check('/d "SwapEffectUpgradeEnable=1;"' in merged_undo,
+          "and the undo restores the whole previous value, flags included")
+
+    single = fake_sick()
+    single._procs = []
+    single._subkeys[_norm(DISPLAY_CLASS_KEY)] = ["0000", "0001"]
+    single._reg[_norm(DISPLAY_CLASS_KEY + r"\0000")] = {
+        "DriverDesc": "NVIDIA GeForce RTX 4070"}
+    single._reg[_norm(DISPLAY_CLASS_KEY + r"\0001")] = {
+        "DriverDesc": "Virtual Display Driver"}
+    single_run = run(single, opts_with(apply=True))
+    check(by_id(single_run["checks"], "PF-11")["status"] == "Info"
+          and "PF-11" not in single_run["fixable"],
+          "a one-card machine gets Info and no fix offered for PF-11  "
+          "<-- pinned defect")
+    check([n for n in single_run["notes"] if n.startswith("skip [AP-02]")]
+          and not [w for w in single.written if w[0] == GPU_PREFERENCE_KEY],
+          "and --apply writes no graphics preference on it  "
+          "<-- pinned defect")
     vanished = [make_check("DL-00", "c", "t", "Pass", "measured", dataloss=True),
                 make_check("DL-12", "c", "t", "Pass", "measured", dataloss=True),
                 make_check("PF-06", "c", "t", "Warn", "measured", fix="f",
@@ -8760,9 +9089,10 @@ def _self_test_body():
     bare_status = dict([(c["id"], c["status"]) for c in bare["checks"]])
     check(len(bare["checks"]) == len(expected_run),
           "a machine that answers nothing still produces every record")
-    check(exit_code(bare["checks"]) == 1,
-          "and exits 1, not 2: nothing it could still measure bears on lost "
-          "edits")
+    check(exit_code(bare["checks"]) == 3,
+          "and exits 3, not 1 or 2: it found nothing and measured nothing, "
+          "because a graphics warning for a Pro that is not installed was a "
+          "verdict on something nobody found  <-- pinned defect")
     check(bare["act_first"] == [],
           "nothing is promoted to the act-first list off an unread machine  "
           "<-- pinned defect")
@@ -8771,11 +9101,11 @@ def _self_test_body():
     check(bare_status["DL-06"] == "Info", "unreadable redirection is Info")
     check(bare_status["PF-15"] == "Info", "an unreadable power plan is Info")
     check(sorted([cid for cid, status in bare_status.items()
-                  if status in DETERMINED]) == ["DL-12", "PF-11"],
-          "exactly two checks can still answer on a machine that reads back "
-          "nothing: whether Pro is open, and a graphics preference whose "
-          "absence IS the finding. Every other check reports Info or Skipped "
-          "rather than a verdict  <-- pinned defect")
+                  if status in DETERMINED]) == ["DL-12"],
+          "exactly one check can still answer on a machine that reads back "
+          "nothing: whether Pro is open. The graphics preference is Info "
+          "with no Pro to set it for. Every other check reports Info or "
+          "Skipped rather than a verdict  <-- pinned defect")
     check(bare_status["DL-00"] == "Info",
           "the account check is Info when no profile folder can be found: "
           "it was a Pass that said no other account had Pro data, off a "
