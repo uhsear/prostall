@@ -24727,14 +24727,23 @@ def _self_test_body():
         check(quick.share_isdir(share_dir) is None,
               "and None, which is not False, when the share does not answer  "
               "<-- pinned defect")
+        # A share name, so the stall is remembered on every host: a POSIX
+        # temporary folder has no drive or share root, and a rootless path
+        # is not remembered by design.
+        dead = "//dead-server/admin$"
+        quick.isfile = lambda path: time.sleep(5)
+        quick.read_text = lambda path, limit=None: time.sleep(5)
+        quick.scan = lambda root, depth=3, limit=5000: time.sleep(5)
+        quick.share_isdir(dead + "/ArcGIS")
         del quick.isdir
         started = time.time()
-        check(quick.share_isfile(os.path.join(share_dir, "f.txt")) is None
-              and quick.share_read_text(os.path.join(share_dir, "f.txt"))
-              is None and quick.share_scan(share_dir) is None
+        check(quick.share_isfile(dead + "/f.txt") is None
+              and quick.share_read_text(dead + "/f.txt") is None
+              and quick.share_scan(dead + "/Projects") is None
               and time.time() - started < 0.15,
               "a share that stalled once is not asked again in the run, so a "
               "dead administrator share costs one deadline  <-- pinned defect")
+        del quick.isfile, quick.read_text, quick.scan
         quick._stalled_roots = None
         quick.isfile = lambda path: time.sleep(5)
         started = time.time()
