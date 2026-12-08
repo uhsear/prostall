@@ -34,15 +34,17 @@ for %%A in (%PROSTALL_ARGS% %*) do (
 
 rem Find a Python that is 3.9 or later, the least prostall runs on. ArcGIS Pro
 rem ships its own, so try that first: the registry says where Pro is, even when
-rem it went to another drive or to the user's own profile.
+rem it went to another drive or to the user's own profile. A 32-bit cmd.exe
+rem sees the 32-bit registry and Program Files, where 64-bit Pro is not, so the
+rem lookups ask for the 64-bit view and the 64-bit Program Files folder.
 set "PYEXE="
 set "PYARG="
 set "PROINST="
-for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\ESRI\ArcGISPro" /v InstallDir 2^>nul') do set "PROINST=%%B"
-if not defined PROINST for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\ESRI\ArcGISPro" /v InstallDir 2^>nul') do set "PROINST=%%B"
+for /f "tokens=2,*" %%A in ('reg query "HKLM\SOFTWARE\ESRI\ArcGISPro" /v InstallDir /reg:64 2^>nul') do set "PROINST=%%B"
+if not defined PROINST for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\ESRI\ArcGISPro" /v InstallDir /reg:64 2^>nul') do set "PROINST=%%B"
 if defined PROINST call :try "%PROINST%\bin\Python\envs\arcgispro-py3\python.exe"
 if defined PYEXE goto :run
-call :try "%ProgramFiles%\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe"
+call :try "%ProgramW6432%\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe"
 if defined PYEXE goto :run
 call :try "%LOCALAPPDATA%\Programs\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe"
 if defined PYEXE goto :run

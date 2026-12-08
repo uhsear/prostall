@@ -298,8 +298,9 @@ The simplest way is to double-click **`prostall.bat`**, kept in the same folder 
 It:
 
 - finds a Python 3.9 or later: ArcGIS Pro's own first, in the folder the registry names for the
-  install and then in the two usual folders, then the `py` launcher, then `python`. A Python older
-  than 3.9, such as the one ArcMap installs, is passed over;
+  install and then in the two usual folders, then the `py` launcher, then `python`. It reads the
+  64-bit registry view and the 64-bit Program Files folder, so a 32-bit `cmd.exe` finds Pro too. A
+  Python older than 3.9, such as the one ArcMap installs, is passed over;
 - runs the check with `--report "%LOCALAPPDATA%\prostall\reports"`, with Python started isolated
   (`-I`), so a stray `PYTHONHOME` or `PYTHONPATH` cannot stop it;
 - opens the web page;
@@ -399,7 +400,7 @@ silent edit loss outranks every performance finding.
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. Dumps that other Esri processes write under `ESRI\ArcGISPro` are listed by prefix and never counted as Pro crashes. |
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. Only the connect is graded: the name lookup is reported beside it and judged by PF-32. Each address the name resolves to gets the whole `--timeout`. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. The port is `--sde-port`, 1433 by default. A named SQL Server instance and a database that is not SQL Server listen elsewhere, so a closed port there is not a fault: give their real port. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
-| DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
+| DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. Pro in another logon session counts only when that session belongs to this account, because it shares this account's cache. Another user's Pro, or one whose account cannot be read, is a line under `Pass`. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs (including .NET Runtime 1026 for Pro), dirty shutdowns, display driver resets (Display 4101), low virtual memory events (Resource-Exhaustion-Detector 2004), disk and file system errors (disk 7, 51 and 153, Ntfs 55 and 98, storage driver 129), and SMB client connectivity warnings. SMB events alone are `Info`; any of the others makes it `Warn`. The SMB log is read only by an elevated run; an unelevated run says so and decides from the Application and System logs. |
 | DL-14 | Whether Controlled Folder Access, a Defender setting, has blocked Pro from writing in the last 14 days. A logged block of a Pro process under block mode is `Fail`. With no block logged, it is `Warn` only when a project folder is protected and Pro is not shown as allowed, worded as "might". Off, audit-only, and Defender not being the active scanner are `Pass` or `Info`. |
 | DL-15 | OneDrive conflict copies: files in a OneDrive project folder, or inside its `.gdb` folders, named `<name>-<this computer>` (with an optional `-<number>`). Only this computer's name can be matched. |
