@@ -94,6 +94,9 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-48": True,   # Diagnostic Monitor logs
+    "PF-49": True,   # Start-up paths and unlisted Pro settings
+    "PF-50": True,   # Esri-recommended settings for remote data
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -294,6 +297,57 @@ ODBC_BUILTIN = "SQL Server"
 ADDIN_FOLDER_KEYS = (
     ("user", PRO_USER_KEY + r"\Settings\Add-In Folders"),
     ("machine", PRO_REG_KEY + r"\Settings\Add-In Folders"),
+)
+
+# PF-48, PF-49 and PF-50 read these two keys. Pro's own registry-keys page
+# documents the values below under HKLM only, apart from AddinFolders.
+PRO_SETTINGS_MACHINE = PRO_REG_KEY + r"\Settings"
+PRO_SETTINGS_USER = PRO_USER_KEY + r"\Settings"
+PRO_CONFIG_FOLDERS_KEY = PRO_SETTINGS_MACHINE + r"\Configuration Folders"
+PROSETTINGS_NS = "{http://schemas.esri.com/ProSettings}"
+SETTINGS_CONFIG_FILE = "Pro.settingsConfig"
+SETTINGS_CONFIG_MAX_BYTES = 1024 * 1024     # a real file is a few KB
+
+# Esri's registry-keys page for 3.8. Compared case-insensitively: this
+# machine's HKLM holds "BlockAddins" for the documented "BlockAddIns".
+PRO_SETTINGS_DOCUMENTED = (
+    "AdminAddInLock", "AdminSettingsPath", "BlockAddIns", "BlockCustomizeDialog",
+    "BlockMajorUpdateNotifications", "BlockMajorAndMinorUpdateNotifications",
+    "BlockPerfMeter", "CheckForUpdatesAtStartup", "UpdateTargetVersion",
+    "ConfigurationFolder", "ConfigurationName", "DisableDMShortcut",
+    "EventLogLocation", "UserConfigLocationLocal", "UserConfigLocationRoaming",
+    "ArcMonHTTPResponseSize", "UsePublicConfigurationFolders", "AddinFolders",
+)
+# Written by Pro or its installer, and not on that page. "Cache Path" is the
+# one PF-06 reads; the Esri page does not list it.
+PRO_SETTINGS_HOUSEKEEPING = (
+    "Cache Path", "Disable_External_Traffic", "EnableEUEI", "ArcGIS_Connection",
+    "ArcGISPro_Install_ID", "UserConfigMovedToRoaming", "ProductDisplayVersion",
+    "PythonCondaEnv",
+)
+# Documented under HKLM only, so a copy under HKCU is not a start-up path.
+PRO_SETTINGS_MACHINE_ONLY = ("AdminSettingsPath", "ConfigurationFolder",
+                             "ConfigurationName", "AdminAddInLock")
+STARTUP_NAMES_SHOWN = 15
+
+# PF-48. Pro keeps about 15 logs, so a size limit is only a guard.
+LOG_RECENT_DAYS = 7
+LOG_BIG_BYTES = 1024 ** 3
+
+# PF-50. (section, name, Esri default, Esri recommended) from Esri's
+# application-settings-for-performance table. The table is the source of
+# truth. The sample Pro ships under Resources\XmlSamples\ApplicationPerformance
+# sets EnableServerSideProcessingByDefault to false, against its own table, so
+# it is never read as a recommendation. The user.config names and the
+# True/False spelling are UNCONFIRMED against a profile that changed them.
+PERF_SETTINGS = (
+    ("Charts", "EnableServerSideProcessingByDefault", "false", "true"),
+    ("MapAndScene", "ManageFeatureCaching", "false", "true"),
+    ("MapAndScene", "PermitMapTips", "false", "false"),
+    ("MapAndScene", "DisplayTheseScalesWhenZooming", "false", "true"),
+    ("Table", "DisableAutoRefresh", "true", "true"),
+    ("Navigation", "TransitionTime", "0", "0"),
+    ("Navigation", "EnablePanningGestures", "true", "false"),
 )
 
 
@@ -727,6 +781,47 @@ def parse_lnk_target(data, lnk_folder=""):
     return target
 
 
+def parse_settings_config(text):
+    """Read an admin Pro.settingsConfig as ({(section, name): (text, locked)}, unreadable).
+
+    Read-only. The file has the root ArcGISProSettings, a section element per
+    group and one element per setting, each in Esri's ProSettings namespace,
+    with an isLocked attribute. First value wins, as in parse_user_config.
+
+    Unreadable is a separate answer from empty: a file that is not XML, is not
+    a ProSettings document or was cut off by the read cap tells the caller
+    nothing about the settings, and "no values" would read as "no overrides".
+    ElementTree's default parser resolves no external entity, so a file on a
+    share cannot make this read another one.
+    """
+    from xml.etree import ElementTree
+
+    if not text or not text.strip():
+        return {}, True
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return {}, True
+    if root.tag != PROSETTINGS_NS + "ArcGISProSettings":
+        return {}, True
+    out = {}
+    for section in root:
+        if not isinstance(section.tag, str) or not section.tag.startswith(
+                PROSETTINGS_NS):
+            continue
+        for node in section:
+            if not isinstance(node.tag, str) or not node.tag.startswith(
+                    PROSETTINGS_NS):
+                continue
+            key = (section.tag[len(PROSETTINGS_NS):],
+                   node.tag[len(PROSETTINGS_NS):])
+            if key not in out:
+                out[key] = ((node.text or "").strip(),
+                            (node.get("isLocked") or "").strip().lower()
+                            == "true")
+    return out, False
+
+
 def cfg(settings, name):
     """One setting, or None. Kept separate so <absent> prints in one place."""
     if settings and name in settings:
@@ -739,9 +834,6 @@ def cfg_line(settings, name):
     value = cfg(settings, name)
     return "%s = %s" % (name, "<absent>" if value is None else value)
 
-
-PRO_SETTINGS_NS = "{http://schemas.esri.com/ProSettings}"
-ADMIN_SETTINGS_FILE = "Pro.settingsConfig"
 
 # Where an administrator's Pro.settingsConfig keeps each setting this tool
 # reads (Esri's application-setting-management page). A name with no entry is
@@ -757,68 +849,33 @@ SETTING_DEFAULTS = {"ManageFeatureCaching": "false",
                     "IndexNetworkConnections": "false"}
 
 
-def parse_settings_config(text):
-    """Read an administrator's Pro.settingsConfig. Returns (settings, unreadable).
-
-    settings maps (section, name) to (text, is_locked). Element names are
-    matched with Esri's namespace and the schemaLocation attribute is never
-    read. The vocabulary of a value is not checked: the admin file's example
-    is "DirectX" where user.config holds "DirectX12", and Vulkan is valid on
-    Pro 3.7 and later. Same safe parser as parse_user_config. A file that does
-    not parse, or whose root is not ArcGISProSettings, is unreadable, which is
-    not the same answer as an empty file.
-    """
-    from xml.etree import ElementTree
-
-    out = {}
-    if not text or not text.strip():
-        return out, False
-    try:
-        root = ElementTree.fromstring(text)
-    except ElementTree.ParseError:
-        return {}, True
-    if root.tag != PRO_SETTINGS_NS + "ArcGISProSettings":
-        return {}, True
-    for section in root:
-        if not section.tag.startswith(PRO_SETTINGS_NS):
-            continue
-        for node in section:
-            if not node.tag.startswith(PRO_SETTINGS_NS):
-                continue
-            key = (section.tag[len(PRO_SETTINGS_NS):],
-                   node.tag[len(PRO_SETTINGS_NS):])
-            if key not in out:
-                out[key] = ((node.text or "").strip(),
-                            node.get("isLocked", "").strip().lower() == "true")
-    return out, False
-
-
-def effective_setting(name, settings, admin):
-    """(value, how) for one setting, or (None, None) when no source has it.
-
-    An administrator's value takes precedence over user.config. When the
-    admin value is locked the user's value is overridden. Values stay raw
-    strings: this never compares one with a fixed list.
-    """
-    entry = (admin or {}).get((SETTING_SECTIONS.get(name), name))
-    user = cfg(settings, name)
-    if entry is None:
-        return (user, "user.config") if user is not None else (None, None)
-    how = "set by administrator" + (", locked" if entry[1] else "")
-    if user is not None and user != entry[0]:
-        how += " (user.config holds %s%s)" % (
-            user, ", overridden" if entry[1] else "")
-    return entry[0], how
-
-
 def setting_line(name, settings, admin, config_path, admin_state):
     """(value, printable line). Names each source that was read and lacked it.
+
+    The value follows effective_setting's order: a locked administrator
+    value, then user.config, then an unlocked administrator value. Values stay
+    raw strings: this never compares one with a fixed list.
 
     "<absent>" is printed only when neither source could be read, because a
     setting a readable file does not hold is "not stored", not unknown.
     """
-    value, how = effective_setting(name, settings, admin)
+    section = SETTING_SECTIONS.get(name)
+    entry = (admin or {}).get((section, name))
+    user = cfg(settings, name)
+    value, source, locked = effective_setting(
+        section, name, None, settings or {}, admin or {},
+        admin_state == "unreadable")
     if value is not None:
+        if locked:
+            how = "set by administrator, locked"
+            if user is not None and user != value:
+                how += " (user.config holds %s, overridden)" % user
+        elif source == "user.config":
+            how = "user.config"
+            if entry is not None and entry[0] != value:
+                how += "; administrator default %s, not locked" % entry[0]
+        else:
+            how = "set by administrator"
         return value, "%s = %s  (%s)" % (name, value, how)
     parts = []
     if config_path and settings is None:
@@ -2657,6 +2714,359 @@ def decide_addins(folders, cache_path, cached):
                "an add-in is the usual cause even when its folder is local.")
 
 
+def diagnostic_monitor_advice(shortcut_off):
+    """How to open the Diagnostic Monitor.
+
+    DisableDMShortcut = 1 under HKLM turns off its keyboard shortcut, and the
+    Help tab still opens it. Naming the shortcut to a person it is switched
+    off for sends them to a key that does nothing.
+    """
+    if shortcut_off:
+        return ("Open the Diagnostic Monitor from the Help tab in Pro. An "
+                "administrator turned its keyboard shortcut off.")
+    return "Open the Diagnostic Monitor with Ctrl+Alt+M, or from the Help tab."
+
+
+def decide_logs(folder, source, cls, exists, count, total_bytes,
+                newest_age_days, shortcut_off, ignored, problems):
+    """PF-48. Diagnostic Monitor logs, and where Pro writes them.
+
+    This check cannot see a debug level left on: where Pro stores that flag is
+    UNCONFIRMED, and Esri's two pages disagree on whether it persists. It sees
+    that logs exist, how recent they are and where they sit. Pro keeps about
+    15 logs, so a total over LOG_BIG_BYTES is a guard and not an accumulation
+    problem, and the cost Esri names applies only while the monitor is open
+    and logging. Old log files do not slow Pro.
+
+    folder: the resolved log folder, or None. source: which setting chose it.
+    cls: path_class of the folder. exists: whether the folder is there.
+    newest_age_days: None with no logs. ignored: registry values that named an
+    unusable folder. problems: folders the scan could not open.
+    """
+    title = "Diagnostic Monitor logs"
+    advice = diagnostic_monitor_advice(shortcut_off)
+    if not folder:
+        return dict(
+            cid="PF-48", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: the folder for Diagnostic Monitor logs "
+                   "was not found.",
+            observed=ignored + ["No usable EventLogLocation was set and the "
+                                "Documents folder could not be found, so the "
+                                "log folder was not measured."],
+            expected="A readable log folder.",
+            fix="In Pro, open the Diagnostic Monitor and read the log path on "
+                "its Log tab. " + advice)
+    if (not exists and cls == "NETWORK") or (problems and not count):
+        return dict(
+            cid="PF-48", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Diagnostic Monitor log folder did "
+                   "not answer.",
+            observed=ignored + ["%s (%s) could not be opened, so its logs "
+                                "were not measured." % (folder, source)]
+                     + problems[:5],
+            expected="A log folder that opens.",
+            fix="Check that the share is reachable, then run prostall again.")
+    recent = newest_age_days is not None and newest_age_days < LOG_RECENT_DAYS
+    big = total_bytes > LOG_BIG_BYTES
+    where = {"NETWORK": "on a network share",
+             "ONEDRIVE": "in a OneDrive folder"}.get(cls)
+    observed = ["log folder: %s  %s  (%s)" % (folder, cls, source)] + ignored
+    if count:
+        observed.append("%d log file(s), %s, newest %d day(s) old"
+                        % (count, format_bytes(total_bytes), newest_age_days))
+    else:
+        observed.append("no ArcGISProLog-* files in it")
+    if shortcut_off:
+        observed.append("DisableDMShortcut = 1 (HKLM)")
+    status = "Pass"
+    parts = []
+    fix = []
+    impact = ""
+    if recent and where:
+        status = "Warn"
+        parts.append("Diagnostic Monitor logs were written in the last %d "
+                     "days to a folder %s." % (LOG_RECENT_DAYS, where))
+        impact = ("Esri notes a minor performance cost while the Diagnostic "
+                  "Monitor is open and logging. %s Log files left on disk do "
+                  "not slow Pro."
+                  % ("Each log write crosses the network." if cls == "NETWORK"
+                     else "OneDrive syncs every log file."))
+        fix.append("Close the Diagnostic Monitor when you are not collecting "
+                   "a trace. To keep its logs on this computer, point "
+                   "EventLogLocation under ESRI\\ArcGISPro\\Settings in the "
+                   "registry at a local folder; ask IT if it is set under "
+                   "HKLM.")
+    elif recent:
+        status = "Info"
+        parts.append("Diagnostic Monitor logs were written in the last %d "
+                     "days (the newest %d day(s) ago)."
+                     % (LOG_RECENT_DAYS, newest_age_days))
+        impact = ("Esri notes a minor performance cost while the Diagnostic "
+                  "Monitor is open and logging. Log files left on disk do "
+                  "not slow Pro.")
+        fix.append("If Pro is slow only while the Diagnostic Monitor is open, "
+                   "close it when you are not collecting a trace.")
+    if big:
+        status = "Warn" if status == "Warn" else "Info"
+        parts.append("The %d log file(s) total %s."
+                     % (count, format_bytes(total_bytes)))
+        fix.append("If no support case needs them, delete the old logs to "
+                   "free the space.")
+    if shortcut_off:
+        status = "Warn" if status == "Warn" else "Info"
+        parts.append("An administrator turned off the Diagnostic Monitor "
+                     "keyboard shortcut.")
+    if shortcut_off or fix:
+        fix.append(advice)
+    if status == "Pass":
+        parts.append("No Diagnostic Monitor logs were found in %s." % folder
+                     if not count else
+                     "%d Diagnostic Monitor log file(s) found, none written "
+                     "in the last %d days." % (count, LOG_RECENT_DAYS))
+    return dict(
+        cid="PF-48", category="ArcGISPro", status=status, title=title,
+        result=" ".join(parts), observed=observed,
+        expected="No recent Diagnostic Monitor logs, or logs on this "
+                 "computer outside OneDrive.",
+        impact=impact, fix=" ".join(fix) if status != "Pass" else "",
+        detail="Pro names its logs ArcGISProLog-<process id>~<guid> and "
+               "keeps about 15. Whether a debug level persists between "
+               "sessions is UNCONFIRMED (Esri's two pages disagree), and "
+               "where Pro stores it is unknown, so this check does not "
+               "report it.")
+
+
+def decide_startup(readable, paths, names, undocumented, notes):
+    """PF-49. Start-up paths in Pro's registry, and values Esri does not list.
+
+    paths: [(label, path, class, exists)] from HKLM only, where Esri documents
+    them. exists is None when the path still holds an unset %VARIABLE%, which
+    this tool cannot test. names: [(name, value)] shown as observed, because a
+    configuration name is not a path. undocumented: [(hive, name, value)].
+    notes: facts worth a line that are not problems.
+
+    Esri's page does not say what Pro does with the undocumented values, and
+    several look Pro-written, so they are listed as not documented and never
+    as something that changes behavior.
+    """
+    title = "Start-up paths and unlisted Pro settings"
+    if not readable:
+        return dict(
+            cid="PF-49", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: Pro's Settings registry keys returned "
+                   "nothing.",
+            observed="Both Settings keys were empty or unreadable, so the "
+                     "start-up paths and settings were not measured.",
+            expected="Readable Settings keys under HKLM and HKCU.",
+            fix="Run prostall in the editor's own Windows session.")
+    problems = []
+    observed = []
+    for label, path, cls, exists in paths:
+        tag = "" if cls == "LOCAL" else "  %s" % cls
+        if exists is False:
+            problems.append("%s %s is missing" % (label, path))
+            tag += "  <missing>"
+        elif exists is None:
+            notes = notes + ["%s %s holds a variable that is not set, so it "
+                             "was not tested." % (label, path)]
+            tag += "  <not tested>"
+        elif cls != "LOCAL":
+            problems.append("%s %s is %s" % (
+                label, path, "on a network share" if cls == "NETWORK"
+                else "in a OneDrive folder"))
+        observed.append("start-up path (%s): %s%s" % (label, path, tag))
+    observed += ["%s = %s" % (name, value) for name, value in names]
+    if not paths:
+        observed.append("no start-up paths set under HKLM")
+    observed += notes
+    shown = ["%s %s" % (hive, name) for hive, name, _v in undocumented]
+    if undocumented:
+        observed.append("%d value(s) under Pro's Settings keys are not "
+                        "listed on Esri's registry-keys page" % len(shown))
+    detail = ["%s %s = %s" % (hive, name, ("%s" % (value,))[:80])
+              for hive, name, value in undocumented]
+    detail.append("Esri's registry-keys page does not list these values. "
+                  "That does not show they are unused: Esri does not say "
+                  "whether Pro reads them, and some look written by Pro "
+                  "itself.")
+    if [1 for label, _p, _c, _e in paths if label == "ConfigurationFolder"]:
+        detail.append("Esri says Pro searches ConfigurationFolder before the "
+                      "default folder. Whether Pro reads it at every start is "
+                      "UNCONFIRMED.")
+    if problems:
+        status = "Warn"
+        result = ("Pro may read start-up paths that are missing or off this "
+                  "computer: %s. A slow or unreachable share delays start."
+                  % "; ".join(problems))
+    elif undocumented or notes:
+        status = "Info"
+        result = ""
+    else:
+        status = "Pass"
+        result = ("%d start-up path(s) set, all on this computer and present."
+                  % len(paths) if paths else
+                  "No start-up paths are set, and every value under Pro's "
+                  "Settings keys is one Esri lists or Pro writes.")
+    if undocumented:
+        extra = ("%d value(s) are not listed on Esri's registry-keys page, "
+                 "and Esri does not say Pro reads them: %s%s."
+                 % (len(shown), ", ".join(shown[:STARTUP_NAMES_SHOWN]),
+                    "" if len(shown) <= STARTUP_NAMES_SHOWN else
+                    " and %d more" % (len(shown) - STARTUP_NAMES_SHOWN)))
+        result = (result + " " + extra).strip()
+    if status == "Info" and not result:
+        result = " ".join(notes)
+    return dict(
+        cid="PF-49", category="ArcGISPro", status=status, title=title,
+        result=result, observed=observed,
+        expected="Start-up paths that are on this computer and present, and "
+                 "only settings Esri lists.",
+        impact=("Pro may read these paths when it starts, so a slow or "
+                "missing share is a slow start." if problems else ""),
+        fix=("Ask IT to point the start-up path at a folder on this "
+             "computer, or to confirm the share is reachable from here."
+             if problems else
+             "Esri does not document these values, so this check cannot say "
+             "whether they help or harm. Ask whoever set them whether they "
+             "are still needed." if undocumented
+             else ""),
+        detail=detail)
+
+
+def _setting_matches(value, wanted):
+    """Whether a stored setting equals a recommended one, ignoring case.
+
+    Numbers compare as numbers: Esri's TransitionTime is 0, and a profile may
+    hold 0.0. user.config spells booleans True and False, the admin file true
+    and false.
+    """
+    value = ("%s" % value).strip().lower()
+    if value == wanted:
+        return True
+    try:
+        return float(value) == float(wanted)
+    except ValueError:
+        return False
+
+
+def effective_setting(section, name, default, user, admin, admin_unreadable):
+    """(value, source, locked) for one setting, or (None, reason, False).
+
+    Order: a locked admin value, then user.config, then an unlocked admin
+    value (a default for new installs only), then Esri's default. An
+    unreadable admin file leaves a setting that user.config does not store
+    undecided: it may be locked there.
+    """
+    found = admin.get((section, name))
+    if found and found[1]:
+        return found[0], "admin Pro.settingsConfig, locked", True
+    if name in user:
+        return user[name], "user.config", False
+    if admin_unreadable:
+        return None, "not stored; the admin settings file is unreadable", False
+    if found:
+        return (found[0], "admin Pro.settingsConfig, unlocked default for "
+                "new installs", False)
+    return default, "Esri default, not stored", False
+
+
+def decide_perf_settings(remote, config_path, user, admin, admin_unreadable,
+                         admin_file):
+    """PF-50. Esri's recommended settings for people who work on remote data.
+
+    remote: whether a database server, a portal or a user connection file was
+    found. config_path and user: the user.config path and its settings.
+    admin: {(section, name): (text, locked)} from Pro.settingsConfig.
+
+    Esri's defaults are published, so a setting that is not stored is read at
+    its default, and four of the seven defaults are below the recommendation.
+    That is reported as "at Esri default", never as misconfigured.
+    """
+    title = "Esri-recommended settings for remote data"
+    if not remote:
+        return dict(
+            cid="PF-50", category="Display", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: no database server, portal or connection "
+                   "file was found.",
+            observed="Nothing points at remote data, so the settings were "
+                     "not read.",
+            expected="Remote-data settings are checked only when remote data "
+                     "is in use.",
+            fix="To check them, run prostall again with --sde-server or "
+                "--portal.")
+    if not config_path or not user:
+        return dict(
+            cid="PF-50", category="Display", status="Info", measured=False,
+            title=title,
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read.",
+            observed="No readable user.config was found for this account, so "
+                     "the stored settings were not measured.",
+            expected="A readable user.config.",
+            fix="In Pro, open Project > Options to see the settings.")
+    rows = []
+    off = []
+    undecided = []
+    for section, name, default, wanted in PERF_SETTINGS:
+        value, source, locked = effective_setting(
+            section, name, default, user, admin, admin_unreadable)
+        if value is None:
+            undecided.append(name)
+            rows.append("%s: %s" % (name, source))
+        elif _setting_matches(value, wanted):
+            rows.append("%s = %s (%s)" % (name, value, source))
+        else:
+            off.append((name, source.startswith("Esri default")))
+            rows.append("%s = %s (%s), recommended %s"
+                        % (name, value, source, wanted))
+    observed = rows + ["admin settings file: %s" % (
+        admin_file or "none (AdminSettingsPath is not set)")]
+    detail = ("Esri's table is the source: "
+              "doc.esri.com/en/arcgis-pro/latest/get-started/"
+              "application-settings-for-performance.html. The shipped sample "
+              "disagrees with it on EnableServerSideProcessingByDefault and "
+              "is not used. The user.config setting names and the True/False "
+              "spelling are UNCONFIRMED against a profile that changed them.")
+    if off or undecided or admin_unreadable:
+        parts = []
+        if off:
+            parts.append("%d of Esri's %d recommended settings for remote "
+                         "data are not at the recommended value (%d of them "
+                         "at Esri's default): %s."
+                         % (len(off), len(PERF_SETTINGS),
+                            len([1 for _n, d in off if d]),
+                            ", ".join([n for n, _d in off])))
+        if admin_unreadable:
+            parts.append("The admin settings file could not be read, so a "
+                         "locked value in it is not part of this verdict.")
+        if undecided:
+            parts.append("%d could not be judged: %s."
+                         % (len(undecided), ", ".join(undecided)))
+        return dict(
+            cid="PF-50", category="Display", status="Info", title=title,
+            result=" ".join(parts), observed=observed,
+            expected="Esri's recommended values for work against enterprise "
+                     "or feature-service data.",
+            impact="Esri recommends these for remote data. They change how "
+                   "much Pro refreshes and caches while you work.",
+            fix="Change them in Pro's Options, or ask your administrator to "
+                "set them in Pro.settingsConfig. Pro overwrites a hand edit "
+                "of user.config.",
+            detail=detail)
+    return dict(
+        cid="PF-50", category="Display", status="Pass", title=title,
+        result="All %d settings Esri recommends for remote data are at the "
+               "recommended value." % len(PERF_SETTINGS),
+        observed=observed,
+        expected="Esri's recommended values for work against enterprise or "
+                 "feature-service data.",
+        detail=detail)
+
+
 # ------------------------------------------------ the causes added in 1.6
 
 def as_list(value):
@@ -3639,14 +4049,18 @@ class Env(object):
                                      os.path.isdir(path)))
         return entries, unreadable, False
 
-    def read_text(self, path):
-        """File contents, or None. Never called on a connection file."""
+    def read_text(self, path, limit=None):
+        """File contents, or None. Never called on a connection file.
+
+        limit bounds the bytes read, for a file on a share an administrator
+        controls. A file longer than the limit comes back cut off.
+        """
         try:
             handle = open(path, "rb")
         except (OSError, IOError):
             return None
         try:
-            return handle.read().decode("utf-8", "replace")
+            return handle.read(limit).decode("utf-8", "replace")
         finally:
             handle.close()
 
@@ -4125,16 +4539,21 @@ def admin_settings(env):
     installs often have none, and that is not a finding), "ok", or
     "unreadable". The folder comes from HKLM AdminSettingsPath, which needs no
     admin rights to read. The sample in the XmlSamples folder under Pro's
-    Resources is Esri's, not the deployed file, and is never read.
+    Resources is Esri's, not the deployed file, and is never read. A path
+    with an unset variable left in it is unreadable, and the read is capped
+    at SETTINGS_CONFIG_MAX_BYTES, so a cut-off file fails to parse.
     """
-    folder = env.reg(PRO_REG_KEY + r"\Settings", "AdminSettingsPath")
+    folder = ("%s" % (env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
+                      or "")).strip()
     if not folder:
         return {}, "absent"
     path = ntpath.join(expand_vars(env, folder).rstrip("\\/"),
-                       ADMIN_SETTINGS_FILE)
+                       SETTINGS_CONFIG_FILE)
+    if "%" in path:
+        return {}, "unreadable"
     if not env.isfile(path):
         return {}, "absent"
-    text = env.read_text(path)
+    text = env.read_text(path, SETTINGS_CONFIG_MAX_BYTES)
     if text is None:
         return {}, "unreadable"
     settings, unreadable = parse_settings_config(text)
@@ -4510,6 +4929,7 @@ def probe_sde_files(env, facts):
             if "\\index\\connections\\" in e.path.lower().replace("/", "\\"):
                 index_copies += 1
     found.sort()
+    facts["sde_files"] = found
     return decide_sde_files(found, index_copies)
 
 
@@ -4772,6 +5192,135 @@ def probe_addins(env, facts):
     return decide_addins(folders, cache, len(env.subdirs(cache)))
 
 
+def probe_logs(env, facts):
+    folder = source = None
+    ignored = []
+    for label, key in (("HKLM", PRO_SETTINGS_MACHINE),
+                       ("HKCU", PRO_SETTINGS_USER)):
+        value = expand_vars(env, ("%s" % (env.reg(key, "EventLogLocation")
+                                          or "")).strip())
+        if not value:
+            continue
+        # Pro creates ArcGIS\Diagnostics itself, so the location is usable
+        # when the folder the registry names is there, whether or not a log
+        # has been written yet. An unusable HKLM value falls back to HKCU.
+        if env.isdir(value):
+            folder = ntpath.join(value, "ArcGIS", "Diagnostics")
+            source = "%s EventLogLocation" % label
+            break
+        ignored.append("%s EventLogLocation %s is not usable, so the next "
+                       "location was tried" % (label, value))
+    if folder is None:
+        docs = documents_path(env)
+        if docs:
+            folder = ntpath.join(docs, "ArcGIS", "Diagnostics")
+            source = "default, under Documents"
+    shortcut_off = ("%s" % env.reg(PRO_SETTINGS_MACHINE, "DisableDMShortcut")
+                    == "1")
+    if not folder:
+        return decide_logs(None, None, None, False, 0, 0, None, shortcut_off,
+                           ignored, [])
+    cls = path_class(folder, onedrive_roots(env), env.network_drives())
+    exists = env.isdir(folder)
+    logs = []
+    problems = []
+    if exists:
+        entries, problems, cut = env.scan(folder, depth=1, limit=5000)
+        logs = [e for e in entries if not e.isdir
+                and e.name.lower().startswith("arcgisprolog-")]
+        if cut and not logs:
+            problems = problems + ["%s: the listing stopped at 5000 entries "
+                                   "before any log was found" % folder]
+    newest = None
+    if logs:
+        newest = max(0, (env.now() - max([e.mtime for e in logs])) / 86400.0)
+    return decide_logs(folder, source, cls, exists, len(logs),
+                       sum([e.size for e in logs]), newest, shortcut_off,
+                       ignored, problems)
+
+
+def folder_candidates(env, values):
+    """Paths in one registry key's values, read from the name or the data.
+
+    An administrator registers a folder as a value name, a user often as the
+    data, as in PF-33. Whichever looks like a drive or share path is it.
+    """
+    out = []
+    for name, data in sorted(values.items()):
+        for candidate in (name, "%s" % (data or "")):
+            path = expand_vars(env, candidate.strip())
+            if (re.match(r"^(?:[A-Za-z]:\\|\\\\)", path)
+                    and path.lower() not in [p.lower() for p in out]):
+                out.append(path)
+    return out
+
+
+def probe_startup(env, facts):
+    if not env.registry_readable():
+        return decide_startup(False, [], [], [], [])
+    machine = env.reg_values(PRO_SETTINGS_MACHINE)
+    user = env.reg_values(PRO_SETTINGS_USER)
+    if not machine and not user:
+        # An absent key and an unreadable one both read back as no values, so
+        # empty Settings keys prove nothing about the start-up paths.
+        return decide_startup(False, [], [], [], [])
+    lower = dict([(k.lower(), v) for k, v in machine.items()])
+    onedrive = onedrive_roots(env)
+    network = env.network_drives()
+    paths = []
+    notes = []
+
+    def add(label, path, test_file=False):
+        cls = path_class(path, onedrive, network)
+        exists = None if "%" in path else env.isdir(path)
+        paths.append((label, path, cls, exists))
+        if (test_file and exists
+                and not env.isfile(ntpath.join(path, SETTINGS_CONFIG_FILE))):
+            notes.append("%s is not in %s" % (SETTINGS_CONFIG_FILE, path))
+
+    for name in ("AdminSettingsPath", "ConfigurationFolder"):
+        data = ("%s" % (lower.get(name.lower()) or "")).strip()
+        if data:
+            add(name, expand_vars(env, data), name == "AdminSettingsPath")
+    for path in folder_candidates(env, env.reg_values(PRO_CONFIG_FOLDERS_KEY)):
+        add("Configuration Folders", path)
+    configuration_name = ("%s" % (lower.get("configurationname") or "")).strip()
+    names = ([("ConfigurationName", configuration_name)]
+             if configuration_name else [])
+    allowed = set([n.lower() for n in PRO_SETTINGS_DOCUMENTED
+                   + PRO_SETTINGS_HOUSEKEEPING])
+    machine_only = set([n.lower() for n in PRO_SETTINGS_MACHINE_ONLY])
+    undocumented = []
+    for hive, values in (("HKLM", machine), ("HKCU", user)):
+        for name in sorted(values, key=lambda n: n.lower()):
+            low = name.lower()
+            if not name or (low in allowed
+                            and not (hive == "HKCU" and low in machine_only)):
+                continue
+            undocumented.append((hive, name, values[name]))
+    return decide_startup(True, paths, names, undocumented, notes)
+
+
+def probe_perf_settings(env, facts, opts):
+    # Index\Connections holds Pro's own copies of connection files, so only a
+    # user's favorites count as remote-data use.
+    favorites = [p for p, _c in (facts.get("sde_files") or [])
+                 if "\\index\\connections\\" not in p.lower().replace("/", "\\")]
+    remote = bool(opts.get("sde_server") or opts.get("portal") or favorites)
+    admin, state = admin_settings(env) if remote else ({}, "absent")
+    unreadable = state == "unreadable"
+    admin_file = None
+    folder = ("%s" % (env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
+                      or "")).strip()
+    if remote and folder:
+        admin_file = ntpath.join(expand_vars(env, folder), SETTINGS_CONFIG_FILE)
+        if state == "absent":
+            admin_file += " (not found)"
+    return decide_perf_settings(remote, facts.get("user_config"),
+                                facts.get("settings") or {}, admin,
+                                unreadable, admin_file)
+
+
 def probe_nic(env, facts):
     data, error = env.nic_power()
     if error is not None:
@@ -4975,6 +5524,12 @@ def registrations(env, facts, opts):
          lambda: probe_dns(env, facts, opts)),
         ("PF-33", "ArcGISPro", "Add-ins loaded at start-up", False,
          lambda: probe_addins(env, facts)),
+        ("PF-48", "ArcGISPro", "Diagnostic Monitor logs", False,
+         lambda: probe_logs(env, facts)),
+        ("PF-49", "ArcGISPro", "Start-up paths and unlisted Pro settings",
+         False, lambda: probe_startup(env, facts)),
+        ("PF-50", "Display", "Esri-recommended settings for remote data",
+         False, lambda: probe_perf_settings(env, facts, opts)),
     ]
 
 
@@ -6762,8 +7317,9 @@ class FakeEnv(Env):
                     queue.append((_norm(path), level + 1))
         return entries, unreadable, False
 
-    def read_text(self, path):
-        return self._text.get(_norm(path))
+    def read_text(self, path, limit=None):
+        text = self._text.get(_norm(path))
+        return text if text is None or limit is None else text[:limit]
 
     def read_bytes(self, path, limit):
         found = self._blobs.get(_norm(path))
@@ -7148,6 +7704,7 @@ def fake_sick():
              r"HKCU\Software\ODBC\ODBC.INI\ODBC": {"Trace": "1"},
              PRO_REG_KEY + r"\Settings\Add-In Folders":
                  {r"\\files\gis\addins": ""},
+             PRO_SETTINGS_MACHINE: {"AdminSettingsPath": r"\\files\gis\proadmin"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 1},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
@@ -7161,6 +7718,8 @@ def fake_sick():
               home: [("user.config", 900, 1, 0, False)],
               docs: [("ArcGIS", 0, 0, 0, True)],
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
+              docs + r"\ArcGIS\Diagnostics":
+                  [("ArcGISProLog-4120~9f1c2e", 40000, 3, 0, False)],
               projects: [("Addresses.aprx", 240000, 1, 0, False),
                          ("Addresses.gdb", 0,
                           1, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, True)],
@@ -9118,6 +9677,7 @@ def _self_test_body():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
+        "PF-48": "Warn", "PF-49": "Warn", "PF-50": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -10191,6 +10751,8 @@ def _self_test_body():
               "a file is read")
         check(live.read_text(os.path.join(root, "nope")) is None,
               "and a missing one reads as None rather than raising")
+        check(live.read_text(os.path.join(root, "a.txt"), 2) == "he",
+              "a read can be bounded, and a longer file comes back cut off")
 
         live.rename(sub, sub + "-aside")
         check(live.isdir(sub + "-aside") and not live.isdir(sub),
@@ -12146,9 +12708,10 @@ def _self_test_body():
         ("Catalog", "IndexNetworkConnections"): ("true", False)},
           "the administrator file is read with Esri's namespace: section, "
           "name, raw value and whether it is locked")
-    check(parse_settings_config("") == ({}, False)
-          and parse_settings_config("  \n") == ({}, False),
-          "an empty administrator file is empty, not unreadable")
+    check(parse_settings_config("") == ({}, True)
+          and parse_settings_config("  \n") == ({}, True),
+          "an empty administrator file is not a ProSettings document, so it "
+          "is named as unreadable instead of read as no overrides")
     check(parse_settings_config("<ArcGISProSettings")
           == ({}, True),
           "a malformed administrator file is unreadable, not empty")
@@ -12181,26 +12744,36 @@ def _self_test_body():
           "on a single line")
 
     locked = {("Display", "StereoscopicMode"): ("Full", True)}
-    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Off"},
-                            locked)
-          == ("Full", "set by administrator, locked (user.config holds Off, "
-              "overridden)"),
+    def line(name, user, admin_values):
+        return setting_line(name, user, admin_values, "c", "ok")
+
+    check(line("StereoscopicMode", {"StereoscopicMode": "Off"}, locked)
+          == ("Full", "StereoscopicMode = Full  (set by administrator, locked "
+              "(user.config holds Off, overridden))"),
           "a locked administrator value overrides the user's and says so")
-    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Off"},
-                            {("Display", "StereoscopicMode"): ("Full", False)})
-          == ("Full", "set by administrator (user.config holds Off)"),
-          "an unlocked administrator value still takes precedence, and the "
-          "user's value is shown beside it")
-    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Full"},
-                            locked) == ("Full", "set by administrator, locked"),
+    check(line("StereoscopicMode", {"StereoscopicMode": "Off"},
+               {("Display", "StereoscopicMode"): ("Full", False)})
+          == ("Off", "StereoscopicMode = Off  (user.config; administrator "
+              "default Full, not locked)"),
+          "an unlocked administrator value is a default for new installs: the "
+          "user's value wins and the default is shown beside it")
+    check(line("StereoscopicMode", {},
+               {("Display", "StereoscopicMode"): ("Full", False)})
+          == ("Full", "StereoscopicMode = Full  (set by administrator)"),
+          "an unlocked administrator value is used when user.config does not "
+          "store the setting")
+    check(line("StereoscopicMode", {"StereoscopicMode": "Full"}, locked)
+          == ("Full", "StereoscopicMode = Full  (set by administrator, "
+              "locked)"),
           "an administrator value equal to the user's adds no note")
-    check(effective_setting("StereoscopicMode", {"StereoscopicMode": "Off"},
-                            None) == ("Off", "user.config")
-          and effective_setting("StereoscopicMode", {}, None) == (None, None),
+    check(line("StereoscopicMode", {"StereoscopicMode": "Off"}, {})
+          == ("Off", "StereoscopicMode = Off  (user.config)")
+          and setting_line("StereoscopicMode", {}, None, None, "absent")[0]
+          is None,
           "with no administrator file the user's value is used, and with "
           "neither the answer is none")
-    check(effective_setting("EnableVSync", {"EnableVSync": "True"}, locked)
-          == ("True", "user.config"),
+    check(line("EnableVSync", {"EnableVSync": "True"}, locked)
+          == ("True", "EnableVSync = True  (user.config)"),
           "a setting with no administrator section is read from user.config "
           "only")
     check(setting_line("ManageFeatureCaching", {}, {}, None, "absent")
@@ -12558,6 +13131,462 @@ def _self_test_body():
           and r"\\fs\more" in found["observed"],
           "an add-in folder is read from the value name or the data, and one "
           "registered twice is listed once")
+
+    # -------------------------------- PF-48, PF-49, PF-50: start-up and logs
+    print("-" * 70)
+    print("Pro's start-up paths, its log folder and Esri's remote-data settings")
+    settings_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<!-- a comment --><MapAndScene>'
+        '<ManageFeatureCaching isLocked="true">true</ManageFeatureCaching>'
+        '<PermitMapTips isLocked="false">false</PermitMapTips>'
+        '<PermitMapTips isLocked="true">true</PermitMapTips>'
+        '</MapAndScene><Navigation>'
+        '<TransitionTime isLocked="TRUE"> 0 </TransitionTime></Navigation>'
+        '<Charts><Other xmlns="urn:other">x</Other>'
+        '<EnableServerSideProcessingByDefault>true'
+        '</EnableServerSideProcessingByDefault></Charts>'
+        '</ArcGISProSettings>')
+    parsed_cfg, parsed_bad = parse_settings_config(settings_xml)
+    check(parsed_bad is False
+          and parsed_cfg[("MapAndScene", "ManageFeatureCaching")]
+          == ("true", True),
+          "a settings file is read by section and name, with its lock flag")
+    check(parsed_cfg[("MapAndScene", "PermitMapTips")] == ("false", False),
+          "the first value of a repeated element wins")
+    check(parsed_cfg[("Navigation", "TransitionTime")] == ("0", True),
+          "the lock flag is read without regard to case, and the text is "
+          "trimmed")
+    check(parsed_cfg[("Charts", "EnableServerSideProcessingByDefault")]
+          == ("true", False) and ("Charts", "Other") not in parsed_cfg,
+          "an element with no flag is unlocked, and one outside Esri's "
+          "namespace is ignored")
+    check(parse_settings_config(
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<x xmlns="urn:other"><A>1</A></x><Table><DisableAutoRefresh>true'
+        '</DisableAutoRefresh></Table></ArcGISProSettings>')[0]
+        == {("Table", "DisableAutoRefresh"): ("true", False)},
+          "a section outside Esri's namespace is ignored with everything "
+          "in it")
+    check(parse_settings_config("<ArcGISProSettings")[1] is True
+          and parse_settings_config("")[1] is True
+          and parse_settings_config("<a><b>1</b></a>") == ({}, True),
+          "text that is not a ProSettings document is unreadable, which is "
+          "not the same answer as a file with no overrides  "
+          "<-- pinned defect")
+    hostile, hostile_bad = parse_settings_config(
+        '<!DOCTYPE x [<!ENTITY e SYSTEM "file:///C:/Windows/win.ini">]>'
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<A><B>&e;</B></A></ArcGISProSettings>')
+    check(hostile_bad is True or "[fonts]" not in "%s" % (hostile,),
+          "an external entity in the file is never fetched")
+
+    def logs_env(reg=None, tree=None, envvars=None, docs=None, **kw):
+        home = r"C:\Users\editor"
+        base_reg = {r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders":
+                        {"Personal": docs or home + r"\Documents"}}
+        base_reg.update(reg or {})
+        base_tree = {home + r"\Documents": []}
+        base_tree.update(tree or {})
+        return FakeEnv(envvars=envvars or {"OneDrive": home + r"\OneDrive"},
+                       reg=base_reg, tree=base_tree, **kw)
+
+    def logs_of(env):
+        return make_check(**probe_logs(env, {}))
+
+    home_docs = r"C:\Users\editor\Documents"
+    local_logs = home_docs + r"\ArcGIS\Diagnostics"
+    none_found = logs_of(logs_env())
+    check(none_found["status"] == "Pass" and none_found["measured"] is True,
+          "no Diagnostic Monitor logs passes")
+    check("left on" not in none_found["result"].lower()
+          and "left on" not in none_found["observed"].lower(),
+          "and the check never claims to see a debug level left on, because "
+          "where Pro stores it is unconfirmed")
+    machine_dir = r"D:\MachineLogs"
+    user_dir = r"E:\UserLogs"
+    both = logs_of(logs_env(
+        reg={PRO_SETTINGS_MACHINE: {"EventLogLocation": machine_dir},
+             PRO_SETTINGS_USER: {"EventLogLocation": user_dir}},
+        tree={machine_dir: [], user_dir: []}))
+    check(machine_dir + r"\ArcGIS\Diagnostics" in both["observed"]
+          and "HKLM EventLogLocation" in both["observed"]
+          and user_dir not in both["observed"],
+          "with both hives set, HKLM names the log folder")
+    fallback = logs_of(logs_env(
+        reg={PRO_SETTINGS_MACHINE: {"EventLogLocation": machine_dir},
+             PRO_SETTINGS_USER: {"EventLogLocation": user_dir}},
+        tree={user_dir: []}))
+    check(user_dir + r"\ArcGIS\Diagnostics" in fallback["observed"]
+          and "HKLM EventLogLocation D:\\MachineLogs is not usable"
+          in fallback["observed"],
+          "an HKLM folder that is not there falls back to HKCU, and says so  "
+          "<-- pinned defect")
+    expanded = logs_of(logs_env(
+        reg={PRO_SETTINGS_USER: {"EventLogLocation": r"%LOGROOT%\Esri"}},
+        tree={r"F:\x\Esri": []}, envvars={"LOGROOT": r"F:\x"}))
+    check(r"F:\x\Esri\ArcGIS\Diagnostics" in expanded["observed"],
+          "variables in EventLogLocation are expanded")
+    older = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-4120~9f1c", 5000, 3, 0, False)]}))
+    check(older["status"] == "Info" and older["measured"] is True
+          and "while the Diagnostic Monitor is open and logging"
+          in older["impact"],
+          "a log written three days ago in a local folder is Info, and the "
+          "cost named applies only while the monitor is open and logging")
+    in_onedrive = logs_of(logs_env(
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
+        docs=r"C:\Users\editor\OneDrive\Documents",
+        tree={r"C:\Users\editor\OneDrive\Documents\ArcGIS\Diagnostics": [
+            ("ArcGISProLog-4120~9f1c", 5000, 3, 0, False)]}))
+    check(in_onedrive["status"] == "Warn"
+          and "OneDrive" in in_onedrive["result"],
+          "a log written three days ago in a OneDrive Documents folder warns")
+    on_share = logs_of(logs_env(
+        reg={PRO_SETTINGS_USER: {"EventLogLocation": r"\\fs\logs"}},
+        tree={r"\\fs\logs": [],
+              r"\\fs\logs\ArcGIS\Diagnostics": [
+                  ("ArcGISProLog-1~1", 100, 1, 0, False)]}))
+    check(on_share["status"] == "Warn" and "network share"
+          in on_share["result"] and "network" in on_share["impact"],
+          "a recent log on a share warns, and names the share")
+    big_old = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-9~9", 2 * 1024 ** 3, 40, 0, False)]}))
+    check(big_old["status"] == "Info" and "2.00 GB" in big_old["result"],
+          "a 2 GB log written forty days ago is Info for its size")
+    old_in_onedrive = logs_of(logs_env(
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
+        docs=r"C:\Users\editor\OneDrive\Documents",
+        tree={r"C:\Users\editor\OneDrive\Documents\ArcGIS\Diagnostics": [
+            ("ArcGISProLog-9~9", 5000, 40, 0, False)]}))
+    check(old_in_onedrive["status"] == "Pass"
+          and "none written" in old_in_onedrive["result"],
+          "a small old log in OneDrive passes: old files do not slow Pro")
+    many = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-%d~x" % n, 1000, 60, 0, False) for n in range(16)]
+        + [("notes.txt", 5, 1, 0, False)]}))
+    check(many["status"] == "Pass" and "16 log file(s)" in many["observed"],
+          "sixteen old logs pass, and a file that is not a log is not "
+          "counted")
+    edge = lambda age: logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-1~1", 10, age, 0, False)]}))["status"]
+    check(edge(6) == "Info" and edge(7) == "Pass",
+          "a log counts as recent for fewer than seven days, not seven")
+    off_env = logs_env(reg={PRO_SETTINGS_MACHINE: {"DisableDMShortcut": 1}},
+                       tree={local_logs: [
+                           ("ArcGISProLog-1~1", 10, 2, 0, False)]})
+    off = logs_of(off_env)
+    check(off["status"] == "Info" and "Help tab" in off["fix"]
+          and "Ctrl+Alt+M" not in _join([off["fix"], off["result"],
+                                         off["observed"], off["impact"]]),
+          "with DisableDMShortcut set the advice names the Help tab and never "
+          "the keyboard shortcut that does nothing  <-- pinned defect")
+    check("Ctrl+Alt+M" in older["fix"],
+          "and without it the advice names the shortcut")
+    check(logs_of(logs_env(reg={PRO_SETTINGS_MACHINE:
+                                {"DisableDMShortcut": 1}}))["status"] == "Info",
+          "the disabled shortcut alone is Info")
+    worst = logs_of(logs_env(
+        reg={PRO_SETTINGS_MACHINE: {"DisableDMShortcut": 1}},
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
+        docs=r"C:\Users\editor\OneDrive\Documents",
+        tree={r"C:\Users\editor\OneDrive\Documents\ArcGIS\Diagnostics": [
+            ("ArcGISProLog-1~1", 10, 2, 0, False)]}))
+    check(worst["status"] == "Warn" and "keyboard shortcut" in worst["result"]
+          and "OneDrive" in worst["result"] and "Help tab" in worst["fix"],
+          "the worst status wins and every fact is listed  "
+          "<-- pinned defect")
+    on_share_docs = logs_of(logs_env(
+        docs=r"\\fs\home\Documents", tree={r"\\fs\home\Documents": []}))
+    check(on_share_docs["status"] == "Info"
+          and on_share_docs["measured"] is False,
+          "a default log folder on a share that is not there is unmeasured, "
+          "not a pass: the share may simply not answer  <-- pinned defect")
+    no_docs = logs_of(FakeEnv(envvars={}, tree={}))
+    check(no_docs["status"] == "Info" and no_docs["measured"] is False,
+          "no Documents folder and no EventLogLocation is unmeasured")
+    cut = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-1~1", 10, 60, 0, False)]},
+        unreadable=[local_logs]))
+    check(cut["status"] == "Info" and cut["measured"] is False,
+          "a log folder the scan could not open is unmeasured, not clean  "
+          "<-- pinned defect")
+    check(diagnostic_monitor_advice(True) != diagnostic_monitor_advice(False)
+          and "Ctrl+Alt+M" not in diagnostic_monitor_advice(True),
+          "the advice differs when the shortcut is off")
+
+    def startup_env(machine=None, user=None, tree=None, folders=None,
+                    envvars=None, readable=True):
+        reg = {PRO_SETTINGS_MACHINE: machine or {},
+               PRO_SETTINGS_USER: {"Cache Path": r"D:\Cache"}
+               if user is None else user}
+        if folders is not None:
+            reg[PRO_CONFIG_FOLDERS_KEY] = folders
+        env = FakeEnv(reg=reg, tree=tree or {},
+                      envvars=envvars or {"USERNAME": "editor"})
+        if not readable:
+            env.registry_readable = lambda: False
+        return env
+
+    def startup_of(*args, **kw):
+        return make_check(**probe_startup(startup_env(*args, **kw), {}))
+
+    quiet = startup_of()
+    check(quiet["status"] == "Pass" and "No start-up paths" in quiet["result"],
+          "nothing set passes")
+    share_admin = startup_of(machine={"AdminSettingsPath": r"\\fs01\proadmin"})
+    check(share_admin["status"] == "Warn"
+          and "slow or unreachable share" in share_admin["result"]
+          and "<missing>" in share_admin["observed"],
+          "a start-up folder on a share that is not reachable warns, with the "
+          "condition and not a verdict on shares")
+    reachable_share = startup_of(
+        machine={"AdminSettingsPath": r"\\fs01\proadmin"},
+        tree={r"\\fs01\proadmin": [("Pro.settingsConfig", 900, 1, 0, False)]})
+    check(reachable_share["status"] == "Warn"
+          and "on a network share" in reachable_share["result"],
+          "and a start-up folder on a share that answers still warns, as it "
+          "is read at every start")
+    check(startup_of(machine={"ConfigurationFolder": r"D:\gone"})["status"]
+          == "Warn", "a configuration folder that is not there warns")
+    check(startup_of(machine={"ConfigurationFolder": r"D:\here"},
+                     tree={r"D:\here": []})["status"] == "Pass",
+          "and one that is local and present passes")
+    no_file = startup_of(machine={"AdminSettingsPath": r"D:\admin"},
+                         tree={r"D:\admin": []})
+    check(no_file["status"] == "Info"
+          and "Pro.settingsConfig is not in D:\\admin" in no_file["observed"],
+          "an admin folder with no Pro.settingsConfig in it is Info")
+    check(startup_of(machine={"AdminSettingsPath": r"D:\admin"},
+                     tree={r"D:\admin": [("Pro.settingsConfig", 9, 1, 0,
+                                          False)]})["status"] == "Pass",
+          "and with the file in it, passes")
+    in_cloud = startup_of(
+        machine={"ConfigurationFolder": r"C:\Users\editor\OneDrive\cfg"},
+        tree={r"C:\Users\editor\OneDrive\cfg": []},
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"})
+    check(in_cloud["status"] == "Warn" and "OneDrive" in in_cloud["result"],
+          "a configuration folder inside OneDrive warns")
+    unset = startup_of(machine={"AdminSettingsPath": r"%NOPE%\admin"})
+    check(unset["status"] == "Info" and "not tested" in unset["observed"],
+          "a path with an unset variable is untested, not reported missing  "
+          "<-- pinned defect")
+    expanded_admin = startup_of(
+        machine={"AdminSettingsPath": r"D:\%USERNAME%\admin"},
+        tree={r"D:\editor\admin": []})
+    check(r"D:\editor\admin" in expanded_admin["observed"],
+          "variables in AdminSettingsPath are expanded")
+    name_form = startup_of(folders={r"\\fs\cfg": ""})
+    data_form = startup_of(folders={"cfg1": r"D:\cfg-gone"})
+    check(name_form["status"] == "Warn" and data_form["status"] == "Warn"
+          and r"\\fs\cfg" in name_form["observed"]
+          and r"D:\cfg-gone" in data_form["observed"],
+          "a Configuration Folders path is read from the value name or the "
+          "data")
+    named = startup_of(machine={"ConfigurationName": "Pro Team"})
+    check(named["status"] == "Pass"
+          and "ConfigurationName = Pro Team" in named["observed"],
+          "a configuration name is shown and never tested as a path")
+    odd = startup_of(user={"MaxMemoryUsage": 8192, "RenderingEngine": "DX12"})
+    odd_text = _join([odd["result"], odd["observed"], odd["detail"],
+                      odd["fix"], odd["impact"]]).lower()
+    check(odd["status"] == "Info" and "maxmemoryusage" in odd_text
+          and "renderingengine" in odd_text
+          and "does not say Pro reads" in odd["result"],
+          "values Esri does not list are Info, and say Esri does not document "
+          "them")
+    check(not [w for w in ("improve", "tweak", "unsupported", "speed")
+               if w in odd_text],
+          "and never say they improve, tweak or are unsupported")
+    listed = startup_of(
+        machine={"BlockAddins": 1, "UsePublicConfigurationFolders": 1,
+                 "DisableDMShortcut": 0},
+        user={"Cache Path": r"D:\c", "AddinFolders": "x", "PythonCondaEnv": "p",
+              "EventLogLocation": r"D:\l"})
+    check(listed["status"] == "Pass",
+          "documented and housekeeping names are not listed, whatever their "
+          "case, and Cache Path is one of them")
+    hkcu_admin = startup_of(user={"AdminSettingsPath": r"\\fs01\proadmin",
+                                  "AdminAddInLock": 1})
+    check(hkcu_admin["status"] == "Info"
+          and "HKCU AdminSettingsPath" in hkcu_admin["result"]
+          and "start-up path (" not in hkcu_admin["observed"],
+          "an HKCU copy of a value Esri documents under HKLM is Info, never a "
+          "start-up path  <-- pinned defect")
+    flood = startup_of(user=dict([("Extra%02d" % n, n) for n in range(30)]))
+    check("and 15 more" in flood["result"] and flood["result"].count("Extra") == 15
+          and flood["detail"].count("Extra") == 30,
+          "thirty unlisted values show fifteen names, and the detail has them "
+          "all")
+    long_value = startup_of(user={"Blob": "x" * 500})
+    check("x" * 100 not in long_value["detail"]
+          and "HKCU Blob" in long_value["detail"],
+          "a long unlisted value is cut in the detail")
+    empty = startup_of(user={})
+    check(empty["status"] == "Info" and empty["measured"] is False,
+          "Settings keys with no values at all are unmeasured, not a pass: "
+          "an absent key and an unreadable one look the same  "
+          "<-- pinned defect")
+    check(startup_of(readable=False)["measured"] is False,
+          "an unreadable registry is unmeasured")
+
+    def perf_env(admin_text=None, folder=r"D:\admin"):
+        tree = {}
+        text = {}
+        reg = {}
+        if folder:
+            reg[PRO_SETTINGS_MACHINE] = {"AdminSettingsPath": folder}
+        if admin_text is not None:
+            tree[folder] = [("Pro.settingsConfig", 9, 1, 0, False)]
+            text[folder + r"\Pro.settingsConfig"] = admin_text
+        return FakeEnv(reg=reg, tree=tree, text=text,
+                       envvars={"USERNAME": "editor"})
+
+    def user_xml_of(**values):
+        body = "".join(['<setting name="%s" serializeAs="String"><value>%s'
+                        '</value></setting>' % (k, v)
+                        for k, v in sorted(values.items())])
+        return ("<configuration><userSettings><ArcGIS.Desktop.Settings>%s"
+                "</ArcGIS.Desktop.Settings></userSettings></configuration>"
+                % body)
+
+    all_good = dict(EnableServerSideProcessingByDefault="True",
+                    ManageFeatureCaching="True", PermitMapTips="False",
+                    DisplayTheseScalesWhenZooming="True",
+                    DisableAutoRefresh="True", TransitionTime="0.0",
+                    EnablePanningGestures="False")
+
+    def perf_of(env=None, remote=True, stored=None, **kw):
+        env = env or perf_env()
+        path = r"C:\Users\editor\user.config"
+        settings = parse_user_config(user_xml_of(**(stored or {"Other": 1})))
+        facts = {"user_config": path, "settings": settings,
+                 "sde_files": kw.pop("sde_files", [])}
+        opts = {"sde_server": "db" if remote else None, "portal": None}
+        opts.update(kw)
+        return make_check(**probe_perf_settings(env, facts, opts))
+
+    skipped = perf_of(remote=False)
+    check(skipped["status"] == "Skipped" and skipped["measured"] is False,
+          "with no remote data the settings are not judged")
+    check(perf_of(remote=False, portal="gis.example.org")["status"] == "Info",
+          "a portal counts as remote data")
+    check(perf_of(remote=False, sde_files=[
+        (r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro\Favorites\p.sde",
+         "LOCAL")])["status"] == "Info",
+          "and so does a connection file the user keeps")
+    check(perf_of(remote=False, sde_files=[
+        (r"C:\Users\editor\AppData\Local\ESRI\Index\Connections\c.sde",
+         "LOCAL")])["status"] == "Skipped",
+          "but a copy under Pro's search index does not: Pro made it, the "
+          "user did not  <-- pinned defect")
+    tip = perf_of(stored=dict(all_good, PermitMapTips="True"))
+    check(tip["status"] == "Info" and "PermitMapTips" in tip["result"]
+          and "PermitMapTips = True (user.config), recommended false"
+          in tip["observed"],
+          "a stored value off Esri's recommendation is Info, with its source")
+    check(perf_of(stored=all_good)["status"] == "Pass",
+          "all seven stored at the recommended values pass, whatever the case "
+          "and the number format")
+    absent = perf_of()
+    check(absent["status"] == "Info"
+          and "4 of Esri's 7" in absent["result"]
+          and "at Esri's default" in absent["result"]
+          and "EnableServerSideProcessingByDefault = false (Esri default, not "
+          "stored), recommended true" in absent["observed"]
+          and "PermitMapTips" not in absent["result"],
+          "settings that are not stored are read at Esri's default, and the "
+          "four defaults below the recommendation are listed  "
+          "<-- pinned defect")
+    check("misconfigured" not in _join([absent["result"], absent["observed"],
+                                       absent["fix"]]).lower(),
+          "and never called misconfigured")
+    locked_admin = perf_of(
+        env=perf_env(admin_text=settings_xml),
+        stored=dict(all_good, ManageFeatureCaching="False"))
+    check(locked_admin["status"] == "Pass"
+          and "ManageFeatureCaching = true (admin Pro.settingsConfig, locked)"
+          in locked_admin["observed"],
+          "a locked admin value overrides what user.config stores")
+    unlocked_admin = perf_of(
+        env=perf_env(admin_text=settings_xml),
+        stored=dict(all_good, PermitMapTips="True"))
+    check(unlocked_admin["status"] == "Info"
+          and "PermitMapTips = True (user.config)" in unlocked_admin["observed"],
+          "an unlocked admin value does not mask a different user value  "
+          "<-- pinned defect")
+    admin_default = perf_of(env=perf_env(admin_text=(
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<Navigation><EnablePanningGestures isLocked="false">false'
+        '</EnablePanningGestures></Navigation></ArcGISProSettings>')))
+    check("EnablePanningGestures = false (admin Pro.settingsConfig, unlocked "
+          "default for new installs)" in admin_default["observed"]
+          and "EnablePanningGestures" not in admin_default["result"],
+          "an unlocked admin value stands in for the default when the user "
+          "stores nothing")
+    broken_admin = perf_of(env=perf_env(admin_text="<not xml"),
+                           stored=all_good)
+    check(broken_admin["status"] == "Info"
+          and "could not be read" in broken_admin["result"],
+          "a malformed admin file is never a pass, even when user.config "
+          "matches: a locked value in it could differ  "
+          "<-- pinned defect")
+    broken_part = perf_of(env=perf_env(admin_text="<not xml"),
+                          stored={"PermitMapTips": "True"})
+    check("PermitMapTips" in broken_part["result"]
+          and "not stored; the admin settings file is unreadable"
+          in broken_part["observed"]
+          and "6 could not be judged" in broken_part["result"],
+          "and the settings user.config does not store are named as not "
+          "judged, while a stored one still counts")
+    padded = settings_xml.replace(
+        "<!-- a comment -->",
+        "<!--" + "x" * (SETTINGS_CONFIG_MAX_BYTES + 10) + "-->")
+    check(parse_settings_config(padded)[1] is False
+          and perf_of(env=perf_env(admin_text=settings_xml),
+                      stored=all_good)["status"] == "Pass"
+          and perf_of(env=perf_env(admin_text=padded),
+                      stored=all_good)["status"] == "Info",
+          "an admin file longer than the read cap is unreadable, not "
+          "half-parsed, though the same file under the cap is read  "
+          "<-- pinned defect")
+    favorite_env = fake_healthy()
+    favorites_dir = r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro\Favorites"
+    favorite_env._tree[_norm(favorites_dir)] = (
+        favorites_dir, [("prod.sde", 900, 40, 0, False)])
+    check(by_id(run(favorite_env, opts_with())["checks"], "PF-50")["status"]
+          == "Info" and by_id(run(fake_healthy(), opts_with())["checks"],
+                              "PF-50")["status"] == "Skipped",
+          "in a whole run a connection file in the favorites folder opens the "
+          "remote-data gate, and with none it stays shut  <-- pinned defect")
+    locked_file = perf_env(admin_text="x")
+    del locked_file._text[_norm(r"D:\admin\Pro.settingsConfig")]
+    check(perf_of(env=locked_file, stored=all_good)["status"] == "Info",
+          "an admin file that is there but cannot be opened is unreadable, "
+          "never a pass")
+    absent_file = perf_of(env=perf_env(folder=r"D:\nothing"), stored=all_good)
+    check(absent_file["status"] == "Pass"
+          and r"D:\nothing\Pro.settingsConfig (not found)"
+          in absent_file["observed"],
+          "an admin folder with no file in it adds no values and says so")
+    unexpanded = perf_of(env=perf_env(folder=r"%NOPE%\admin"), stored=all_good)
+    check(unexpanded["status"] == "Info",
+          "an admin path with an unset variable cannot be read, so it is "
+          "never a pass")
+    no_config = make_check(**probe_perf_settings(
+        perf_env(), {"settings": {}}, {"sde_server": "db"}))
+    check(no_config["status"] == "Info" and no_config["measured"] is False,
+          "with no user.config the stored settings are unmeasured")
+    check(make_check(**probe_perf_settings(
+        perf_env(), {"user_config": "x", "settings": {}},
+        {"sde_server": "db"}))["measured"] is False,
+          "and so is one that parsed to nothing")
+    check(_setting_matches("0.0", "0") and _setting_matches("TRUE", "true")
+          and not _setting_matches("yes", "true")
+          and not _setting_matches("", "0"),
+          "values compare as numbers or as lowercase text, and nothing else "
+          "matches")
     check("Nothing needs fixing" in healthy_html,
           "a healthy run says nothing needs fixing")
     check("Almost nothing could be checked"

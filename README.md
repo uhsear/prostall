@@ -337,7 +337,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-five checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -365,7 +365,7 @@ silent edit loss outranks every performance finding.
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
 | PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
-| PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`, which takes precedence. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
+| PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
 | PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. |
 | PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (software and virtual display adapters are not counted), because the setting then changes nothing. |
@@ -381,6 +381,9 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. |
+| PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. |
+| PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -402,6 +405,27 @@ recovery lead for the lost work into the performance section and out of the act-
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
+- **PF-48, Diagnostic Monitor logs.** It sees that logs exist, how recent they are and where they
+  sit. It cannot see a debug level left on: Esri's two pages disagree on whether that persists,
+  and where Pro stores it is unconfirmed. Old log files are never called a slowdown. Esri names a
+  minor cost only while the monitor is open and logging. An `EventLogLocation` whose folder is
+  not there falls back to the next location, as Esri describes. A default folder on a share that
+  does not answer is `Info`, not a pass.
+- **PF-49, start-up paths.** Esri documents these values under HKLM, so an HKCU copy is listed as
+  not documented and is not tested as a path. A path with an unset `%VARIABLE%` is `Info`, because
+  this tool cannot test it. A share is not called wrong: Esri's own example is a UNC path, so the
+  warning says a slow or unreachable share delays start. The values Esri does not list are named
+  and never described as settings that change anything: Esri does not say Pro reads them, and
+  several look written by Pro itself. Empty Settings keys are `Info`, since an absent key and an
+  unreadable one read the same.
+- **PF-50, recommended settings.** The table is Esri's; the sample Pro ships contradicts it on
+  `EnableServerSideProcessingByDefault` and is not used. A setting that is not stored is read at
+  Esri's default, and four of the seven defaults are below the recommendation, so a profile that
+  stores none of them is `Info`, worded "at Esri's default". A locked admin value beats
+  `user.config`, and an unlocked one never masks a different user value. An admin file that cannot
+  be read, or is longer than 1 MB, is `Info`, never `Pass`. Copies under Pro's search index do
+  not count as remote-data use. The `user.config` names and their True/False spelling are
+  unconfirmed against a profile that changed them.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
