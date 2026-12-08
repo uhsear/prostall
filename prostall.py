@@ -31824,6 +31824,13 @@ def _self_test_body():
               "the README keeps the comparison with other tools under its own "
               "heading, not inside the verified-on-Pro section  "
               "<-- pinned defect")
+        # The word "four" is TCP_MAX_ADDRESSES: change both together.
+        check(TCP_MAX_ADDRESSES == 4
+              and readme.count("first four addresses") >= 3
+              and "second name lookup for each host" not in readme,
+              "the README bounds a TCP connect at four times --timeout in the "
+              "intro, the --timeout row and the DL-10 row, and says PF-57 "
+              "looks up only the portal host again  <-- pinned defect")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)

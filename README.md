@@ -356,11 +356,13 @@ configuration folder).
 python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Temp\properf
 ```
 
-That adds two TCP connects, each bounded by `--timeout`, and a name lookup for the database server
-(PF-32), which `--timeout` does not bound. `--portal` adds more requests: one HTTPS `HEAD /` to the
-portal (PF-41), a TLS handshake with it and a TCP connect to each of up to 6 revocation and issuer
-hosts its certificate names (PF-40), a fetch of the PAC script if Windows has one (PF-35), and a
-second name lookup for each host (PF-57). The revocation hosts and the PAC host are named by the
+That adds two TCP connects and a name lookup for the database server (PF-32), which `--timeout`
+does not bound. `--portal` adds more requests: one HTTPS `HEAD /` to the portal (PF-41), a TLS
+handshake with it and a TCP connect to each of up to 6 revocation and issuer hosts its certificate
+names (PF-40), a fetch of the PAC script if Windows has one (PF-35), and one name lookup for the
+portal host (PF-57). PF-57 reuses the PF-32 lookup for the database server. Each TCP connect tries
+only the first four addresses its name resolves to, and each of them gets the whole `--timeout`,
+so one connect can take up to four times `--timeout`. The revocation hosts and the PAC host are named by the
 certificate and by Windows, not by you. It also writes the report as text, JSON and HTML, and
 opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 
@@ -377,7 +379,7 @@ opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 | `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. Give the host name only. A URL, a path, a space, `host,port`, `host:port` or `host\instance` is refused with exit 64. |
 | `--sde-port PORT` | `1433` | Port for that probe. A named SQL Server instance listens on its own port, and Oracle or PostgreSQL do not use 1433, so give the port the server really uses. Otherwise DL-10 reports a closed port as a problem. |
 | `--portal HOST` | none | TCP-probe this portal host on 443 (PF-19), and let PF-41 send it one HTTPS `HEAD /` to read its `Date` header. With it, PF-40 also makes a TLS handshake with the portal and a TCP connect to each revocation host it names, and PF-35 fetches a PAC script if Windows has one. Without it none of these is made. Refused like `--sde-server`. |
-| `--timeout MS` | `4000` | Bound on each network probe. |
+| `--timeout MS` | `4000` | Bound on each network probe. A TCP connect gives the whole bound to each of the first four addresses its name resolves to and tries no later address, so one connect can take up to four times this value. |
 | `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
 
 Every parser error is exit 64, including a refused abbreviation such as `--ap`. No abbreviation is
@@ -432,7 +434,7 @@ silent edit loss outranks every performance finding.
 | DL-07 | Dehydrated Files-On-Demand placeholders in `Documents\ArcGIS\Projects` and in the folder of each recent OneDrive project DL-05 found, read from the recall attribute bits. Each walk goes two folder levels down, plus the component files inside each `.gdb`, and the result names every folder scanned. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit, or a project folder that cannot be opened, is `Info`, never `Pass`. It also warns when a Storage Sense policy can turn a OneDrive project on the system drive online-only later. |
 | DL-08 | The Offline Files cache, read from the policy value and from the Windows cache state (`Win32_OfflineFilesCache`: enabled, running). Neither readable is Info, never a pass. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. Dumps that other Esri processes write under `ESRI\ArcGISPro` are listed by prefix and never counted as Pro crashes. |
-| DL-10 | A bounded TCP connect to the geodatabase host, with its latency. Only the connect is graded: the name lookup is reported beside it and judged by PF-32. Each address the name resolves to gets the whole `--timeout`. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. The port is `--sde-port`, 1433 by default. A named SQL Server instance and a database that is not SQL Server listen elsewhere, so a closed port there is not a fault: give their real port. |
+| DL-10 | A bounded TCP connect to the geodatabase host, with its latency. Only the connect is graded: the name lookup is reported beside it and judged by PF-32. Only the first four addresses the name resolves to are tried, and each gets the whole `--timeout`, so the connect can take up to four times `--timeout`. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. The port is `--sde-port`, 1433 by default. A named SQL Server instance and a database that is not SQL Server listen elsewhere, so a closed port there is not a fault: give their real port. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. Pro in another logon session counts only when that session belongs to this account, because it shares this account's cache. Another user's Pro, or one whose account cannot be read, is a line under `Pass`. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs (including .NET Runtime 1026 for Pro), dirty shutdowns, display driver resets (Display 4101), low virtual memory events (Resource-Exhaustion-Detector 2004), disk and file system errors (disk 7, 51 and 153, Ntfs 55 and 98, storage driver 129), and SMB client connectivity warnings. SMB events alone are `Info`; any of the others makes it `Warn`. The SMB log is read only by an elevated run; an unelevated run says so and decides from the Application and System logs. |
