@@ -336,7 +336,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-five checks. The fifteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -348,13 +348,15 @@ silent edit loss outranks every performance finding.
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
-| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits, including the component files inside each `.gdb`. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit is `Info`, never `Pass`. |
+| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits, including the component files inside each `.gdb`. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit is `Info`, never `Pass`. It also warns when a Storage Sense policy can turn a OneDrive project on the system drive online-only later. |
 | DL-08 | The Offline Files cache, read from the policy value and from the Windows cache state (`Win32_OfflineFilesCache`: enabled, running). Neither readable is Info, never a pass. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. Dumps that other Esri processes write under `ESRI\ArcGISPro` are listed by prefix and never counted as Pro crashes. |
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. |
+| DL-15 | OneDrive conflict copies: files in a OneDrive project folder, or inside its `.gdb` folders, named `<name>-<this computer>` (with an optional `-<number>`). Only this computer's name can be matched. |
+| DL-16 | Whether a OneDrive project is in a setup Esri supports: Pro 3.8 or later, a work or school account, and protected access turned on (`OptInOneDrive` in `Pro.settingsConfig`). |
 | PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. |
 
 **Performance**
@@ -380,6 +382,7 @@ silent edit loss outranks every performance finding.
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-56 | The length of each recent project's path, of the `.gdb` folders beside it, and of the files directly inside each `.gdb`, against this tool's 200-character margin and the 259-character file limit. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -442,6 +445,31 @@ recovery lead for the lost work into the performance section and out of the act-
   A `tasklist` that fails is `Info`, never an empty list that reads as a closed Pro. Only Pro in the
   running session counts, so another editor's Pro on a terminal server does not block this one. The
   rows are read as CSV by column, so a localized Windows does not change the answer.
+
+- **DL-15, conflict copies.** Only file names are read. No file is opened, so no placeholder is
+  downloaded. Each project folder and each folder directly under it is listed one level deep, and
+  every `.gdb` is listed on its own, so a geodatabase's hundreds of files do not use up the
+  project folder's budget. A listing that reaches its limit, or a folder that cannot be read, is
+  `Info`, never `Pass`. Esri's own `_aprx.status` and `cloudStatus` files do not match. The exact
+  suffix OneDrive writes for a long or localized computer name is not confirmed. A junction or
+  symbolic link is read from the link itself, not its target, and is not followed.
+- **DL-16, OneDrive support.** The account type comes from the `Personal` and `Business<N>`
+  subkeys under `HKCU\Software\Microsoft\OneDrive\Accounts`. Protected access is an administrator
+  setting, so for a work or school account a missing `OptInOneDrive`, or no `AdminSettingsPath`,
+  is read as off and warns. A project under no account folder has an unknown account type, which
+  is `Info` unless `OptInOneDrive` is explicitly false.
+  `AdminSettingsPath` names a folder, and the file in it is parsed without resolving external
+  entities. A settings file that is missing or malformed is `Info`. A run under the wrong account
+  (DL-00) is `Info`, because the OneDrive account list belongs to the other user.
+- **DL-07, Storage Sense.** The warning needs three things: a OneDrive project on the system
+  drive, a policy that does not switch Storage Sense off, and a dehydration threshold above zero.
+  The numeric values Windows keeps under `StoragePolicy` for this user are printed as raw facts
+  and never graded, because Microsoft does not document most of them.
+- **PF-56, path length.** Folders are listed through the `\\?\` prefix, because a plain listing
+  cannot see the paths over 259 characters this check looks for. `LongPathsEnabled` is shown and
+  does not change the verdict: Esri recommends staying under 260 characters even with it on. A
+  `.gdb` that is a junction or symbolic link is not followed.
+  Error 001409 concerns a tool's output path, so the 200-character margin leaves room for it.
 
 Three checks were deleted rather than rewritten. Two read a geodatabase the workstation cannot see,
 and the third read an attribute rule definition that lives on the server. All three printed
