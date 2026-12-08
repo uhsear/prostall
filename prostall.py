@@ -692,7 +692,7 @@ def decide_backup(config_path, settings, home_class):
         status = "Warn"
     if status == "Warn":
         result = ("Pro backs up the project every %d minutes to a folder "
-                  "that is not on this computer, which causes a short "
+                  "on a network drive or in OneDrive, which causes a short "
                   "freeze each time." % minutes)
         fix = ("In Pro, open Project > Options > General > \"Create "
                "backups of project\". Set the interval to 15 minutes or "
@@ -2584,7 +2584,8 @@ def decide_aprx(pro_state, projects, omitted=0):
         steps.append("In each layer listed under PF-22, open Properties and "
                      "clear the refresh interval.")
     if remote_gdb:
-        found.append("the default geodatabase is not on this computer")
+        found.append("the default geodatabase is on a network drive or in "
+                     "OneDrive")
         steps.append("Point the project's default geodatabase at a folder on "
                      "this computer.")
     if found:
@@ -3562,6 +3563,9 @@ def probe_disk(env, facts):
         root = path_root(path)
         if root and (root + "\\") not in roots:
             roots.append(root + "\\")
+    cache_root = path_root(facts.get("cache_path"))
+    if cache_root[1:] == ":" and (cache_root + "\\") not in roots:
+        roots.append(cache_root + "\\")
     volumes = []
     for root in roots:
         usage = env.disk(root)
@@ -6139,6 +6143,12 @@ def self_test():
                         "ONEDRIVE")["status"] == "Warn",
           "a three-minute backup onto synced storage is the stall the editor "
           "calls a refresh")
+    check("on this computer" not in decide_backup(
+        "c", {"CreateProjectBackups": "True",
+              "CreateProjectBackupsIntervalMinutes": "3"},
+        "ONEDRIVE")["result"],
+          "and it does not call a OneDrive folder a place that is not on "
+          "this computer  <-- pinned defect")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
                         "LOCAL")["status"] == "Info",
@@ -6767,6 +6777,11 @@ def self_test():
           ["status"] == "Warn", "a refresh timer warns")
     check(decide_aprx("closed", [project(gdb=("g", r"\\s\g", "NETWORK"))])
           ["status"] == "Warn", "a default geodatabase on a share warns")
+    check("on this computer" not in decide_aprx(
+        "closed", [project(gdb=("g", "D:/OneDrive/g.gdb", "ONEDRIVE"))])
+          ["result"],
+          "a default geodatabase in OneDrive is named as such, not as absent "
+          "from this computer  <-- pinned defect")
     capped_aprx = decide_aprx("closed", [project(truncated=True)])
     check(capped_aprx["status"] == "Info",
           "a project only partly read is Info, never Pass: the timer could be "
@@ -6976,6 +6991,16 @@ def self_test():
           by_id(other_run["checks"], "PF-13")["observed"].replace("D:\\ ", "D: "),
           "the volume holding the projects is measured as well as the system "
           "volume, because that is the one the caches and the scratch fill")
+
+    cache_drive = fake_healthy()
+    cache_drive._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "Cache Path"] = r"D:\ArcGISProCache"
+    cache_drive._disks[_norm("d:\\")] = (200 * 1024 ** 3, 100 * 1024 ** 3)
+    cache_run = run(cache_drive, opts_with())
+    check("D: 100.00 GB free" in
+          by_id(cache_run["checks"], "PF-13")["observed"].replace("D:\\ ", "D: "),
+          "the volume holding the Pro cache is measured too, not only the "
+          "system volume  <-- pinned defect")
 
     check(fix_cache_aside(fake_sick(), [], {}) is None,
           "a fix whose target has gone since the check ran does nothing rather "
@@ -8209,7 +8234,7 @@ def self_test():
             return b"{}", b""
 
     real_popen = subprocess.Popen
-    real_psmodulepath = os.environ.get("PSModulePath")
+    saved_environ = dict(os.environ)
     os.environ["PSModulePath"] = "C:\\PowerShell7\\Modules"
     subprocess.Popen = FakeProcess
     try:
@@ -8219,10 +8244,8 @@ def self_test():
         spy.events("System", "*", 1)
     finally:
         subprocess.Popen = real_popen
-        if real_psmodulepath is None:
-            del os.environ["PSModulePath"]
-        else:
-            os.environ["PSModulePath"] = real_psmodulepath
+        os.environ.clear()
+        os.environ.update(saved_environ)
     passed_env = captured[0][1] or {}
     check(captured[0][0] == spy.powershell and passed_env
           and not [k for k in passed_env if k.upper() == "PSMODULEPATH"],
@@ -8256,26 +8279,30 @@ def self_test():
     mode_env.language_mode()
     check(len(modes) == 1 and "LanguageMode" in modes[0],
           "it is read once per run, by its own script")
-    if os.name == "nt":
-        class ConstrainedEnv(Env):
-            """Windows PowerShell that starts in Constrained Language Mode."""
+    class ConstrainedEnv(Env):
+        """Windows PowerShell that starts in Constrained Language Mode."""
 
-            def _run(self, argv, timeout=120, env=None):
-                lock = "$ExecutionContext.SessionState.LanguageMode = " \
-                       "'ConstrainedLanguage'; "
-                return Env._run(self, argv[:-1] + [lock + argv[-1]], timeout,
-                                env)
+        def _run(self, argv, timeout=120, env=None):
+            lock = "$ExecutionContext.SessionState.LanguageMode = "                    "'ConstrainedLanguage'; "
+            return Env._run(self, argv[:-1] + [lock + argv[-1]], timeout, env)
 
-        constrained = ConstrainedEnv()
-        check(constrained._powershell_json(
-            "ConvertTo-Json -Compress -InputObject @{a = 1}") == ({"a": 1},
-                                                                  None),
-              "a PowerShell that starts in Constrained Language Mode still "
-              "answers: the output-encoding switch no longer ends the "
-              "script  <-- pinned defect")
-        check(constrained.language_mode() == "ConstrainedLanguage"
-              and isinstance(winenv.language_mode(), str),
-              "and each PowerShell reports its own language mode")
+    # Real PowerShell runs on Windows only. Elsewhere the same two checks
+    # assert that nothing is run and nothing is guessed, so every platform
+    # counts the same assertions.
+    constrained = ConstrainedEnv()
+    on_windows = (os.name == "nt")
+    check(constrained._powershell_json(
+        "ConvertTo-Json -Compress -InputObject @{a = 1}")
+          == (({"a": 1}, None) if on_windows
+              else (None, "PowerShell is read on Windows only")),
+          "a PowerShell that starts in Constrained Language Mode still "
+          "answers: the output-encoding switch no longer ends the "
+          "script  <-- pinned defect (Windows); elsewhere it is not run")
+    check(constrained.language_mode()
+          == ("ConstrainedLanguage" if on_windows else None)
+          and isinstance(winenv.language_mode(), str) == on_windows,
+          "and each PowerShell reports its own language mode, or none "
+          "where PowerShell is not read")
 
     lines, code = summarize(3, ["it broke"])
     check(code == 1 and lines == ["4 assertions, 1 failed",
