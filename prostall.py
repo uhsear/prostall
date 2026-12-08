@@ -32,7 +32,8 @@ opens the project, and PF-03 times one listing of it.
 
 Exit codes: 0 nothing to act on, 1 performance findings only, 2 at least one
 finding bearing on lost edits, 3 no finding but nothing was determined either,
-64 usage error or a report that could not be written.
+64 usage error, an unsupported Python, or a report that could not be written,
+70 prostall itself stopped on an unexpected error and produced no result.
 """
 
 from __future__ import print_function
@@ -4904,6 +4905,7 @@ def run(env, opts):
         "counts": dict(counts(checks)),
         "act_first": [c["id"] for c in act_first(checks)],
         "fixable": [c["id"] for c in fixable(checks)],
+        "apply_requested": bool(opts.get("apply", False)),
         "applied": applied,
         "notes": notes,
     }
@@ -4959,16 +4961,46 @@ def next_steps(document):
     return [(n + 1, c) for n, c in enumerate(ordered)]
 
 
+def _parse_note(note):
+    """(kind, fix id, rest) for a fix note such as "refused [AP-01] ...", or
+    None for a line that is not one."""
+    match = re.match(r"(\w+(?: \w+)?) \[([\w-]+)\] ?(.*)$", note)
+    return match.groups() if match else None
+
+
+def offered_fixes(document):
+    """The checks still worth offering "run again with --apply" for.
+
+    A fix the gate turned away (skip) is dropped: --apply would only refuse it
+    again, and the report says why. After an --apply run a fix that was
+    applied, failed or was held back is dropped too, because the report has
+    just said what happened to it. document["fixable"] is left alone, since
+    the finding is real whatever became of its fix.
+    """
+    targets = dict([(f[0], f[1]) for f in FIXES])
+    ran = bool(document.get("apply_requested"))
+    spent = set()
+    for note in document["notes"]:
+        parts = _parse_note(note)
+        if parts and (parts[0] == "skip"
+                      or (ran and parts[0] in ("refused", "failed"))):
+            spent.add(targets.get(parts[1]))
+    if ran:
+        spent.update([targets.get(r["id"]) for r in document["applied"]])
+    return [cid for cid in document["fixable"] if cid not in spent]
+
+
 def _fix_notes(document):
     """(fix id, plain sentence) for each fix that was held back or failed."""
     out = []
     titles = dict([(f[0], (f[4].__doc__ or "").strip().splitlines()[0])
                    for f in FIXES])
+    targets = dict([(f[0], f[1]) for f in FIXES])
     for note in document["notes"]:
-        match = re.match(r"(\w+(?: \w+)?) \[([\w-]+)\] ?(.*)$", note)
-        if not match:
+        parts = _parse_note(note)
+        if not parts:
             continue
-        kind, fid, rest = match.groups()
+        kind, fid, rest = parts
         what = titles.get(fid, fid).rstrip(".")
         if kind == "refused":
             bid = rest.split(":")[0]
@@ -4979,6 +5011,11 @@ def _fix_notes(document):
             out.append((fid, "%s: tried and failed (%s)." % (what, rest)))
         elif kind == "off":
             out.append((fid, "%s: turned off in FIXES_ENABLED." % what))
+        elif kind == "skip" and targets.get(fid) in document["fixable"]:
+            # Only for a finding the fix was meant for: a skip on a healthy
+            # check is the gate working, not something the reader must act on.
+            out.append((fid, "%s: not done. %s." % (what, rest[:1].upper()
+                                                    + rest[1:].rstrip("."))))
     return out
 
 
@@ -5035,12 +5072,13 @@ def render(document, verbose=False):
                                "  ", "      "))
             lines.extend(_wrap(check["fix"], "      "))
 
-    if document["fixable"]:
+    offered = offered_fixes(document)
+    if offered:
         lines.append("")
         lines.extend(_wrap("prostall can make %d of these changes for you. "
                            "Close ArcGIS Pro, then run prostall again with "
-                           "--apply:" % len(document["fixable"]), ""))
-        for cid in document["fixable"]:
+                           "--apply:" % len(offered), ""))
+        for cid in offered:
             check = by_id(document["checks"], cid)
             lines.extend(_wrap("- %s [%s]" % (check["title"], cid),
                                "  ", "    "))
@@ -5110,29 +5148,67 @@ def render_check(check, verbose=False, step=None):
     return lines
 
 
+def reason_of(exc):
+    """The operating system's own words for a failed write, without the path
+    that the caller prints beside it."""
+    return getattr(exc, "strerror", None) or str(exc)
+
+
+def report_base(directory):
+    """A file name stem no earlier report in this folder uses.
+
+    The host and the process id keep two workstations writing to one share, or
+    two runs in the same second, from overwriting each other.
+    """
+    host = re.sub(r"[^A-Za-z0-9._-]", "_", socket.gethostname())[:30] or "host"
+    base = "prostall_%s_%s_%d" % (
+        host, time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time())),
+        os.getpid())
+    stem, number = base, 1
+    while [e for e in (".txt", ".json", ".html")
+           if os.path.exists(os.path.join(directory, stem + e))]:
+        number += 1
+        stem = "%s_%d" % (base, number)
+    return stem
+
+
+def _write_new(path, data):
+    """Write bytes to a file that must not exist yet."""
+    handle = open(path, "xb")
+    try:
+        handle.write(data)
+    finally:
+        handle.close()
+
+
 def write_report(document, directory, verbose=False):
-    """Write the text, JSON and HTML reports. Returns the three paths."""
-    if not os.path.isdir(directory):
-        os.makedirs(directory)
-    base = "prostall_%s" % time.strftime("%Y%m%d_%H%M%S",
-                                         time.gmtime(time.time()))
-    text_path = os.path.join(directory, base + ".txt")
-    json_path = os.path.join(directory, base + ".json")
-    html_path = os.path.join(directory, base + ".html")
-    handle = open(text_path, "wb")
+    """Write the text, JSON and HTML reports, trying every one.
+
+    Returns (written, failed): the paths that were written, and a (path,
+    reason) pair for each that was not. A folder or a file that cannot be
+    written costs only itself, so the caller can still name what is on disk.
+    """
     try:
-        handle.write(("\n".join(render(document, verbose)) + "\n")
-                     .encode("utf-8"))
-    finally:
-        handle.close()
-    handle = open(json_path, "wb")
-    try:
-        handle.write(json.dumps(document, indent=1, sort_keys=True)
-                     .encode("utf-8"))
-    finally:
-        handle.close()
-    write_html(document, html_path)
-    return text_path, json_path, html_path
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+    except (OSError, IOError) as exc:
+        return [], [(directory, reason_of(exc))]
+    stem = report_base(directory)
+    text = ("\n".join(render(document, verbose)) + "\n").encode(
+        "utf-8", "backslashreplace")
+    data = json.dumps(document, indent=1, sort_keys=True).encode("utf-8")
+    written, failed = [], []
+    for ext, write in ((".txt", lambda path: _write_new(path, text)),
+                       (".json", lambda path: _write_new(path, data)),
+                       (".html", lambda path: write_html(document, path))):
+        path = os.path.join(directory, stem + ext)
+        try:
+            write(path)
+        except (OSError, IOError) as exc:
+            failed.append((path, reason_of(exc)))
+        else:
+            written.append(path)
+    return written, failed
 
 
 # -- The HTML report ----------------------------------------------------------
@@ -6041,14 +6117,24 @@ footer { padding: 18px 16px 32px; color: var(--muted); font-size: 13px;
 """
 
 _HTML_JS = """
-function copyText(text, button) {
-  function done() {
-    button.textContent = "Copied";
-    button.classList.add("done");
+function copyText(source, button) {
+  var text = source.textContent;
+  function show(label, ok, ms) {
+    button.textContent = label;
+    if (ok) { button.classList.add("done"); }
     setTimeout(function () {
       button.textContent = button.getAttribute("data-label");
       button.classList.remove("done");
-    }, 1600);
+    }, ms);
+  }
+  function done() { show("Copied", true, 1600); }
+  function manual() {
+    var range = document.createRange();
+    range.selectNodeContents(source);
+    var selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    show("Select and copy manually", false, 5000);
   }
   function fallback() {
     var area = document.createElement("textarea");
@@ -6057,11 +6143,17 @@ function copyText(text, button) {
     area.style.opacity = "0";
     document.body.appendChild(area);
     area.select();
-    try { document.execCommand("copy"); done(); } catch (e) {}
+    var copied = false;
+    try { copied = document.execCommand("copy"); } catch (e) {}
     document.body.removeChild(area);
+    if (copied) { done(); } else { manual(); }
   }
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(text).then(done, fallback);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } catch (e) {
+      fallback();
+    }
   } else {
     fallback();
   }
@@ -6070,7 +6162,7 @@ document.addEventListener("click", function (event) {
   var button = event.target.closest("button.copy");
   if (!button) { return; }
   var source = document.getElementById(button.getAttribute("data-for"));
-  if (source) { copyText(source.textContent, button); }
+  if (source) { copyText(source, button); }
 });
 """
 
@@ -6267,12 +6359,13 @@ def render_html(document):
                    'and press Enter. Scripts that change anything check that '
                    'ArcGIS Pro is closed first.</p>')
 
-    if document["fixable"]:
+    offered = offered_fixes(document)
+    if offered:
         out.append('<div class="box"><p><b>prostall can make %d of these '
                    'changes for you.</b> Close ArcGIS Pro, then run prostall '
                    'again with <code>--apply</code>:</p><ul>'
-                   % len(document["fixable"]))
-        for cid in document["fixable"]:
+                   % len(offered))
+        for cid in offered:
             check = by_id(document["checks"], cid)
             out.append('<li><a href="#%s">%s</a> [%s]</li>'
                        % (_h(cid), _h(check["title"]), _h(cid)))
@@ -6336,7 +6429,9 @@ def write_html(document, path):
         os.makedirs(folder)
     handle = open(path, "wb")
     try:
-        handle.write(render_html(document).encode("utf-8"))
+        # A name with an unpaired surrogate, which Windows can hand back from
+        # a folder listing, cannot be encoded strictly. Escape it instead.
+        handle.write(render_html(document).encode("utf-8", "backslashreplace"))
     finally:
         handle.close()
     return path
@@ -8917,6 +9012,67 @@ def _self_test_body():
           "refuses it: not knowing is not the same as Pro being closed  "
           "<-- pinned defect")
 
+    # --apply refusals reach the report, and the offer to run --apply stops.
+    refusing = [dict(c, status="Fail") if c["id"] == "DL-00" else c
+                for c in document["checks"]]
+    refused_applied, refused_notes = apply_fixes(refusing, fake_sick(), {},
+                                                 True)
+    refused_doc = dict(document, checks=refusing, applied=refused_applied,
+                       notes=refused_notes, apply_requested=True,
+                       fixable=[c["id"] for c in fixable(refusing)])
+    refused_text = " ".join("\n".join(render(refused_doc)).split())
+    check(refused_applied == [] and refused_doc["fixable"]
+          == ["PF-06", "PF-11"],
+          "with DL-00 failing an --apply run applies nothing, and the "
+          "findings stay fixable")
+    check("would write into this profile" in refused_text
+          and "Automatic fixes not done this time" in refused_text,
+          "the refusal reason is in the plain report, not only under "
+          "--verbose  <-- pinned defect")
+    check("prostall can make" not in refused_text
+          and offered_fixes(refused_doc) == [],
+          "and the report does not tell the reader to run --apply again over "
+          "the refusal it just printed  <-- pinned defect")
+    check("would write into this profile" in render_html(refused_doc)
+          and "prostall can make" not in render_html(refused_doc),
+          "the web page says the same, and offers nothing  <-- pinned defect")
+    gone_doc = dict(refused_doc, notes=[
+        "skip [AP-01] the target it would change is gone",
+        "failed [AP-02] OSError: Access is denied", "off [AP-02] x",
+        "an unrelated line"], fixable=["PF-06"])
+    gone_text = " ".join("\n".join(render(gone_doc)).split())
+    check("The target it would change is gone" in gone_text,
+          "a fix whose target vanished says so")
+    check("tried and failed (OSError: Access is denied)" in gone_text
+          and "turned off in FIXES_ENABLED" in gone_text
+          and "unrelated" not in gone_text,
+          "beside a fix that failed and one that was turned off, and a line "
+          "that is no fix note is left out")
+    check(_parse_note("would apply [AP-01] x") == ("would apply", "AP-01", "x")
+          and _parse_note("not a note") is None,
+          "a fix note is read into its kind, id and text, and a stray line "
+          "is ignored")
+    sick_check_only = run(fake_sick(), opts_with())
+    check(sick_check_only["apply_requested"] is False
+          and offered_fixes(sick_check_only) == sick_check_only["fixable"]
+          and "prostall can make" in "\n".join(render(sick_check_only)),
+          "a check-only run still offers --apply for every finding, even one "
+          "whose fix is held back for now: closing Pro clears that")
+    sick_apply = run(fake_sick(), opts_with(apply=True))
+    sick_text = "\n".join(render(sick_apply))
+    check(sick_apply["apply_requested"] is True and sick_apply["applied"]
+          and offered_fixes(sick_apply) == [],
+          "after --apply, a fix that was applied or held back is no longer "
+          "offered  <-- pinned defect")
+    check("Changed by --apply" in sick_text
+          and "prostall can make" not in sick_text,
+          "and the report shows what changed instead  <-- pinned defect")
+    healthy_apply = run(fake_healthy(), opts_with(apply=True))
+    check("not done" not in "\n".join(render(healthy_apply))
+          and [n for n in healthy_apply["notes"] if n.startswith("skip")],
+          "a skip on a check that is healthy is the gate working, and the "
+          "report does not list it as a fix that failed")
+
     # ---------------------------------------------------- end to end, healthy
     healthy = run(fake_healthy(), opts_with())
     healthy_status = dict([(c["id"], c["status"]) for c in healthy["checks"]])
@@ -9163,9 +9319,10 @@ def _self_test_body():
 
     temp_dir = tempfile.mkdtemp(prefix="prostall-selftest-")
     try:
-        text_path, json_path, html_path = write_report(document, temp_dir)
-        check(os.path.isfile(text_path) and os.path.isfile(json_path)
-              and os.path.isfile(html_path),
+        written, lost = write_report(document, temp_dir)
+        text_path, json_path, html_path = written
+        check(lost == [] and os.path.isfile(text_path)
+              and os.path.isfile(json_path) and os.path.isfile(html_path),
               "--report writes a text, a JSON and an HTML report")
         handle = io.open(json_path, encoding="utf-8")
         try:
@@ -9181,6 +9338,58 @@ def _self_test_body():
               "with every check in it")
         check(reloaded["applied"] == [],
               "and no applied record, because nothing was applied")
+
+        again, _lost = write_report(document, temp_dir)
+        check(len(set(written + again)) == 6 and len(os.listdir(temp_dir)) == 6,
+              "a second report in the same folder in the same second is a new "
+              "set of files, not an overwrite of the first  <-- pinned defect")
+        check("_%d." % os.getpid() in os.path.basename(text_path)
+              and socket.gethostname().split(".")[0][:5]
+              in os.path.basename(text_path),
+              "and the file names carry the host and the process id, so two "
+              "workstations writing to one share cannot collide")
+
+        real_write_html = write_html
+
+        def refuse(doc, path):
+            raise IOError(13, "Access is denied")
+
+        globals()["write_html"] = refuse
+        try:
+            written, lost = write_report(document, temp_dir)
+        finally:
+            globals()["write_html"] = real_write_html
+        check(len(written) == 2 and [p for p, _w in lost]
+              == [os.path.join(temp_dir, os.path.basename(written[0])[:-4]
+                               + ".html")]
+              and lost[0][1] == "Access is denied",
+              "a page that cannot be written leaves the text and JSON reports "
+              "written, and the failure names its path and the reason  "
+              "<-- pinned defect")
+
+        odd = dict(document, user="ed\udc80itor")
+        written, lost = write_report(odd, temp_dir)
+        check(len(written) == 3 and lost == [],
+              "a name that holds an unpaired surrogate is written, not a "
+              "UnicodeEncodeError that no one catches  <-- pinned defect")
+        handle = open(written[0], "rb")
+        try:
+            check(b"ed\\udc80itor" in handle.read(),
+                  "and it reads as an escape in the file")
+        finally:
+            handle.close()
+        page = os.path.join(temp_dir, "odd.html")
+        write_html(odd, page)
+        handle = open(page, "rb")
+        try:
+            check(b"ed\\udc80itor" in handle.read(),
+                  "in the web page too")
+        finally:
+            handle.close()
+        walled = os.path.join(temp_dir, os.path.basename(text_path))
+        written, lost = write_report(document, walled)
+        check(written == [] and len(lost) == 1 and lost[0][0] == walled,
+              "a folder that cannot be created is one failure, naming it")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -9355,6 +9564,114 @@ def _self_test_body():
               "naming the reason, not a traceback over a finished diagnostic")
     finally:
         shutil.rmtree(blocked, ignore_errors=True)
+
+    # A report that cannot be written must not cost the others.
+    partial = tempfile.mkdtemp(prefix="prostall-partial-")
+    try:
+        wall = os.path.join(partial, "wall")
+        handle = io.open(wall, "w", encoding="utf-8")
+        handle.write("not a directory")
+        handle.close()
+        both = os.path.join(partial, "both")
+        code, out, err = with_env(fake_healthy, [
+            "--html", os.path.join(wall, "page.html"), "--report", both,
+            "--no-open"])
+        check(code == 64 and len(os.listdir(both)) == 3
+              and out.count("report : ") == 3
+              and "could not write the HTML report" in err,
+              "an --html that cannot be written no longer stops --report: all "
+              "three reports are written and named, the failure is named, "
+              "and the exit code is 64  <-- pinned defect")
+        page = os.path.join(partial, "page.html")
+        code, out, err = with_env(fake_healthy, [
+            "--html", page, "--report", os.path.join(wall, "out"),
+            "--no-open"])
+        check(code == 64 and os.path.isfile(page) and "web page : " in out
+              and "could not write the report" in err,
+              "and a --report that cannot be written no longer hides the "
+              "page that was written  <-- pinned defect")
+        FakeEnv.opened[:] = []
+        code, out, err = with_env(fake_healthy, [
+            "--html", os.path.join(wall, "page.html"),
+            "--report", os.path.join(wall, "out")])
+        check(code == 64 and FakeEnv.opened == [] and "report : " not in out
+              and "Opened the web page" not in out,
+              "when nothing could be written there is no page to open, and "
+              "none is opened  <-- pinned defect")
+        real_write_html = write_html
+
+        def refuse(doc, path):
+            raise IOError(28, "No space left on device")
+
+        globals()["write_html"] = refuse
+        try:
+            code, out, err = with_env(fake_healthy, [
+                "--report", os.path.join(partial, "full"), "--no-open"])
+        finally:
+            globals()["write_html"] = real_write_html
+        check(code == 64 and out.count("report : ") == 2
+              and ".html: No space left" in err,
+              "when one of the three files fails, the two that were written "
+              "are named on the console and the failed one with its reason  "
+              "<-- pinned defect")
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+
+    # An error nobody foresaw is exit 70, never the performance-findings 1.
+    real_run = run
+
+    def explode(env, opts):
+        raise RuntimeError("boom")
+
+    globals()["run"] = explode
+    try:
+        code, out, err = run_main([])
+        check(code == 70 and "stopped unexpectedly" in err and "boom" in err
+              and ISSUES_URL in err and "Traceback" not in err,
+              "a run that raises exits 70 with one line saying so and where "
+              "to report it, not a traceback and exit 1  <-- pinned defect")
+        check("--verbose" in err and out == "",
+              "the line says how to get the trace, and prints nothing as a "
+              "result")
+        code, out, err = run_main(["--verbose"])
+        check(code == 70 and "Traceback" in err and "RuntimeError" in err,
+              "--verbose adds the traceback")
+        code, out, err = run_main(["--apply"])
+        check(code == 70 and "a fix may already have been made" in err,
+              "with --apply the message warns that a change may have been "
+              "made before the stop")
+        check(run_main(["--bogus"])[0] == 64,
+              "a usage error is still 64: only an Exception becomes 70")
+    finally:
+        globals()["run"] = real_run
+    kept_self_test = globals()["self_test"]
+    globals()["self_test"] = explode
+    try:
+        check(run_main(["--self-test"])[0] == 70,
+              "a self-test that dies midway is 70 as well, not exit 1, "
+              "which says some assertions failed")
+    finally:
+        globals()["self_test"] = kept_self_test
+
+    # The Python floor.
+    check(python_problem((3, 9, 0)) is None and python_problem() is None
+          and python_problem((3, 13, 1)) is None,
+          "Python 3.9 and later is accepted")
+    for old in ((3, 8, 18), (3, 6), (2, 7, 18)):
+        check("3.9 or later" in python_problem(old)
+              and "%d.%d" % old[:2] in python_problem(old),
+              "Python %d.%d is refused with the floor and the version named  "
+              "<-- pinned defect" % old[:2])
+    real_version = sys.version_info
+    sys.version_info = (3, 8, 18, "final", 0)
+    try:
+        code, out, err = run_main([])
+    finally:
+        sys.version_info = real_version
+    check(code == 64 and "needs Python 3.9 or later" in err
+          and "ArcGIS Pro's own Python" in err,
+          "main refuses an old Python with exit 64 and a pointer to Pro's "
+          "own, before it parses anything  <-- pinned defect")
 
     # ------------------------------------------------- the real reads, for real
     print("-" * 70)
@@ -11873,6 +12190,20 @@ def _self_test_body():
           in render_html(dict(document, checks=always, fixable=[], notes=[],
                               applied=[])),
           "and a run that measured nothing does not claim to be healthy")
+    page_script = render_html(document).split("<script>")[1]
+    check('copied = document.execCommand("copy")' in page_script
+          and "if (copied) { done(); } else { manual(); }" in page_script,
+          "the Copy button says Copied only when the browser reports that it "
+          "copied, because execCommand returns false rather than throwing "
+          "when a copy is blocked  <-- pinned defect")
+    check("navigator.clipboard.writeText" in page_script
+          and "isSecureContext" not in page_script,
+          "and it tries the clipboard API first, on a page opened from disk "
+          "too")
+    check("Select and copy manually" in page_script
+          and "selectNodeContents(source)" in page_script,
+          "when the copy is blocked it selects the text and says to copy it "
+          "by hand  <-- pinned defect")
     html_dir = tempfile.mkdtemp(prefix="prostall-html-")
     # self_test clears OPEN_HTML for the live runs. These runs go through
     # FakeEnv.open_file, which opens nothing, and they assert the shipped
@@ -11954,19 +12285,170 @@ def _self_test_body():
         check("\n" not in batch.replace("\r\n", ""),
               "prostall.bat has Windows line endings throughout, which cmd.exe "
               "needs to find its labels  <-- pinned defect")
-        check('"%SCRIPT%" --report' in batch and "--apply" not in batch,
-              "the launcher writes the report and never runs --apply")
+        check('"%PYEXE%" %PYARG% -I "%SCRIPT%" --report' in batch,
+              "the launcher writes the report, and starts Python isolated so "
+              "a stray PYTHONHOME cannot stop it  <-- pinned defect")
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+        check("reg query" in batch,
+              "it asks the registry where Pro is, which the runs below prove "
+              "by behaviour")
         return True
 
     launcher_dir = os.path.dirname(os.path.abspath(__file__))
-    launcher_checks(os.path.join(launcher_dir, "prostall.bat"))
+    launcher = os.path.join(launcher_dir, "prostall.bat")
+    launcher_checks(launcher)
     check(launcher_checks(os.path.join(launcher_dir, "no-such-launcher.bat"))
           is False,
           "a missing launcher is skipped, not failed, so the script still "
           "self-tests when it is copied somewhere on its own")
+
+    if os.name == "nt" and os.path.isfile(launcher):
+        # Run a copy of the real launcher beside a stand-in prostall.py that
+        # only prints and exits with the code it is told to. The launcher is
+        # byte for byte the shipped one; nothing is diagnosed or written.
+        bat_dir = tempfile.mkdtemp(prefix="prostall bat ")
+        try:
+            shutil.copy(launcher, os.path.join(bat_dir, "prostall.bat"))
+            handle = io.open(os.path.join(bat_dir, "prostall.py"), "w")
+            handle.write(u"import os, sys\n"
+                         u"print('STUB RAN isolated=%d args=%s' % "
+                         u"(sys.flags.isolated, ' '.join(sys.argv[1:])))\n"
+                         u"sys.exit(int(os.environ['STUB_EXIT']))\n")
+            handle.close()
+
+            def launch(args, code=0, bat="prostall.bat", path=None):
+                """(exit code, output) of the launcher, with no keyboard."""
+                env = dict(os.environ, STUB_EXIT=str(code))
+                # This interpreter is on the path, so the launcher can always
+                # find one even on a machine with neither Pro nor py.
+                env["PATH"] = path if path is not None else (
+                    os.path.dirname(sys.executable) + os.pathsep
+                    + env.get("PATH", ""))
+                done = subprocess.run(
+                    ["cmd", "/c", ".\\" + bat] + args, cwd=bat_dir,
+                    env=env, stdin=subprocess.DEVNULL, timeout=120,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    universal_newlines=True)
+                return done.returncode, done.stdout
+
+            code, shown = launch([])
+            check(code == 0 and "STUB RAN" in shown,
+                  "the launcher finds a Python 3.9 or later, this one at the "
+                  "least, and runs the script")
+            check("isolated=1" in shown,
+                  "the launcher ran Python isolated (-I)  <-- pinned "
+                  "defect")
+            for want, text in ((0, "nothing needs fixing"),
+                               (1, "some things are slowing"),
+                               (2, "at least one problem can cause lost"),
+                               (3, "almost nothing could be checked")):
+                code, shown = launch([], want)
+                check(code == want and "Result: " + text in shown
+                      and "Reports are saved in" in shown,
+                      "exit code %d prints its result and the report "
+                      "folder, and passes the code on" % want)
+            for want in (64, 70, 9, 255):
+                code, shown = launch([], want)
+                check(code == want and "Reports are saved" not in shown
+                      and "nothing needs fixing" not in shown
+                      and "slowing ArcGIS Pro" not in shown,
+                      "exit code %d is not read as a diagnostic result, "
+                      "and the launcher names no report folder  <-- "
+                      "pinned defect" % want)
+            code, shown = launch([], 9)
+            check("stopped unexpectedly, with code 9" in shown,
+                  "a code the launcher does not know says the run "
+                  "stopped unexpectedly  <-- pinned defect")
+            code, shown = launch([], 70)
+            check("stopped unexpectedly" in shown,
+                  "and so does 70")
+            code, shown = launch(["--apply"])
+            check(code == 64 and "STUB RAN" not in shown
+                  and "only checks" in shown,
+                  "--apply is refused before Python starts, so the "
+                  "launcher that says it changes nothing never does  "
+                  "<-- pinned defect")
+            code, shown = launch(["--no-open", "--APPLY"])
+            check(code == 64 and "STUB RAN" not in shown,
+                  "in any letter case")
+            code, shown = launch(["--self-test"], 1)
+            check(code == 1 and "Result:" not in shown
+                  and "not a workstation check" in shown
+                  and "slowing ArcGIS Pro" not in shown
+                  and "Checking this workstation" not in shown,
+                  "a self-test through the launcher is not reported as a "
+                  "finding  <-- pinned defect")
+            code, shown = launch(["--help"])
+            check(code == 0 and "nothing needs fixing" not in shown,
+                  "and --help is not reported as a healthy machine  "
+                  "<-- pinned defect")
+            code, shown = launch(["--report", "X", "--no-open"], 1)
+            check("where --report pointed" in shown
+                  and "Reports are saved in" not in shown
+                  and "--report X --no-open" in shown,
+                  "options typed after the launcher are passed on, and "
+                  "when one is --report the launcher does not name its "
+                  "own folder  <-- pinned defect")
+
+            def variant(name, *swaps):
+                """Write a copy of the launcher with each (old, new) swapped."""
+                handle = open(launcher, "rb")
+                try:
+                    text = handle.read().decode("ascii")
+                finally:
+                    handle.close()
+                for old, new in swaps:
+                    check(old in text, "the launcher still holds %r, which "
+                          "the variant runs rewrite" % old)
+                    text = text.replace(old, new)
+                handle = open(os.path.join(bat_dir, name), "wb")
+                try:
+                    handle.write(text.encode("ascii"))
+                finally:
+                    handle.close()
+
+            # A PATH of System32 alone holds no python and no py launcher.
+            bare = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
+                                "System32")
+            no_pro = (
+                ("HKLM\\SOFTWARE\\ESRI\\ArcGISPro",
+                 "HKLM\\SOFTWARE\\prostall-none"),
+                ("HKCU\\Software\\ESRI\\ArcGISPro",
+                 "HKCU\\Software\\prostall-none"),
+                ("%ProgramFiles%\\ArcGIS\\Pro", "%ProgramFiles%\\prostall-none"),
+                ("%LOCALAPPDATA%\\Programs\\ArcGIS\\Pro",
+                 "%LOCALAPPDATA%\\prostall-none"))
+            variant("gate.bat", ("(3, 9)", "(99, 0)"))
+            code, shown = launch([], bat="gate.bat")
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "STUB RAN" not in shown,
+                  "a Python older than 3.9 is refused by the version gate, so "
+                  "the script never runs on it  <-- pinned defect")
+            variant("nopython.bat", *no_pro)
+            code, shown = launch([], bat="nopython.bat", path=bare)
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "Install ArcGIS Pro or Python" in shown
+                  and "STUB RAN" not in shown,
+                  "with no Pro and no Python anywhere it says so and exits "
+                  "64  <-- pinned defect")
+            # Point the registry answer at this interpreter's folder. Only the
+            # InstallDir lookup can then reach a Python. The parentheses stop
+            # echo from adding a space to the path, as reg query never does;
+            # the caret keeps the closing one out of the for loop's own list.
+            variant("registry.bat", no_pro[2], no_pro[3],
+                    ('reg query "HKLM\\SOFTWARE\\ESRI\\ArcGISPro" /v InstallDir',
+                     "(echo InstallDir REG_SZ " + os.path.dirname(sys.executable)
+                     + "^)"),
+                    ("%PROINST%\\bin\\Python\\envs\\arcgispro-py3\\python.exe",
+                     "%PROINST%\\" + os.path.basename(sys.executable)))
+            code, shown = launch([], bat="registry.bat", path=bare)
+            check(code == 0 and "STUB RAN" in shown,
+                  "the Python is found through the registry InstallDir alone, "
+                  "with nothing on the PATH  <-- pinned defect")
+        finally:
+            shutil.rmtree(bat_dir, ignore_errors=True)
 
     # ----------------------------------- reads and renders the main run skips
     print("-" * 70)
@@ -12207,6 +12689,12 @@ def _self_test_body():
 # =============================================================================
 
 USAGE_ERROR = 64
+# prostall stopped on a bug of its own. Not 1: 1 means performance findings,
+# and a wrapper that reads it must not take a crash for a diagnosis.
+UNEXPECTED_ERROR = 70
+ISSUES_URL = "https://github.com/uhsear/prostall/issues"
+# The oldest Python prostall runs on. prostall.bat applies the same floor.
+MIN_PYTHON = (3, 9)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -12294,8 +12782,48 @@ def _parse(argv):
     return ap.parse_args(argv)
 
 
+def python_problem(version=None):
+    """Why this Python cannot run prostall, or None."""
+    version = tuple((sys.version_info if version is None else version)[:2])
+    if version >= MIN_PYTHON:
+        return None
+    return ("prostall needs Python %d.%d or later and this is Python %d.%d. "
+            "Run it with ArcGIS Pro's own Python, or use prostall.bat, which "
+            "finds one." % (MIN_PYTHON + version))
+
+
 def main(argv=None):
-    args = _parse(sys.argv[1:] if argv is None else argv)
+    """Run prostall. Returns the exit code.
+
+    Anything this tool did not foresee ends as UNEXPECTED_ERROR with one line
+    saying so and where to report it. An uncaught traceback would exit 1, the
+    code for performance findings, and a wrapper would read a crash as a result.
+    """
+    problem = python_problem()
+    if problem:
+        print("error: %s" % problem, file=sys.stderr)
+        return USAGE_ERROR
+    argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return _main(argv)
+    except Exception as exc:
+        if "--verbose" in argv:
+            import traceback
+            traceback.print_exc()
+        print("error: prostall stopped unexpectedly (%s: %s), so this run has "
+              "no result. Report it at %s%s."
+              % (type(exc).__name__, exc, ISSUES_URL,
+                 "" if "--verbose" in argv else ", and add --verbose to get "
+                 "the trace"), file=sys.stderr)
+        if "--apply" in argv:
+            print("error: --apply was given, so a fix may already have been "
+                  "made. Run prostall again without it to see the current "
+                  "state.", file=sys.stderr)
+        return UNEXPECTED_ERROR
+
+
+def _main(argv):
+    args = _parse(argv)
 
     # The self-test wins over everything. A test run must never be able to
     # reach a real machine, whatever else is on the command line.
@@ -12352,33 +12880,40 @@ def main(argv=None):
 
     # With --json, stdout is one document and nothing else.
     out = sys.stderr if args.json else sys.stdout
+    # Every output that was asked for is tried, and each failure is named, so
+    # one bad path does not cost the others or hide what was written.
+    html_path = None
+    failures = 0
     if args.html:
         try:
             html_path = write_html(document, args.html)
         except (OSError, IOError) as exc:
-            print("error: could not write the HTML report: %s" % exc,
-                  file=sys.stderr)
-            return USAGE_ERROR
-        print("", file=out)
-        print("  web page : %s" % html_path, file=out)
+            print("error: could not write the HTML report at %s: %s"
+                  % (args.html, reason_of(exc)), file=sys.stderr)
+            failures += 1
+        else:
+            print("", file=out)
+            print("  web page : %s" % html_path, file=out)
 
     if args.report:
-        try:
-            paths = write_report(document, args.report, args.verbose)
-        except (OSError, IOError) as exc:
-            print("error: could not write the report: %s" % exc,
+        written, failed = write_report(document, args.report, args.verbose)
+        if written:
+            print("", file=out)
+            for path in written:
+                print("  report : %s" % path, file=out)
+            print("  Diff the JSON against a known-good workstation to "
+                  "isolate what is different about this one.", file=out)
+        for path, why in failed:
+            print("error: could not write the report at %s: %s" % (path, why),
                   file=sys.stderr)
-            return USAGE_ERROR
-        print("", file=out)
-        for path in paths:
-            print("  report : %s" % path, file=out)
-        print("  Diff the JSON against a known-good workstation to isolate "
-              "what is different about this one.", file=out)
-        if not args.html:
-            html_path = paths[2]
+        failures += len(failed)
+        if html_path is None:
+            html_path = ([p for p in written if p.endswith(".html")]
+                         or [None])[0]
 
     # One page opens, even when both --html and --report wrote one.
-    if (args.html or args.report) and OPEN_HTML and not args.no_open:
+    if (html_path and (args.html or args.report) and OPEN_HTML
+            and not args.no_open):
         why = env.open_file(html_path)
         if why:
             print("  Could not open the web page automatically (%s). Open "
@@ -12386,7 +12921,7 @@ def main(argv=None):
         else:
             print("  Opened the web page in your browser.", file=out)
 
-    return exit_code(document["checks"])
+    return USAGE_ERROR if failures else exit_code(document["checks"])
 
 
 if __name__ == "__main__":
