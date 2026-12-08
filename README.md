@@ -227,7 +227,7 @@ off, so each host walks the branch the other one takes and the count stays equal
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
 for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
-`Get-SmbClientConfiguration`, `wevtutil qe` for the event logs, `tasklist` for the process list and
+`Get-SmbClientConfiguration` (plus one read of PowerShell's language mode), `wevtutil qe` for the event logs, `tasklist` for the process list and
 `powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
 writes one.
 
@@ -354,7 +354,7 @@ silent edit loss outranks every performance finding.
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
 | DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
 | DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. |
-| DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. |
+| DL-13 | The event timeline for the last 14 days: Pro crashes and hangs, dirty shutdowns, and SMB client connectivity warnings. SMB events alone are `Info`; a Pro crash, a Pro hang or a dirty shutdown makes it `Warn`. The SMB log is read only by an elevated run; an unelevated run says so and decides from the Application and System logs. |
 | PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. |
 
 **Performance**
@@ -567,6 +567,7 @@ fixing, rather than calling the machine fine.
  "taken": "2026-09-17 20:59",
  "user": "editor",
  "elevated": false,
+ "powershell_language_mode": "FullLanguage",
  "act_first": ["DL-05", "DL-03", "DL-06"],
  "fixable": ["PF-06"],
  "counts": {"Fail": 2, "Warn": 3, "Pass": 7, "Info": 8, "Skipped": 2},
@@ -673,8 +674,10 @@ so a profile called `o'brien` still gives a line that parses.
   rendered as absent, so the line contradicted the finding. The verdict comes from the Documents
   path, which is measured directly.
 - The event log is read through `wevtutil`, unelevated. The Application and System logs answer
-  there. The SMB client connectivity log answered "Access is denied" on the test workstation, so
-  DL-13 names it as unreadable unless the run is elevated. No WMI and no scheduled tasks are read.
+  there. The SMB client connectivity log answered "Access is denied" on the test workstation: only
+  administrators may read it, so an unelevated run skips it and DL-13 says that SMB events need an
+  elevated run. An elevated run that still cannot read it lists it as unreadable. No WMI and no
+  scheduled tasks are read.
 - The `Application Hang` provider name is the one Windows Error Reporting writes, but the test
   workstation had no hang event to read it from. The query that names it ran there and returned
   an empty list, not an error. `Application Error`, `Microsoft-Windows-Kernel-Power` and `EventLog`
