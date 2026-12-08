@@ -83,6 +83,7 @@ CHECKS_ENABLED = {
     "PF-05": True,   # Pro display settings
     "PF-06": True,   # Pro local cache
     "PF-08": True,   # Pro search index
+    "PF-43": True,   # Windows Search indexing project folders
     "PF-11": True,   # Graphics card used by Pro
     "PF-12": True,   # Memory (RAM)
     "PF-13": True,   # Free disk space
@@ -155,6 +156,27 @@ INDEX_MANY_CONNECTIONS = 10
 # component files included. One file geodatabase holds hundreds, so the cap is
 # well above the project count. Past it the check reports Info, not Pass.
 PLACEHOLDER_SCAN_LIMIT = 3000
+# Windows Search (PF-43) and Pro's indexing server (PF-08). The row cap is the
+# query's own: it asks for one row more than it reports, so "1000+" is known.
+# Microsoft's figure is an item count for the whole index; this check counts
+# only the project folders, so it never compares against it.
+SEARCH_SERVICE = "WSearch"
+SEARCH_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\WSearch"
+SEARCH_ROW_CAP = 1000
+SEARCH_MAX_ROOTS = 5
+SEARCH_QUERY_SECONDS = 15
+SERVICE_STOPPED = 1
+SERVICE_RUNNING = 4
+START_DISABLED = 4
+INDEX_TASK_READY = 3
+INDEX_TASK_RUNNING = 4
+# LastTaskResult values that are not a failure: never run yet, running now,
+# terminated by the user. Zero is success.
+INDEX_TASK_NORMAL_RESULTS = (0, 0x41301, 0x41303, 0x41306)
+# This tool's allowance, not an Esri figure (UNCONFIRMED): used only when
+# IndexingConfig.cfg does not state a MemoryLimit.
+INDEX_SERVER_BYTES = 2 * 1024 ** 3
+INDEX_SHOWN_PATHS = 5
 
 # The event timeline reads this many days back, and at most this many events
 # per log. A log that hits the cap is reported as capped, not as complete.
@@ -920,6 +942,99 @@ def pro_minor(env):
         if match:
             return int(match.group(1)), int(match.group(2))
     return None
+
+
+def parse_indexing_config(text):
+    """Pro's IndexingConfig.cfg as a dict, or None when it is not readable XML.
+
+    Read-only, and parsed like user.config: ElementTree resolves no external
+    entity, and malformed XML is a missing answer. The <Path> entries under
+    <Paths> include the words LOCAL, UNC and SDE. They are the categories Pro
+    schedules by, not folders, so only a value that looks like a path is kept.
+    The child element names under GlobalFolders, IndexFolders and
+    ExcludedPaths are UNCONFIRMED (they are empty on the machine this was
+    written against), so every leaf element under them counts as one path.
+    """
+    from xml.etree import ElementTree   # imported here so a run with no
+                                        # indexing file never pays for it
+
+    if not text or not text.strip():
+        return None
+    try:
+        root = ElementTree.fromstring(text.lstrip(u"\ufeff"))
+    except ElementTree.ParseError:
+        return None
+
+    def leaf(name):
+        node = root.find(name)
+        if node is None or node.text is None:
+            return None
+        return node.text.strip()
+
+    def real_path(value):
+        return bool(value) and ("\\" in value or "/" in value or ":" in value)
+
+    def folders(container):
+        node = root.find(container)
+        if node is None:
+            return []
+        return [n.text.strip() for n in node.iter()
+                if len(n) == 0 and n.text and real_path(n.text.strip())]
+
+    paths = [n.text.strip() for n in root.findall("Paths/PathInfo/Path")
+             if n.text and real_path(n.text.strip())]
+    paths.extend(folders("GlobalFolders") + folders("IndexFolders"))
+    memory = leaf("MemoryLimit")
+    flag = (leaf("IndexingEnabled") or "").lower()
+    return {"enabled": {"true": True, "false": False}.get(flag),
+            "memory_mb": int(memory) if memory and memory.isdigit() else None,
+            "local_containers": leaf("IndexLocalContainers"),
+            "network": leaf("IndexNetworkConnections"),
+            "paths": paths, "excluded": folders("ExcludedPaths")}
+
+
+def scrub_profile(path):
+    """A path with the account name and the file server's name taken out.
+
+    The report is meant to be sent to someone else, and C:\\Users\\<name> and
+    \\\\<host>\\share carry who the editor is and what the network is called.
+    """
+    path = re.sub(r"(?i)^([a-z]:\\users\\)[^\\]+", r"\1<user>", path)
+    return re.sub(r"^\\\\[^\\]+", r"\\\\<host>", path)
+
+
+def search_index_sql(root):
+    """The Windows Search query for one folder.
+
+    The root is a Windows path, so it can hold an apostrophe (O'Brien). It is
+    doubled for SQL here. It then travels to PowerShell as base64, so there is
+    no PowerShell quoting layer to get wrong. The SCOPE syntax is UNCONFIRMED:
+    the Microsoft sources give the connection string and the SystemIndex table
+    and no worked example of SCOPE on a drive path.
+    """
+    return ("SELECT TOP %d System.ItemUrl FROM SYSTEMINDEX WHERE SCOPE='file:%s'"
+            % (SEARCH_ROW_CAP + 1, root.replace("'", "''")))
+
+
+def search_index_script(roots):
+    """PowerShell that counts the indexed items under each root, as a JSON
+    list of integers in the order of roots. It reads and never writes."""
+    import base64
+    payload = base64.b64encode(json.dumps(
+        [search_index_sql(r) for r in roots]).encode("ascii")).decode("ascii")
+    return (
+        "$q = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString("
+        "[Convert]::FromBase64String('%s'))); "
+        "$c = New-Object -ComObject ADODB.Connection; "
+        "$c.CommandTimeout = %d; "
+        "$c.Open(\"Provider=Search.CollatorDSO;Extended Properties="
+        "'Application=Windows';\"); "
+        "$n = @(); foreach ($sql in $q) { "
+        "$r = New-Object -ComObject ADODB.Recordset; $r.Open($sql, $c); "
+        "$k = 0; while (-not $r.EOF) { $k++; $r.MoveNext() }; $r.Close(); "
+        "$n += $k }; $c.Close(); "
+        "ConvertTo-Json -Compress -InputObject @($n)"
+        % (payload, SEARCH_QUERY_SECONDS))
 
 
 def cache_triggers(total_bytes, files, cache_files, stale_files):
@@ -2399,14 +2514,94 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
         autofixable=(status == "Warn" and not problem and not off_machine))
 
 
+def index_config_lines(config, network_on):
+    """(lines, notes) about IndexingConfig.cfg. config None means not read."""
+    if config is None:
+        return ["Indexing configuration file: not read"], []
+    lines = ["IndexingEnabled = %s; MemoryLimit = %s; IndexLocalContainers = %s"
+             % ({True: "true", False: "false", None: "<absent>"}[
+                    config["enabled"]],
+                "<absent>" if config["memory_mb"] is None
+                else "%d MB" % config["memory_mb"],
+                config["local_containers"] or "<absent>")]
+    network = [p for p, cls in config["paths"] if cls == "NETWORK"]
+    for path in network[:INDEX_SHOWN_PATHS]:
+        lines.append("Indexed network location: %s" % scrub_profile(path))
+    if len(network) > INDEX_SHOWN_PATHS:
+        lines.append("... and %d more indexed network locations"
+                     % (len(network) - INDEX_SHOWN_PATHS))
+    notes = []
+    if network and not network_on:
+        notes.append("Pro indexes %d network location(s), which is slow."
+                     % len(network))
+    return lines, notes
+
+
+def index_task_lines(tasks, enabled):
+    """(lines, notes) about the scheduled task. tasks None means not read.
+
+    The task's own name and author are never read: the name ends with the
+    account (an email address on a work profile), so it is printed as a label.
+    """
+    label = "ArcGIS Pro Indexing (<account>)"
+    if tasks is None:
+        return ["Indexing task: not read"], []
+    if not tasks:
+        return ["Indexing task: none found"], []
+    lines = []
+    notes = []
+    names = {1: "Disabled", 2: "Queued", 3: "Ready", 4: "Running"}
+    for task in tasks[:INDEX_SHOWN_PATHS]:
+        result = task.get("result")
+        lines.append("Indexing task %s: %s; last result %s; last run %s"
+                     % (label, names.get(task["state"], "state %s"
+                                         % task["state"]),
+                        "<absent>" if result is None
+                        else "0x%08X" % (result & 0xFFFFFFFF),
+                        task.get("last_run") or "<absent>"))
+        if (task["state"] in (INDEX_TASK_READY, INDEX_TASK_RUNNING)
+                and enabled is not False):
+            notes.append("The scheduled indexing task is active.")
+        if (result is not None
+                and (result & 0xFFFFFFFF) not in INDEX_TASK_NORMAL_RESULTS):
+            notes.append("The last indexing run ended with code 0x%08X."
+                         % (result & 0xFFFFFFFF))
+    return lines, notes
+
+
+def index_server_lines(working_set, config):
+    """(lines, notes) about ArcGISIndexingServer.exe. None means not read."""
+    if working_set is None:
+        return ["Indexing server: not read"], []
+    if not working_set:
+        return ["Indexing server: not running"], []
+    total = sum(working_set)
+    limit = INDEX_SERVER_BYTES
+    if config and config["memory_mb"]:
+        limit = min(limit, config["memory_mb"] * 1024 ** 2)
+    line = "Indexing server working set: %s (limit %s)" % (
+        format_bytes(total), format_bytes(limit))
+    if total <= limit:
+        return [line], []
+    return [line], ["The indexing server uses %s, over its %s limit."
+                    % (format_bytes(total), format_bytes(limit))]
+
+
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
-                 settings):
+                 settings, extra=None):
     """PF-08. The catalog search index.
 
     Indexing a network connection walks the share at startup and again on every
     incremental pass, which is one of the two ways a five-minute open happens
     on a machine that is otherwise healthy.
+
+    extra carries what the indexing server's own files and the scheduled task
+    add: config (parse_indexing_config with each path classified), tasks and
+    working_set. Each is None when it could not be read, which prints "not
+    read" and never reads as healthy. They add notes to the result. They never
+    raise the status: only the two Warn triggers below do.
     """
+    extra = extra or {}
     lines = ["ResourceIndex: %s in %d files" % (format_bytes(res_bytes),
                                                 res_files),
              "Cached connection files indexed: %d" % connection_copies,
@@ -2419,6 +2614,15 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
                       ("IndexLocalContent", "IndexNetworkConnections",
                        "SkipServerConnections", "RunEvenLoggedOut")])
     network = cfg(settings, "IndexNetworkConnections")
+    config = extra.get("config")
+    notes = []
+    for more_lines, more_notes in (
+            index_config_lines(config, network == "True"),
+            index_task_lines(extra.get("tasks"),
+                             None if config is None else config["enabled"]),
+            index_server_lines(extra.get("working_set"), config)):
+        lines.extend(more_lines)
+        notes.extend(more_notes)
     status = "Info"
     if connection_copies >= INDEX_MANY_CONNECTIONS or network == "True":
         status = "Warn"
@@ -2427,12 +2631,15 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
         why.append("indexes network folders")
     if connection_copies >= INDEX_MANY_CONNECTIONS:
         why.append("holds %d cached connection files" % connection_copies)
+    notes = [n for i, n in enumerate(notes) if n not in notes[:i]]
     if settings is None and status == "Info":
         return dict(
             cid="PF-08", category="ArcGISPro", status="Info", measured=False,
             title="Pro search index",
-            result="Could not check: Pro's settings file (user.config) could "
-                   "not be read or parsed, so the index settings are unknown.",
+            result=" ".join(
+                ["Could not check: Pro's settings file (user.config) could "
+                 "not be read or parsed, so the index settings are unknown."]
+                + notes),
             observed=lines,
             expected="Network-connection indexing off on a machine whose data "
                      "is on a share, and a handful of connection copies, not "
@@ -2442,9 +2649,10 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
     return dict(
         cid="PF-08", category="ArcGISPro", status=status,
         title="Pro search index",
-        result=("Pro's search index %s, which slows start-up."
-                % " and ".join(why) if why else
-                "The search index settings look normal."),
+        result=" ".join(
+            ["Pro's search index %s, which slows start-up."
+             % " and ".join(why) if why else
+             "The search index settings look normal."] + notes),
         observed=lines,
         expected="Network-connection indexing off on a machine whose data is "
                  "on a share, and a handful of connection copies, not dozens.",
@@ -2454,6 +2662,137 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
              "turn off indexing of network connections. To rebuild the index "
              "from scratch, close Pro and empty the ESRI ResourceIndex folder."
              if status == "Warn" else ""))
+
+
+def decide_search_index(start, state, local_roots, network_roots, counts,
+                        error, registry_ok=True, unqueried=0):
+    """PF-43. Is the Windows Search indexer crawling the project folders?
+
+    The indexer reads every file it crawls, and a file geodatabase is many
+    small files. This is Windows' own index and is separate from Pro's (PF-08).
+    Whether the indexer ever locks a .gdb file is UNCONFIRMED, so this check
+    is Pass or Info and never Warn.
+
+    start is the service's Start value (None: no such service), state is the
+    service state number (None: unknown), counts maps a local root to the
+    number of indexed items under it (None with error when the query failed).
+    unqueried counts project folders beyond the cap that were left out.
+    """
+    title = "Windows Search indexing project folders"
+    names = {0: "boot", 1: "system", 2: "automatic", 3: "manual",
+             4: "disabled"}
+    if start is None:
+        if not registry_ok:
+            return dict(
+                cid="PF-43", category="System", status="Info", measured=False,
+                title=title,
+                result="The Windows Search service could not be read.",
+                observed="The service list could not be read, so whether "
+                         "Windows Search runs was not measured this run.",
+                expected="The service's Start value is readable.",
+                impact="Whether Windows is reading every file in the project "
+                       "folders is neither confirmed nor ruled out.")
+        return dict(
+            cid="PF-43", category="System", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: Windows Search is not installed here.",
+            observed="There is no WSearch service. This is normal on Windows "
+                     "Server without the Windows Search Service feature.",
+            expected="Windows Search installed, or nothing to crawl.",
+            impact="A missing service cannot slow a project folder down.")
+    mode = "%s (%s)" % (start, names.get(start, "unknown"))
+    base = ["WSearch Start = %s" % mode]
+    if start == START_DISABLED:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Windows Search is disabled, so it reads no project file.",
+            observed=base, expected="Windows Search off, or project folders "
+                                     "excluded from it.",
+            impact="")
+    if not local_roots and not network_roots:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="No project folder was found for Windows Search to crawl.",
+            observed=base + ["No recent project folder was found."],
+            expected="Project folders excluded from Windows Search.",
+            impact="")
+    if state not in (SERVICE_STOPPED, SERVICE_RUNNING):
+        return dict(
+            cid="PF-43", category="System", status="Info", measured=False,
+            title=title,
+            result="Whether Windows Search runs could not be determined.",
+            observed=base + ["The service state could not be read, or it is "
+                             "changing; the state was not measured this "
+                             "run."],
+            expected="A running or stopped service.",
+            impact="Whether Windows is reading every file in the project "
+                   "folders is neither confirmed nor ruled out.")
+    lines = base + ["WSearch state = %s"
+                    % ("running" if state == SERVICE_RUNNING else "stopped")]
+    for root in network_roots:
+        lines.append("%s  network location, not queried; Windows Search "
+                     "does not index it unless Offline Files caches it "
+                     "(UNCONFIRMED)" % root)
+    if state == SERVICE_STOPPED:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Windows Search is stopped, so it reads no project file "
+                   "now. Its Start type is %s, so it may start later." % mode,
+            observed=lines, expected="Project folders excluded from Windows "
+                                     "Search.",
+            impact="")
+    if not local_roots:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Only network project folders were found, and Windows "
+                   "Search does not index those.",
+            observed=lines, expected="Project folders excluded from Windows "
+                                     "Search.",
+            impact="")
+    if error or counts is None or [r for r in local_roots
+                                   if not isinstance(counts.get(r), int)]:
+        return dict(
+            cid="PF-43", category="System", status="Info", measured=False,
+            title=title,
+            result="What Windows Search holds could not be determined.",
+            observed=lines + ["The index query was blocked or timed out, so "
+                              "the items it holds were not measured this "
+                              "run."],
+            expected="The index query answers.",
+            impact="Whether Windows is reading every file in the project "
+                   "folders is neither confirmed nor ruled out.")
+    indexed = []
+    for root in local_roots:
+        found = counts.get(root)
+        shown = ("%d+" % SEARCH_ROW_CAP if found > SEARCH_ROW_CAP
+                 else "%d" % found)
+        lines.append("%s  %s indexed item(s)" % (root, shown))
+        if found:
+            indexed.append(root)
+    if unqueried:
+        lines.append("%d more project folder(s) were not queried" % unqueried)
+    if not indexed:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Windows Search holds no item from the project folders.",
+            observed=lines, expected="Project folders excluded from Windows "
+                                     "Search.",
+            impact="")
+    return dict(
+        cid="PF-43", category="System", status="Info", title=title,
+        result="Windows Search is indexing %d project folder(s)." % len(indexed),
+        observed=lines + ["Microsoft says an index above 400,000 items can "
+                          "slow Windows Search. This check counts only the "
+                          "project folders, up to %d each." % SEARCH_ROW_CAP],
+        expected="Project folders excluded from Windows Search.",
+        impact="The indexer reads every file it crawls, and a file "
+               "geodatabase is many small files, so it can compete with Pro "
+               "for the disk while a project opens or saves (S1, S2). That "
+               "it locks the files is UNCONFIRMED.",
+        fix="Exclude the project folders: Settings > Privacy & security > "
+            "Searching Windows > Exclude folders from enhanced search "
+            "(Windows 11), or Settings > Search > Searching Windows > Add an "
+            "excluded folder (Windows 10).")
 
 
 def decide_gpu_preference(exe, value, readable=True):
@@ -4700,6 +5039,59 @@ class Env(object):
         except Exception:
             return None, None
 
+    def service_state(self, name):
+        """The service's state number (1 stopped, 4 running), or None.
+
+        None is "unknown", and it is the answer to every failure: off
+        Windows, a service that is not installed, or no right to ask. It is
+        read from the service control manager with the numeric state, never
+        from the text of `sc query`, which is localized. Asking for the
+        status of a service starts nothing.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+
+            class ServiceStatus(ctypes.Structure):
+                _fields_ = [("dwServiceType", ctypes.c_ulong),
+                            ("dwCurrentState", ctypes.c_ulong),
+                            ("dwControlsAccepted", ctypes.c_ulong),
+                            ("dwWin32ExitCode", ctypes.c_ulong),
+                            ("dwServiceSpecificExitCode", ctypes.c_ulong),
+                            ("dwCheckPoint", ctypes.c_ulong),
+                            ("dwWaitHint", ctypes.c_ulong)]
+
+            advapi = ctypes.windll.advapi32
+            advapi.OpenSCManagerW.restype = ctypes.c_void_p
+            advapi.OpenSCManagerW.argtypes = [ctypes.c_wchar_p,
+                                              ctypes.c_wchar_p, ctypes.c_ulong]
+            advapi.OpenServiceW.restype = ctypes.c_void_p
+            advapi.OpenServiceW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                            ctypes.c_ulong]
+            advapi.QueryServiceStatus.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ServiceStatus)]
+            advapi.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+            manager = advapi.OpenSCManagerW(None, None, 0x1)
+            if not manager:
+                return None
+            try:
+                service = advapi.OpenServiceW(manager, name, 0x4)
+                if not service:
+                    return None
+                try:
+                    status = ServiceStatus()
+                    if not advapi.QueryServiceStatus(
+                            service, ctypes.pointer(status)):
+                        return None
+                    return int(status.dwCurrentState)
+                finally:
+                    advapi.CloseServiceHandle(service)
+            finally:
+                advapi.CloseServiceHandle(manager)
+        except Exception:
+            return None
+
     def disk(self, root, timeout=None):
         """(total_bytes, free_bytes) for a volume, or None.
 
@@ -4874,6 +5266,44 @@ class Env(object):
             "name = $_.Name; description = $_.InterfaceDescription; state = "
             "$(if ($pm) { [string]$pm.AllowComputerToTurnOffDevice } else "
             "{ $null })} }); ConvertTo-Json -Compress -InputObject $r")
+
+    def index_task_state(self):
+        """The Pro indexing task and server, or (None, reason).
+
+        {"tasks": [{state, result, last_run}] or None,
+         "working_set": [bytes] or None}. Each half is None when its own read
+        failed, so a missing ScheduledTasks module does not hide the process
+        list. State is the number (1 disabled, 3 ready, 4 running). The task
+        name and author are not read: the name ends with the account.
+        """
+        return self._powershell_json(
+            "$t = $null; try { $t = @(Get-ScheduledTask -TaskName "
+            "'ArcGIS*Indexing*' | ForEach-Object { $i = Get-ScheduledTaskInfo "
+            "-InputObject $_ -ErrorAction SilentlyContinue; "
+            "[pscustomobject]@{state = [int]$_.State; result = $(if ($i) "
+            "{ [int64]$i.LastTaskResult } else { $null }); last_run = "
+            "$(if ($i) { $i.LastRunTime.ToString('yyyy-MM-dd HH:mm', "
+            "[Globalization.CultureInfo]::InvariantCulture) } else "
+            "{ $null })} }) } catch { }; $w = $null; try { $w = @(Get-Process "
+            "-Name ArcGISIndexingServer -ErrorAction SilentlyContinue | "
+            "ForEach-Object { [int64]$_.WorkingSet64 }) } catch { }; "
+            "ConvertTo-Json -Compress -InputObject @{tasks = $t; "
+            "working_set = $w}")
+
+    def search_index_counts(self, roots):
+        """({root: items}, None) or (None, reason): Windows Search items per root.
+
+        Read-only, and the caller asks only while WSearch is running: opening
+        Search.CollatorDSO can start a manual-start service, which would be a
+        state change. The command timeout is per query.
+        """
+        data, reason = self._powershell_json(search_index_script(roots))
+        if data is None:
+            return None, reason
+        if (not isinstance(data, list) or len(data) != len(roots)
+                or not all(isinstance(n, int) for n in data)):
+            return None, "the index answered something other than counts"
+        return dict(zip(roots, data)), None
 
     def smb_client(self):
         """The SMB client settings PF-02 reads, as a dict, or (None, reason)."""
@@ -6004,10 +6434,71 @@ def probe_index(env, facts):
         for e in found:
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
+    config = parse_indexing_config(env.read_text(
+        ntpath.join(root, "Config", "IndexingConfig.cfg")))
+    if config is not None:
+        onedrive = onedrive_roots(env)
+        network = env.network_drives()
+        skip = [p.lower() for p in config["excluded"]]
+        config["paths"] = [(p, path_class(p, onedrive, network))
+                           for p in config["paths"] if p.lower() not in skip]
+    task, _reason = env.index_task_state()
+    task = task if isinstance(task, dict) else {}
+    tasks = task.get("tasks")
+    working_set = task.get("working_set")
+    if isinstance(tasks, list):
+        tasks = [t for t in tasks
+                 if isinstance(t, dict) and isinstance(t.get("state"), int)]
+    else:
+        tasks = None
+    if isinstance(working_set, list):
+        working_set = [w for w in working_set if isinstance(w, int)]
+    else:
+        working_set = None
     return note_unreadable(
         decide_index(sum([e.size for e in files]), len(files), connections,
-                     status_stamp, facts.get("settings")),
+                     status_stamp, facts.get("settings"),
+                     {"config": config, "tasks": tasks,
+                      "working_set": working_set}),
         len(unreadable) + len(conn_unreadable))
+
+
+def search_roots(recent):
+    """(local folders, network folders, how many local ones were left out).
+
+    The folder of each recent project, nested ones folded into the folder that
+    holds them: the query matches the whole subtree, so one query covers both.
+    """
+    local = []
+    network = []
+    for path, _when, cls in recent:
+        folder = ntpath.dirname(path.replace("/", "\\"))
+        if len(folder) > 3:
+            folder = folder.rstrip("\\")   # a share root keeps no trailing one
+        target = network if cls == "NETWORK" else local
+        if folder and folder.lower() not in [f.lower() for f in target]:
+            target.append(folder)
+    local = [f for f in local
+             if not [o for o in local if o != f
+                     and f.lower().startswith(o.lower().rstrip("\\") + "\\")]]
+    return (local[:SEARCH_MAX_ROOTS], network[:SEARCH_MAX_ROOTS],
+            max(len(local) - SEARCH_MAX_ROOTS, 0))
+
+
+def probe_search_index(env, facts):
+    start = env.reg(SEARCH_KEY, "Start")
+    local, network, unqueried = search_roots(facts.get("recent") or [])
+    state = None
+    counts = None
+    error = None
+    # The service is asked about only once it could be running, and the index
+    # only while it runs: opening the index can start a manual-start service.
+    if start is not None and start != START_DISABLED and (local or network):
+        state = env.service_state(SEARCH_SERVICE)
+        if state == SERVICE_RUNNING and local:
+            counts, error = env.search_index_counts(local)
+    return decide_search_index(start, state, local, network, counts, error,
+                               env.registry_readable(), unqueried)
 
 
 def probe_gpu_preference(env, facts):
@@ -6362,6 +6853,8 @@ def registrations(env, facts, opts):
          lambda: probe_caches(env, facts)),
         ("PF-08", "ArcGISPro", "Pro search index", False,
          lambda: probe_index(env, facts)),
+        ("PF-43", "System", "Windows Search indexing project folders", False,
+         lambda: probe_search_index(env, facts)),
         ("PF-11", "Hardware", "Graphics card used by Pro", False,
          lambda: probe_gpu_preference(env, facts)),
         ("PF-12", "Hardware", "Memory (RAM)", False,
@@ -8095,7 +8588,7 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None, blobs=None, hostname=""):
+                 dns=None, blobs=None, hostname="", services=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -8120,6 +8613,8 @@ class FakeEnv(Env):
         self._dns = dict(dns or {})
         self._hostname = hostname
         self.text_reads = []
+        self._services = dict(services or {})
+        self.search_queries = []
         self.zip_reads = []
         self.stat_calls = []
         self.written = []
@@ -8264,6 +8759,9 @@ class FakeEnv(Env):
     def power_plan(self):
         return self._power
 
+    def service_state(self, name):
+        return self._services.get(name)
+
     def tcp(self, host, port, timeout_ms):
         if host in self._tcp:
             return self._tcp[host]
@@ -8292,6 +8790,7 @@ class FakeEnv(Env):
 
     def offline_files(self):
         return self._answer("offline_files")
+
     def physical_disks(self, letters):
         self.asked.append(("physical_disks", list(letters)))
         return self._answer("physical_disks")
@@ -8299,6 +8798,13 @@ class FakeEnv(Env):
     def bitlocker(self, letters):
         self.asked.append(("bitlocker", list(letters)))
         return self._answer("bitlocker")
+
+    def index_task_state(self):
+        return self._answer("index_task")
+
+    def search_index_counts(self, roots):
+        self.search_queries.append(list(roots))
+        return self._answer("search_index")
 
     def events(self, log, query, count):
         return self._events.get(log, (None, "no such log on the stand-in "
@@ -8476,6 +8982,7 @@ def fake_healthy():
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro",
                            "PythonCondaEnv": "arcgispro-py3"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
+             SEARCH_KEY: {"Start": 4},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
              GPU_PREFERENCE_KEY:
@@ -8506,7 +9013,10 @@ def fake_healthy():
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
         power=(HIGH_PERFORMANCE_PLAN, "High performance"),
-        ps={"defender": ({"DisableRealtimeMonitoring": False,
+        ps={"index_task": ({"tasks": [{"state": 3, "result": 0,
+                                       "last_run": "2026-09-02 08:00"}],
+                            "working_set": []}, None),
+            "defender": ({"DisableRealtimeMonitoring": False,
                           "HideExclusionsFromLocalAdmins": False,
                           "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
                                             r"C:\Users\*\AppData\Local\ESRI",
@@ -8559,6 +9069,7 @@ def fake_sick():
              PRO_REG_KEY + r"\Settings\Add-In Folders":
                  {r"\\files\gis\addins": ""},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 1},
+             SEARCH_KEY: {"Start": 2},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"}},
@@ -8613,15 +9124,25 @@ def fake_sick():
               r"C:\Program Files\ArcGIS\Pro\bin":
                   [("ArcGISPro.exe", 900000, 30, 0, False)]},
         text={home + r"\user.config": USER_CONFIG_XML % ("True", "3", "FULL",
-                                                         "True")},
+                                                         "True"),
+              index + r"\Config\IndexingConfig.cfg":
+                  "<IndexingConfiguration><MemoryLimit>500</MemoryLimit>"
+                  "<Paths><PathInfo><Path>UNC</Path></PathInfo><PathInfo><Path>"
+                  r"\\files\gis</Path></PathInfo></Paths>"
+                  "</IndexingConfiguration>"},
         procs=["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
         mem=(8.0, 1.0),
+        services={SEARCH_SERVICE: SERVICE_RUNNING},
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
-        ps={"defender": ({"DisableRealtimeMonitoring": False,
+        ps={"search_index": ({projects: SEARCH_ROW_CAP + 1}, None),
+            "index_task": ({"tasks": [{"state": 3, "result": 0x8004131F,
+                                       "last_run": "2026-09-02 08:00"}],
+                            "working_set": [900 * 1024 ** 2]}, None),
+            "defender": ({"DisableRealtimeMonitoring": False,
                           "ExclusionPath": [r"%APPDATA%\ESRI",
                                             r"%ProgramFiles%\ArcGIS\Pro"],
                           "ExclusionProcess": []}, None),
@@ -10262,6 +10783,380 @@ def _self_test_body():
                        {"IndexNetworkConnections": "True"})["status"] == "Warn",
           "indexing network connections warns on its own, because it walks the "
           "share at every startup")
+
+    # ------------------------------------------- PF-08, the indexing server
+    def idx_cfg(paths=("LOCAL", "UNC", "SDE"), enabled="true", memory="500",
+                excluded=""):
+        return ("<IndexingConfiguration><Version>5</Version>"
+                "<IndexingEnabled>%s</IndexingEnabled>"
+                "<IndexLocalContainers>true</IndexLocalContainers>"
+                "<MemoryLimit>%s</MemoryLimit><GlobalFolders></GlobalFolders>"
+                "<IndexFolders><Folder>%s</Folder></IndexFolders>"
+                "<ExcludedPaths>%s</ExcludedPaths><Paths>%s</Paths>"
+                "</IndexingConfiguration>"
+                % (enabled, memory, r"D:\Extra", excluded,
+                   "".join(["<PathInfo><Path>%s</Path><IndexPath>"
+                            r"C:\Users\bob\AppData\Local\ESRI\Index"
+                            "</IndexPath></PathInfo>" % p for p in paths])))
+
+    parsed_cfg = parse_indexing_config(
+        u"\ufeff" + idx_cfg(("LOCAL", "UNC", "SDE", r"\\fs01\gis",
+                             r"C:\Program Files\ArcGIS\Pro\Gallery")))
+    check(parsed_cfg["paths"] == [r"\\fs01\gis",
+                                  r"C:\Program Files\ArcGIS\Pro\Gallery",
+                                  r"D:\Extra"],
+          "the words LOCAL, UNC and SDE in IndexingConfig.cfg are Pro's "
+          "categories, not folders, so they are not read as paths  "
+          "<-- pinned defect")
+    check(parsed_cfg["enabled"] is True and parsed_cfg["memory_mb"] == 500
+          and parsed_cfg["local_containers"] == "true",
+          "the enabled flag, the memory limit and the local-containers flag "
+          "are read, through a byte-order mark")
+    check(parse_indexing_config(idx_cfg(enabled="false"))["enabled"] is False
+          and parse_indexing_config(idx_cfg(enabled="maybe"))["enabled"]
+          is None, "an enabled flag that is neither word is unknown, not off")
+    check(parse_indexing_config(idx_cfg(memory="lots"))["memory_mb"] is None,
+          "and a memory limit that is not a number is unknown")
+    check(parse_indexing_config(idx_cfg(excluded="<Path>D:\\Skip</Path>"))[
+              "excluded"] == ["D:\\Skip"],
+          "excluded folders are read apart from the indexed ones")
+    check(parse_indexing_config("<IndexingConfiguration/>")["paths"] == []
+          and parse_indexing_config("not xml") is None
+          and parse_indexing_config("") is None
+          and parse_indexing_config(None) is None,
+          "a file that is empty, absent or not XML is None, not a traceback")
+
+    check(scrub_profile(r"C:\Users\John Smith\GIS") == r"C:\Users\<user>\GIS"
+          and scrub_profile(r"H:\Users\bob\GIS") == r"H:\Users\<user>\GIS"
+          and scrub_profile(r"\\fs01\gis\bob") == r"\\<host>\gis\bob"
+          and scrub_profile(r"D:\GIS\Users\bob") == r"D:\GIS\Users\bob",
+          "the account name and the file server's name are taken out of a "
+          "path, and a folder that only happens to be called Users is kept  "
+          "<-- pinned defect")
+
+    def task_row(state=3, result=0, last_run="2026-12-07 08:00"):
+        # carries a name and an author, as the machine's own listing would
+        return {"state": state, "result": result, "last_run": last_run,
+                "name": "ArcGIS Pro Indexing user@contoso.com",
+                "author": "CONTOSO\\bob"}
+
+    def idx_extra(tasks=(), working_set=(), config=None):
+        parsed = parse_indexing_config(config) if config else None
+        if parsed is not None:
+            parsed["paths"] = [(p, path_class(p, (), ("H:",)))
+                               for p in parsed["paths"]]
+        return {"config": parsed, "tasks": list(tasks),
+                "working_set": list(working_set)}
+
+    def idx_rec(*args):
+        return make_check(**decide_index(*args))
+
+    def idx_text(rec):
+        return rec["result"] + "\n" + rec["observed"]
+
+    ready = idx_rec(0, 0, 0, "s", {}, idx_extra([task_row()],
+                                                     config=idx_cfg()))
+    check(ready["status"] == "Info"
+          and "scheduled indexing task is active" in ready["result"],
+          "a Ready indexing task is an Info note and never a verdict")
+    check("Ready; last result 0x00000000" in ready["observed"],
+          "with the state and the last result shown")
+    check("scheduled indexing task is active" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(state=4)],
+                                          config=idx_cfg()))["result"],
+          "a Running task is noted too")
+    check("is active" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(state=1)],
+                                          config=idx_cfg()))["result"],
+          "a Disabled task adds no note")
+    check("is active" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row()],
+                                          config=idx_cfg(enabled="false"))
+              )["result"],
+          "and neither does a Ready task whose indexing is switched off in "
+          "the configuration, because it then indexes nothing")
+    check("0x8004131F" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(result=0x8004131F)],
+                                          config=idx_cfg()))["result"],
+          "a last result that is a failure is noted with its hex code")
+    for quiet in (0, 0x41301, 0x41303, 0x41306):
+        check("ended with code" not in idx_rec(
+                  0, 0, 0, "s", {}, idx_extra([task_row(result=quiet)],
+                                              config=idx_cfg()))["result"],
+              "last result 0x%X is not a failure and is not noted" % quiet)
+    check("0x00041303" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(result=0x41303)],
+                                          config=idx_cfg()))["observed"],
+          "though it is still printed in the Found lines")
+    leak = idx_rec(0, 0, 0, "s", {},
+                        idx_extra([task_row(result=0x8004131F)],
+                                  config=idx_cfg()))
+    check("contoso" not in idx_text(leak).lower()
+          and "bob" not in idx_text(leak).lower()
+          and "(<account>)" in leak["observed"],
+          "the task's own name and author never reach the report, only the "
+          "label ArcGIS Pro Indexing (<account>)  <-- pinned defect")
+    unread = idx_rec(0, 0, 0, "s", {}, {"config": None, "tasks": None,
+                                             "working_set": None})
+    check(unread["status"] == "Info"
+          and "Indexing task: not read" in unread["observed"]
+          and "Indexing server: not read" in unread["observed"]
+          and "Indexing configuration file: not read" in unread["observed"]
+          and "look normal" in unread["result"],
+          "a task, a process list and a configuration that could not be read "
+          "say \"not read\" and add nothing to the verdict")
+    check("Indexing task: none found" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([], config=idx_cfg()))["observed"],
+          "an empty task list says none was found")
+
+    unc_cfg = idx_cfg(("LOCAL", r"\\fs01\gis", r"H:\Users\bob\GIS",
+                       r"C:\Users\bob\GIS"))
+    netted = idx_rec(0, 0, 0, "s", {}, idx_extra(config=unc_cfg))
+    check(netted["status"] == "Info"
+          and "indexes 2 network location(s)" in netted["result"]
+          and r"\\<host>\gis" in netted["observed"],
+          "an indexed network path is an Info note when Pro's setting does "
+          "not already warn about it")
+    check("bob" not in idx_text(netted)
+          and r"H:\Users\<user>\GIS" in netted["observed"],
+          "and no account name or server name renders  <-- pinned defect")
+    doubled = idx_rec(0, 0, 0, "s", {"IndexNetworkConnections": "True"},
+                           idx_extra(config=unc_cfg))
+    check(doubled["status"] == "Warn"
+          and "indexes 2 network" not in doubled["result"]
+          and r"\\<host>\gis" in doubled["observed"],
+          "with IndexNetworkConnections already True the Warn is not "
+          "repeated as a second note, and the paths join its Found lines  "
+          "<-- pinned defect")
+    many_unc = idx_cfg(["\\\\fs%02d\\gis" % n for n in range(7)])
+    check("and 2 more indexed network locations" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(config=many_unc))["observed"],
+          "a long list of network paths is capped and says how many more")
+
+    mb = 1024 ** 2
+    check("over its 500.00 MB limit" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[300 * mb, 300 * mb],
+                                          config=idx_cfg()))["result"],
+          "an indexing server above the configured memory limit is noted")
+    check("over its" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[400 * mb],
+                                          config=idx_cfg()))["result"],
+          "and one below it is not")
+    check("over its 2.00 GB limit" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[3 * 1024 * mb]))[
+              "result"],
+          "with no configured limit the proposed 2 GB applies")
+    check("over its" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[1024 * mb]))["result"],
+          "and 1 GB does not")
+    check("over its 2.00 GB limit" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[3 * 1024 * mb],
+                                          config=idx_cfg(memory="9999")))[
+              "result"],
+          "a configured limit above 2 GB never loosens the 2 GB allowance")
+    check("Indexing server: not running" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[]))["observed"],
+          "an indexing server that is not running is reported as that, not "
+          "as an error")
+
+    # the same, through the probe, which reads the cfg file and the task
+    idx_home = r"C:\Users\editor"
+    idx_root = idx_home + r"\AppData\Local\ESRI\Index"
+    idx_env = FakeEnv(
+        envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+        tree={idx_root + r"\Config": [("IndexingConfig.cfg", 900, 1, 0,
+                                       False)]},
+        text={idx_root + r"\Config\IndexingConfig.cfg": idx_cfg(
+            ("LOCAL", r"\\fs01\gis", r"\\fs01\skip", r"H:\Maps"),
+            excluded="<Path>\\\\fs01\\skip</Path>")},
+        netdrives=["H:"],
+        ps={"index_task": ({"tasks": [task_row(result=0x8004131F)],
+                            "working_set": [700 * mb]}, None)})
+    probed = make_check(**probe_index(idx_env, {}))
+    check(probed["status"] == "Info"
+          and "0x8004131F" in probed["result"]
+          and "indexes 2 network location(s)" in probed["result"]
+          and r"\\<host>\skip" not in probed["observed"]
+          and "over its 500.00 MB limit" in probed["result"]
+          and "contoso" not in idx_text(probed).lower(),
+          "the probe reads the configuration, drops an excluded path, "
+          "classes a mapped drive as network, and reads the task and the "
+          "indexing server's memory")
+    idx_blind = FakeEnv(envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+                        ps={"index_task": (None, "no ScheduledTasks module")})
+    blind = make_check(**probe_index(idx_blind, {}))
+    check(blind["status"] == "Info"
+          and "Indexing task: not read" in blind["observed"]
+          and "Indexing server: not read" in blind["observed"]
+          and "Indexing configuration file: not read" in blind["observed"],
+          "a PowerShell read that fails is \"not read\" for the task and the "
+          "process, and a missing configuration file is \"not read\" too")
+    idx_half = FakeEnv(
+        envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+        ps={"index_task": ({"tasks": None, "working_set": [1, "x"]}, None)})
+    half = make_check(**probe_index(idx_half, {}))
+    check("Indexing task: not read" in half["observed"]
+          and "Indexing server working set" in half["observed"],
+          "a task list that failed does not hide the process list")
+    idx_odd = FakeEnv(
+        envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+        ps={"index_task": ({"tasks": [{"state": "x"}, "y", task_row()],
+                            "working_set": "z"}, None)})
+    odd = make_check(**probe_index(idx_odd, {}))
+    check("Indexing task ArcGIS Pro Indexing (<account>): Ready" in
+          odd["observed"] and "Indexing server: not read" in odd["observed"],
+          "rows of the wrong shape are dropped, not trusted")
+
+    # ------------------------------------------- PF-43, Windows Search
+    def pf43(**kw):
+        args = dict(start=2, state=SERVICE_RUNNING, local_roots=[r"C:\GIS"],
+                    network_roots=[], counts={r"C:\GIS": 0}, error=None)
+        args.update(kw)
+        return make_check(**decide_search_index(**args))
+
+    check(pf43(start=None)["status"] == "Skipped"
+          and pf43(start=None)["measured"] is False,
+          "no WSearch service, as on a server without the feature, is "
+          "Skipped and not a verdict")
+    check(pf43(start=None, registry_ok=False)["status"] == "Info"
+          and pf43(start=None, registry_ok=False)["measured"] is False,
+          "and a service list that cannot be read is Info, not \"not "
+          "installed\"")
+    check(pf43(start=4, state=None)["status"] == "Pass"
+          and "disabled" in pf43(start=4)["result"],
+          "a disabled service is a Pass without asking for its state")
+    check(pf43(local_roots=[], counts=None)["status"] == "Pass"
+          and "No project folder" in pf43(local_roots=[])["result"],
+          "no project folder to crawl is a Pass")
+    stopped = pf43(state=SERVICE_STOPPED, counts=None)
+    check(stopped["status"] == "Pass" and "may start later" in stopped["result"]
+          and "2 (automatic)" in stopped["result"],
+          "a stopped service that is not disabled is a Pass with the note "
+          "that it may start later  <-- pinned defect")
+    for weird in (None, 2, 3, 7):
+        check(pf43(state=weird)["status"] == "Info"
+              and pf43(state=weird)["measured"] is False,
+              "a service state of %r is Info and not measured, never a "
+              "Pass" % weird)
+    check(pf43()["status"] == "Pass"
+          and "holds no item" in pf43()["result"],
+          "a running service with no item under the project folders is Pass")
+    over = pf43(counts={r"C:\GIS": SEARCH_ROW_CAP + 1})
+    check(over["status"] == "Info" and "1000+ indexed item(s)" in
+          over["observed"] and "400,000" in over["observed"]
+          and "Settings > Privacy & security" in over["fix"],
+          "1001 rows is Info reading 1000+, with Microsoft's threshold and "
+          "the exclusion path in Settings")
+    check("C:\\GIS  1000 indexed item(s)" in pf43(
+              counts={r"C:\GIS": SEARCH_ROW_CAP})["observed"],
+          "and exactly 1000 rows is shown as 1000, not 1000+")
+    check(pf43(counts={r"C:\GIS": 3, r"D:\X": 0},
+               local_roots=[r"C:\GIS", r"D:\X"])["result"]
+          == "Windows Search is indexing 1 project folder(s).",
+          "only the folders with items are counted in the result")
+    check(pf43(counts=None, error="timed out")["status"] == "Info"
+          and pf43(counts=None, error="timed out")["measured"] is False,
+          "a blocked or timed-out query is Info and not measured")
+    check(pf43(counts={})["measured"] is False,
+          "a count that does not cover every folder is not a measurement")
+    netonly = pf43(local_roots=[], network_roots=[r"\\fs01\gis"], counts=None)
+    check(netonly["status"] == "Pass" and "network location" in
+          netonly["observed"] and "UNCONFIRMED" in netonly["observed"],
+          "a network project folder is reported as not queried, never "
+          "indexed and never a bare Pass")
+    check("2 more project folder(s) were not queried" in
+          pf43(unqueried=2)["observed"],
+          "folders beyond the cap say how many were left out")
+
+    # the probe: what it asks, and what it must not ask
+    class Spy(FakeEnv):
+        asked = []
+
+        def service_state(self, name):
+            Spy.asked.append(name)
+            return FakeEnv.service_state(self, name)
+
+    def pf43_env(start, state, recent, counts=None, cls=Spy):
+        reg = {} if start is None else {SEARCH_KEY: {"Start": start}}
+        spy = cls(reg=reg, services={} if state is None
+                  else {SEARCH_SERVICE: state},
+                  ps={} if counts is None else {"search_index": counts})
+        Spy.asked = []
+        facts = {"recent": recent}
+        return spy, make_check(**probe_search_index(spy, facts))
+
+    recent_rows = [(r"C:\GIS\Roads\Roads.aprx", "t", "LOCAL"),
+                   (r"C:\GIS\Roads\Sub\Sub.aprx", "t", "LOCAL"),
+                   (r"C:\GIS\Roads\Sub\Sub2.aprx", "t", "LOCAL"),
+                   (r"D:\O'Brien\a.aprx", "t", "ONEDRIVE"),
+                   (r"\\fs01\gis\n.aprx", "t", "NETWORK")]
+    spy, rec = pf43_env(2, SERVICE_STOPPED, recent_rows)
+    check(spy.search_queries == [] and rec["status"] == "Pass",
+          "a stopped service is never sent an index query, which could start "
+          "it  <-- pinned defect")
+    spy, rec = pf43_env(4, SERVICE_RUNNING, recent_rows)
+    check(spy.search_queries == [] and Spy.asked == []
+          and rec["status"] == "Pass",
+          "a disabled service is not even asked for its state")
+    spy, rec = pf43_env(None, None, recent_rows)
+    check(spy.search_queries == [] and Spy.asked == []
+          and rec["status"] == "Skipped",
+          "a missing service is not asked either")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, recent_rows,
+                        ({r"C:\GIS\Roads": 5, r"D:\O'Brien": 0}, None))
+    check(spy.search_queries == [[r"C:\GIS\Roads", r"D:\O'Brien"]]
+          and rec["status"] == "Info" and "C:\\GIS\\Roads  5 indexed" in
+          rec["observed"] and "\\\\fs01\\gis  network location" in
+          rec["observed"],
+          "a running service is asked once, for the local folders only, with "
+          "a nested folder folded into its parent and the share left out")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, recent_rows,
+                        (None, "TimeoutExpired"))
+    check(spy.search_queries and rec["status"] == "Info"
+          and rec["measured"] is False,
+          "a query that fails is Info and not measured")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, [(r"\\fs01\gis\n.aprx", "t",
+                                              "NETWORK")])
+    check(spy.search_queries == [] and rec["status"] == "Pass",
+          "with only a share to look at, no query is sent")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, [])
+    check(Spy.asked == [] and rec["status"] == "Pass",
+          "with no project folder at all, the service is not asked")
+    spy, rec = pf43_env(2, None, recent_rows)
+    check(spy.search_queries == [] and rec["measured"] is False,
+          "a service whose state cannot be read is not queried")
+    check(search_roots([]) == ([], [], 0), "no recent project, no folders")
+    check(search_roots([("C:\\a.aprx", "t", "LOCAL"),
+                        ("\\\\fs01\\gis\\b.aprx", "t", "NETWORK")])
+          == (["C:\\"], ["\\\\fs01\\gis"], 0),
+          "a project at the top of a drive keeps its drive root, and a share "
+          "folder loses the trailing backslash  <-- pinned defect")
+    wide = [(r"C:\P\p%d\a.aprx" % n, "t", "LOCAL")
+            for n in range(SEARCH_MAX_ROOTS + 3)]
+    check(search_roots(wide)[2] == 3
+          and len(search_roots(wide)[0]) == SEARCH_MAX_ROOTS,
+          "more folders than the cap are cut and counted")
+    check(search_roots([(r"C:\P\a.aprx", "t", "LOCAL"),
+                        (r"c:\p\b.aprx", "t", "LOCAL")])[0] == [r"C:\P"],
+          "a folder named twice, in two cases, is one folder")
+
+    sql = search_index_sql(r"C:\GIS\O'Brien")
+    check(sql == "SELECT TOP 1001 System.ItemUrl FROM SYSTEMINDEX WHERE "
+                 "SCOPE='file:C:\\GIS\\O''Brien'",
+          "an apostrophe in a project folder is doubled for SQL  "
+          "<-- pinned defect")
+    import base64
+    script = search_index_script([r"C:\GIS\O'Brien", r"D:\Maps"])
+    payload = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", script)
+    check(payload is not None
+          and json.loads(base64.b64decode(payload.group(1)).decode("ascii"))
+          == [sql, search_index_sql(r"D:\Maps")]
+          and "Brien" not in script,
+          "the queries reach PowerShell as base64, so the apostrophe meets "
+          "no PowerShell quoting at all  <-- pinned defect")
+    check("CommandTimeout = %d" % SEARCH_QUERY_SECONDS in script
+          and "Search.CollatorDSO" in script,
+          "the query has a timeout and the Windows Search provider")
 
     nogpu = decide_gpu_preference("e", None)
     check(nogpu["status"] == "Warn",
@@ -11931,6 +12826,7 @@ def _self_test_body():
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
         "DL-15": "Warn", "DL-16": "Warn", "PF-56": "Pass",
         "PF-44": "Warn", "PF-53": "Warn", "PF-58": "Info",
+        "PF-43": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -11962,6 +12858,18 @@ def _self_test_body():
           "folder holding unsaved work is a recovery lead and not churn")
     check("PF-06" not in document["act_first"],
           "and the cache check does not, however stale it is")
+    check("1000+ indexed item(s)" in by_id(document["checks"],
+                                           "PF-43")["observed"]
+          and "Settings > " in by_id(document["checks"], "PF-43")["fix"],
+          "the sick workstation's project folder is indexed by Windows "
+          "Search, shown as 1000+ with the exclusion path")
+    check("0x8004131F" in by_id(document["checks"], "PF-08")["result"]
+          and r"Indexed network location: \\<host>\gis" in by_id(
+              document["checks"], "PF-08")["observed"]
+          and r"\\files" not in by_id(document["checks"],
+                                      "PF-08")["observed"],
+          "the sick workstation's indexing task failure and indexed share "
+          "reach the report, with the file server's name left out")
     check(exit_code(document["checks"]) == 2, "the sick run exits 2")
     check(document["applied"] == [],
           "with --apply absent the applied collection stays empty across a "
@@ -12284,6 +13192,8 @@ def _self_test_body():
           and healthy_status["PF-56"] == "Pass",
           "with no OneDrive project, conflict copies are skipped, OneDrive "
           "support passes, and its short paths pass")
+    check(healthy_status["PF-43"] == "Pass",
+          "and its disabled Windows Search service is a Pass")
     check(healthy["counts"]["Fail"] == 0, "nothing failed")
     check(healthy["counts"]["Warn"] == 0, "and nothing warned")
     check(healthy["fixable"] == [], "so no fix is offered")
@@ -12322,6 +13232,8 @@ def _self_test_body():
           and bare_status["PF-56"] == "Info",
           "with no project list the OneDrive and path-length checks "
           "answer Skipped or Info, never a verdict")
+    check(bare_status["PF-43"] == "Skipped",
+          "a Windows Search service that is not there is Skipped, not a Pass")
     check(sorted([cid for cid, status in bare_status.items()
                   if status in DETERMINED]) == ["DL-12", "PF-11"],
           "exactly two checks can still answer on a machine that reads back "
@@ -12949,7 +13861,7 @@ def _self_test_body():
     check(live._powershell_json("Write-Output 'not json'")[1],
           "and output that is not JSON is a reason too")
     for name in ("defender_preferences", "nic_power", "smb_client",
-                 "offline_files"):
+                 "offline_files", "index_task_state"):
         data, reason = getattr(live, name)()
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
@@ -13586,6 +14498,100 @@ def _self_test_body():
           "a drive query that fails is no drives")
     check(isinstance(live.network_drives(), list),
           "and the real query answers a list on either platform")
+
+    # the service control manager, answered by a stand-in
+    def advapi_fake(state, fail=None):
+        closed = []
+
+        def open_manager(machine, database, access):
+            return None if fail == "manager" else 111
+
+        def open_service(manager, name, access):
+            return None if fail == "service" or name != "WSearch" else 222
+
+        def query(handle, pointer):
+            if fail == "query":
+                return 0
+            pointer.contents.dwCurrentState = state
+            return 1
+
+        def close(handle):
+            closed.append(handle)
+            return 1
+
+        return closed, types.SimpleNamespace(
+            OpenSCManagerW=open_manager, OpenServiceW=open_service,
+            QueryServiceStatus=query, CloseServiceHandle=close)
+
+    closed, fake_scm = advapi_fake(4)
+    check(with_windll(types.SimpleNamespace(advapi32=fake_scm),
+                      lambda: winenv.service_state("WSearch")) == 4
+          and closed == [222, 111],
+          "the service state is the number the control manager gives, and "
+          "both handles are closed, the service first")
+    closed, fake_scm = advapi_fake(1)
+    check(with_windll(types.SimpleNamespace(advapi32=fake_scm),
+                      lambda: winenv.service_state("NoSuchService")) is None
+          and closed == [111],
+          "a service that is not installed is None, and the manager handle "
+          "is still closed")
+    closed, fake_scm = advapi_fake(1, fail="manager")
+    check(with_windll(types.SimpleNamespace(advapi32=fake_scm),
+                      lambda: winenv.service_state("WSearch")) is None
+          and closed == [],
+          "a control manager that will not open is None")
+    closed, fake_scm = advapi_fake(1, fail="query")
+    check(with_windll(types.SimpleNamespace(advapi32=fake_scm),
+                      lambda: winenv.service_state("WSearch")) is None
+          and closed == [222, 111],
+          "a status query that fails is None, with both handles closed")
+    check(with_windll(types.SimpleNamespace(),
+                      lambda: winenv.service_state("WSearch")) is None,
+          "and a Windows without the service API is None, not a traceback")
+    check(offline.service_state("WSearch") is None
+          and offline.search_index_counts([r"C:\GIS"])[0] is None
+          and offline.index_task_state()[0] is None,
+          "off Windows the service, the index and the task all answer "
+          "unknown")
+    state = live.service_state("ProstallNoSuchService")
+    check(state is None, "a service that does not exist is unknown here too")
+    state = live.service_state("WSearch")
+    check(state is None or isinstance(state, int),
+          "and the real Windows Search answers a number or unknown")
+
+    class Scripted(Env):
+        windows = True
+
+        def __init__(self, answer):
+            self.answer = answer
+            self.scripts = []
+
+        def _powershell_json(self, script):
+            self.scripts.append(script)
+            return self.answer
+
+    roots_two = [r"C:\GIS", r"D:\Maps"]
+    check(Scripted(([3, 0], None)).search_index_counts(roots_two)
+          == ({r"C:\GIS": 3, r"D:\Maps": 0}, None),
+          "the counts come back keyed by the folder they were asked about")
+    check(Scripted((None, "blocked")).search_index_counts(roots_two)
+          == (None, "blocked"),
+          "a query PowerShell refused is its reason, not an empty count")
+    for odd_answer in ([3], {"a": 1}, ["x", "y"], 5):
+        check(Scripted((odd_answer, None)).search_index_counts(roots_two)[0]
+              is None,
+              "an answer of %r that is not one count per folder is refused"
+              % (odd_answer,))
+    task_script = Scripted(({"tasks": [], "working_set": []}, None))
+    check(task_script.index_task_state()[0] == {"tasks": [], "working_set": []}
+          and "ArcGIS*Indexing*" in task_script.scripts[0]
+          and "Author" not in task_script.scripts[0]
+          and "$_.Name" not in task_script.scripts[0]
+          and "TaskPath" not in task_script.scripts[0]
+          and "tasklist" not in task_script.scripts[0].lower(),
+          "the task read matches the name by wildcard with no path, and "
+          "never reads the task's name or author, which carry the account  "
+          "<-- pinned defect")
     mapped = fake_healthy()
     mapped._netdrives = ["H:"]
     shell_key = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"

@@ -228,9 +228,13 @@ off, so each host walks the branch the other one takes and the count stays equal
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
 for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement`,
 `Get-SmbClientConfiguration`, `Get-CimInstance` and `Get-Partition` (the disk type under the drives
-Pro uses) and the `Shell.Application` object (BitLocker), `wevtutil qe` for the event logs,
-`tasklist` for the process list and `powercfg /getactivescheme` for the power plan. It reads a
-project file with `zipfile` and never writes one.
+Pro uses), the `Shell.Application` object (BitLocker), `Get-ScheduledTask` and
+`Get-ScheduledTaskInfo` (for Pro's indexing task) and `Get-Process` (for the indexing server),
+`wevtutil qe` for the event logs, `tasklist` for the process list and `powercfg /getactivescheme`
+for the power plan. While Windows Search is running, PowerShell also asks its index how many items
+sit under each project folder (PF-43). It asks the service control manager for the state of that
+service through `advapi32`, and never asks the index while the service is stopped or disabled. It
+reads a project file with `zipfile` and never writes one.
 
 ## The existing alternatives
 
@@ -337,7 +341,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-eight checks. The fifteen that bear on lost edits run first and print first, because
+Thirty-nine checks. The fifteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -369,7 +373,7 @@ silent edit loss outranks every performance finding.
 | PF-04 | The installed release and build. |
 | PF-05 | The display settings, read only. |
 | PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. |
-| PF-08 | The catalog search index, and whether it indexes network connections. |
+| PF-08 | The catalog search index, and whether it indexes network connections. It also reads Pro's scheduled indexing task (state and last result), the indexed paths in `IndexingConfig.cfg`, and the indexing server's memory. These add notes and never a verdict; anything that could not be read says "not read". The task's name carries your account, so it is never read or printed. |
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space (32 GB and 10%) on every volume Pro writes to: the system drive, the install, the cache, TEMP, the conda environments and any local project. A volume that cannot be read is named, never passed. |
@@ -387,6 +391,7 @@ silent edit loss outranks every performance finding.
 | PF-44 | The kind of disk (HDD, SSD or USB) under the drives Pro uses: the system drive, the install folder, the display cache, TEMP and ARCTMPDIR, the conda root and each local recent project. |
 | PF-53 | Where TEMP, TMP and ARCTMPDIR point, in Esri's order, and whether each folder is local and exists. |
 | PF-58 | Whether BitLocker protects the drives Pro uses. `Info` or `Pass`, never a `Warn`. |
+| PF-43 | Whether the Windows Search indexer is crawling your recent project folders. It counts the indexed items under each local folder, up to 1000, and only while the service is running: asking the index can start a stopped service, so a stopped or disabled service is never queried. It is `Pass` or `Info`, never `Warn`, because whether the indexer locks geodatabase files is not established. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -731,7 +736,8 @@ so a profile called `o'brien` still gives a line that parses.
   path, which is measured directly.
 - The event log is read through `wevtutil`, unelevated. The Application and System logs answer
   there. The SMB client connectivity log answered "Access is denied" on the test workstation, so
-  DL-13 names it as unreadable unless the run is elevated. No WMI and no scheduled tasks are read.
+  DL-13 names it as unreadable unless the run is elevated. No WMI is read, and the only scheduled
+  task read is Pro's own indexing task, for PF-08.
 - The `Application Hang` provider name is the one Windows Error Reporting writes, but the test
   workstation had no hang event to read it from. The query that names it ran there and returned
   an empty list, not an error. `Application Error`, `Microsoft-Windows-Kernel-Power` and `EventLog`
