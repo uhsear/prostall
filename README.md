@@ -1,8 +1,9 @@
 # prostall
 
 Diagnose why ArcGIS Pro is slow on this workstation, and never report a finding the machine did
-not produce. Read-only by default: nothing changes, and no host is contacted unless you pass
-`--sde-server` or `--portal`.
+not produce. Read-only by default: nothing changes. By default it contacts ArcGIS Online (or the
+portal `--portal` names), the revocation hosts that portal's certificate names, and the database
+servers named in your `.sde` connection files. `--offline` contacts no host.
 Three flags write: `--report` creates three new files in a folder you name, `--html` writes one web
 page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click.
 
@@ -152,7 +153,7 @@ PASS  when there was a previous value, the undo restores that value rather than 
 ----------------------------------------------------------------------
 the command line: nothing dangerous is on by default
 PASS  --apply is off by default, so a plain run changes nothing  <-- pinned defect
-PASS  and no host is probed by default, so a plain run sends no packet  <-- pinned defect
+PASS  and no host is named by default: prostall picks Pro's default portal and the servers in the .sde files  <-- pinned defect
 PASS  a unique prefix of --apply is refused, so a short flag cannot arm the fix path  <-- pinned defect
 PASS  there is no password option at all: nothing here signs in to anything, and a connection file is never opened
 PASS  --self-test wins over every other flag, so a test run can neither apply a fix, nor probe a host, nor write a file  <-- pinned defect
@@ -230,7 +231,7 @@ python prostall.py --self-test
 ```
 
 `--self-test` needs no ArcGIS install, so you can check the tool before you point it at
-somebody's workstation. It never writes to the registry, and it contacts no host. It reads the
+somebody's workstation. It never writes to the registry, and it contacts no host on the network, with or without `--offline`. It reads the
 registry of the machine it runs on, read-only, binds loopback sockets, writes temporary directories that it removes
 afterwards, and starts a few small child programs of its own. It drives every check through a stand-in
 machine that answers inside the process: a healthy one, a sick one, one that reads back nothing,
@@ -370,8 +371,11 @@ From a command prompt:
 python prostall.py
 ```
 
-That reads the machine and prints the report. Nothing is written and no setting is changed. No
-host is contacted, apart from reading a folder Pro already uses that sits on a share (a project, an
+That reads the machine and prints the report. Nothing is written and no setting is changed. It
+contacts ArcGIS Online (Pro's default portal) unless `--portal` names another, the revocation hosts
+that portal's certificate names, and up to three database servers named in your `.sde` connection
+files (only the SERVER and INSTANCE values are read, never a credential). Add `--offline` to
+contact no host. Apart from that it reads a folder Pro already uses that sits on a share (a project, an
 add-in folder, TEMP, the cache, the log folder, the administrator settings folder, a start-up
 configuration folder, a redirected AppData folder, a conda environment folder or a folder a GIS
 variable such as GDAL_DATA names).
@@ -400,9 +404,10 @@ opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 | `--report DIR` | none | Write the text, JSON and HTML reports into this directory, creating it, and open the HTML report in your browser unless `--no-open` is given. Without it or `--html`, nothing is written. |
 | `--html FILE` | none | Write the report as one web page to this file, creating its folder, and open it in the browser. See [The HTML report](#the-html-report). |
 | `--no-open` | off | Write the HTML report but do not open it. |
-| `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. Give the host name only. A URL, a path, a space, `host,port`, `host:port` or `host\instance` is refused with exit 64. |
+| `--offline` | off | Contact no host: no portal, no database server, no revocation host. The checks that need one are reported as not checked, and the defaults for `--portal` and `--sde-server` are not applied. |
+| `--sde-server HOST` | from `.sde` files | TCP-probe this geodatabase host. Connect only, no credential. Without it prostall tests up to three distinct servers named in the `.sde` connection files it finds, and reports which file each came from. With no `.sde` file, DL-10 and PF-32 report that no enterprise geodatabase connection is in use and list the folders searched. Give the host name only. A URL, a path, a space, `host,port`, `host:port` or `host\instance` is refused with exit 64. |
 | `--sde-port PORT` | `1433` | Port for that probe. A named SQL Server instance listens on its own port, and Oracle or PostgreSQL do not use 1433, so give the port the server really uses. Otherwise DL-10 reports a closed port as a problem. |
-| `--portal HOST` | none | TCP-probe this portal host on 443 (PF-19), and let PF-41 send it one HTTPS `HEAD /` to read its `Date` header. With it, PF-40 also makes a TLS handshake with the portal and a TCP connect to each revocation host it names, and PF-35 fetches a PAC script if Windows has one. Without it none of these is made. Refused like `--sde-server`. |
+| `--portal HOST` | `www.arcgis.com` | TCP-probe this portal host on 443 (PF-19), and let PF-41 send it one HTTPS `HEAD /` to read its `Date` header. With it, PF-40 also makes a TLS handshake with the portal and a TCP connect to each revocation host it names, and PF-35 fetches a PAC script if Windows has one. Without it the portal is ArcGIS Online, `www.arcgis.com`, Pro's default portal, and the report says so. Refused like `--sde-server`. |
 | `--timeout MS` | `4000` | Bound on each network probe. A TCP connect gives the whole bound to each of the first four addresses its name resolves to and tries no later address, so one connect can take up to four times this value. |
 | `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
 
@@ -476,7 +481,7 @@ silent edit loss outranks every performance finding.
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. A share that does not answer within 5 seconds is `Fail` and is not opened again by PF-22 or PF-33. One folder that cannot be listed for another reason makes it `Info`. |
 | PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
-| PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
+| PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. The rendering engine is reported, not graded: Pro 3.5 and 3.6 store it (DirectX12, DirectX11, OpenGL) under the name `StereoscopicMode`, and with no display key (Pro 3.8) the report says DirectX 12, Esri's default (KB 000041173). |
 | PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. A cache on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
 | PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. It also reads Pro's scheduled indexing task (state and last result), the indexed paths in `IndexingConfig.cfg`, and the indexing server's memory. These add notes and never a verdict; anything that could not be read says "not read". The task's name carries your account, so it is never read or printed. |
 | PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (counted the PF-59 way, so software, virtual and emulated display adapters are not counted), because the setting then changes nothing. |
@@ -490,7 +495,7 @@ silent edit loss outranks every performance finding.
 | PF-27 | Symbology that does not refresh after a field calculation. |
 | PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a named environment that is in no conda folder (including the `envs_dirs` folders a `.condarc` names). The `.tar.bz2` backups an environment upgrade leaves are reported as `Info`, safe to delete once the upgraded environment works. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
-| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times, with the DNS suffix search list and the DNS Client timeout events (1014) beside it. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. The lookup time needs `--sde-server`. |
+| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times, with the DNS suffix search list and the DNS Client timeout events (1014) beside it. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. It looks up each server the run tests (`--sde-server`, or the `.sde` files). |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. A folder on a share that does not answer within 5 seconds counts as unreachable. |
 | PF-34 | Whether this is a remote or virtual desktop, and whether a Windows Server host runs more than one active session. Esri does not support several concurrent Pro sessions on one server. |
 | PF-38 | Compatibility settings Windows stores for `ArcGISPro.exe` (run as administrator, an older-Windows mode, a reduced colour mode), read from the user, machine and 32-bit machine keys. A high-DPI setting alone is `Info`. |
@@ -498,7 +503,7 @@ silent edit loss outranks every performance finding.
 | PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
 | PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. A log folder on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
 | PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. A folder on a share is checked with a 5-second deadline, and one that does not answer, or that PF-03 found not answering, is named as such and never called missing. |
-| PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
+| PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Runs unless `--offline` is given with no server, portal or favorites connection file. |
 | PF-59 | The graphics adapters, from the display class key: whether a real card exists, its video memory, whether the displays need more, the driver's age and whether Microsoft supplied it. |
 | PF-36 | How Pro is licensed, read from the `Licensing` key in both the machine and the user hive. Concurrent Use or Float on Pro 3.7 or later is a `Warn`: Esri says Concurrent Use is not valid from 3.7. Leftover Single Use values, an offline license and Concurrent Use on an older Pro are `Info`. No license server is contacted. |
 | PF-41 | Whether Windows Time is set to sync and running, from the registry and the service manager. With `--portal`, also how far this clock is from the portal's `Date` header. |
@@ -512,9 +517,9 @@ silent edit loss outranks every performance finding.
 | PF-51 | How many enabled filter drivers are registered in the antivirus altitude range (320000 to 329999). Two or more is `Info`, never a verdict: registered is not loaded, and a slowdown from two is unconfirmed. |
 | PF-35 | The Windows proxy settings Pro takes its proxy from: a manual proxy, a PAC script, auto-detect (WPAD). With `--portal`, a PAC script is fetched and timed. |
 | PF-37 | Network drives Windows remembers, asked with `WNetGetConnectionW`. A drive that is not connected warns only when a recent project or connection file sits on its letter, and never when the run is elevated. |
-| PF-40 | With `--portal`: whether the revocation and issuer hosts named in the portal's TLS certificate accept a TCP connection. |
+| PF-40 | For the portal (ArcGIS Online unless `--portal` names another): whether the revocation and issuer hosts named in the portal's TLS certificate accept a TCP connection. |
 | PF-42 | The Windows 11 24H2/25H2 slowdown against network shares, from the build and revision numbers and the recent projects. It warns below revision 7705 only when a project is on a share, and says it cannot see the server type. |
-| PF-57 | The kind of network link (wired, Wi-Fi, mobile, VPN or tunnel) Windows uses to reach the `--sde-server` and `--portal` hosts. Skipped without either flag. |
+| PF-57 | The kind of network link (wired, Wi-Fi, mobile, VPN or tunnel) Windows uses to reach the database servers and the portal. Skipped with `--offline`. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -1045,8 +1050,8 @@ so a profile called `o'brien` still gives a line that parses.
 ## Limits
 
 - It reads a workstation. It does not read a server. Nothing here opens a geodatabase, runs a
-  query, or signs in to a portal. The two network probes are TCP connects that send nothing. With
-  `--portal`, PF-41 also sends one HTTPS `HEAD /` with no credential and follows no redirect,
+  query, or signs in to a portal. The two network probes are TCP connects that send nothing. For
+  the portal (ArcGIS Online unless `--portal` names another), PF-41 also sends one HTTPS `HEAD /` with no credential and follows no redirect,
   PF-40 makes a TLS handshake, and PF-35 fetches a PAC script if Windows has one.
   With `--sde-server`, PF-32 also times the name lookup for that host, which asks the DNS server and
   sends nothing to the host. PF-57 reuses that lookup, looks up the `--portal` host once, then

@@ -19,9 +19,11 @@ this fills, from the outside, before the case is opened.
 
 Check by default. A plain run reads and prints. --apply is the only path that
 changes machine state, every applied change prints its own undo, and nothing
-here deletes anything. The network probes are opt-in: without --sde-server and
---portal no host is contacted. With --portal, PF-40 also contacts the hosts
-the portal's certificate names for revocation, and PF-35 fetches a PAC script.
+here deletes anything. By default a run contacts the portal (ArcGIS Online,
+or the one --portal names), the revocation hosts its certificate names (PF-40),
+a PAC script address if Windows has one (PF-35), and up to three database
+servers named in your .sde connection files (only SERVER and INSTANCE are read,
+never a credential). --offline contacts no host.
 The one exception is a folder Pro already uses that lives on a share: a
 project, an add-in folder, TEMP, the cache, the log folder, the administrator
 settings folder, a start-up configuration folder, a redirected AppData folder,
@@ -34,6 +36,7 @@ asked again in the run.
     python prostall.py --self-test
     python prostall.py
     python prostall.py --sde-server gisdb01 --portal gis.example.org --verbose
+    python prostall.py --offline
     python prostall.py --report C:\Temp\properf
     python prostall.py --apply
 
@@ -146,10 +149,14 @@ FIXES_ENABLED = {
 
 # -- Run defaults -------------------------------------------------------------
 # What a run uses when the matching flag is not given. A flag always wins.
-# None for a host means that probe is skipped and no packet is sent.
+# None for a host means prostall picks one: the servers named in the .sde
+# connection files, and Pro's default portal, ArcGIS Online. --offline sends
+# no packet at all.
 SDE_SERVER = None       # --sde-server, such as "gisdb01"
 SDE_PORT = 1433         # --sde-port
 PORTAL = None           # --portal, such as "gis.example.org"
+DEFAULT_PORTAL = "www.arcgis.com"   # Pro's default portal, ArcGIS Online
+OFFLINE = False         # --offline, True contacts no host at all
 TIMEOUT_MS = 4000       # --timeout, the bound on each network probe
 REPORT_DIR = None       # --report, None writes no file
 HTML_FILE = None        # --html, such as r"C:\Temp\prostall.html"
@@ -2651,10 +2658,10 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
             measured=False, title=title,
             result="Not checked: no server name was given.",
             observed="No host was given, so nothing was measured this run. "
-                     "Network probes are opt-in.",
+                     "--offline contacts no host.",
             expected="A reachable host.",
-            fix="To test it, run prostall again with %s <server name>."
-                % flag)
+            fix="To test it, run prostall again without --offline, or with %s "
+                "<server name>." % flag)
     opened, elapsed, error = probe[:3]
     resolve_ms = probe[3] if len(probe) > 3 else None
     kind = tcp_failure_kind(error)
@@ -3046,15 +3053,14 @@ def decide_pro_version(version, real, build, install_dir, exe_present,
 
 
 def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
-    """PF-05. The display settings, read only.
+    """PF-05. The rendering engine, read only.
 
-    None of these cause edit loss. They are the draw-performance levers, and
-    they are here so the report can be diffed against a workstation that is
-    known to be fast.
-
-    Pro 3.8's user.config holds none of the display settings, so a file with
-    none of them gives no verdict: "nothing unusual" would describe data that
-    was never there.
+    Pro 3.5 and 3.6 store the rendering engine (DirectX12, DirectX11,
+    OpenGL) under the name StereoscopicMode, so that value is the engine and
+    never a 3D mode. The engine is shown and not graded. A readable
+    user.config with no display key means Esri's default, DirectX 12 (Esri
+    KB 000041173), which is a measured answer. The other display settings
+    are listed so the report can be diffed against a fast workstation.
     """
     title = "Pro display settings"
     display = ("RenderingMode", "RenderingEngine", "RenderingQuality",
@@ -3092,42 +3098,54 @@ def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
     if config_path:
         lines.insert(0, "user.config read from version folder %s"
                      % (ntpath.basename(ntpath.dirname(config_path)) or "?"))
-    if not present:
+    engine_name = next((n for n in ("RenderingMode", "RenderingEngine",
+                                    "StereoscopicMode")
+                        if values[n] is not None), None)
+    if engine_name is None and admin_state == "unreadable":
         return dict(
             cid="PF-05", category="Display", status="Info", measured=False,
             title=title,
             result="Could not check: this Pro version keeps display "
-                   "settings outside user.config; check Project > Options > "
-                   "Display (labels follow Pro's display language).",
+                   "settings outside user.config, and the administrator "
+                   "settings file could not be read; check Project > "
+                   "Options > Display (labels follow Pro's display "
+                   "language).",
             observed=lines,
             expected="Display settings stored in user.config or in an "
                      "administrator's Pro.settingsConfig.",
             fix="In Pro, open Project > Options > Display to see the "
-                "rendering engine and stereoscopic mode.",
+                "rendering engine.",
             detail="Source: %s" % (config_path or "administrator settings"))
-    stereo = values["StereoscopicMode"]
-    status = "Info"
-    if stereo and stereo.upper() != "OFF":
-        status = "Warn"
+    if engine_name is None:
+        engine = "DirectX 12 (Esri default, not changed in Options)"
+    else:
+        engine = rendering_engine_name(values[engine_name])
+        if values["StereoscopicMode"] is not None and engine_name != (
+                "StereoscopicMode"):
+            lines.append("StereoscopicMode holds %s: Pro stores the "
+                         "rendering engine under that name, not a 3D mode."
+                         % values["StereoscopicMode"])
     return dict(
-        cid="PF-05", category="Display", status=status,
+        cid="PF-05", category="Display", status="Info",
         title=title,
-        result=("Stereoscopic (3D) display mode is on (%s), which slows "
-                "drawing." % stereo if status == "Warn" else
-                "Stereoscopic mode is off; the other display settings are "
-                "listed for comparison and not graded." if stereo else
-                "Display settings were read and are listed for comparison. "
-                "Stereoscopic mode is not stored, so it was not graded."),
+        result="Rendering engine: %s." % engine,
         observed=lines,
-        expected="Stereoscopic mode off and feature caching on. The "
-                 "rendering engine is a per-machine choice that is listed "
-                 "and not graded. None of these cause edit loss.",
-        impact="Makes maps draw more slowly. It does not affect saved data.",
-        fix=("In Pro, open Project > Options > Display and turn off "
-             "stereoscopic mode. Change display settings only there: Pro "
-             "overwrites any hand edit to user.config."
-             if status == "Warn" else ""),
+        expected="The rendering engine is a per-machine choice and is not "
+                 "graded. Esri's advice (KB 000041173): DirectX 12 is the "
+                 "modern default; try DirectX 11 for visual glitches, and "
+                 "OpenGL for crashes and virtual machines. Vulkan is "
+                 "offered from Pro 3.7.",
+        impact="A poor fit between engine and graphics driver makes maps "
+               "draw slowly or glitch. It does not affect saved data.",
+        fix="",
         detail="Source: %s" % (config_path or "administrator settings"))
+
+
+def rendering_engine_name(value):
+    """'DirectX12' -> 'DirectX 12'. user.config keeps the rendering engine
+    under StereoscopicMode on Pro 3.5 and 3.6; any other text stays as is."""
+    found = re.match(r"^(DirectX)\s*(\d+)$", (value or "").strip(), re.I)
+    return "DirectX %s" % found.group(2) if found else value
 
 
 # How deep the cache scan looks. The generated PowerShell uses depth - 1.
@@ -4991,7 +5009,7 @@ def _dns_lookup_record(host, lookup):
             title=title,
             result="Not checked: no server name was given.",
             observed="No host was given, so nothing was measured this run. "
-                     "Network probes are opt-in.",
+                     "--offline contacts no host.",
             expected="A name that resolves quickly.",
             fix="To test it, run prostall again with --sde-server <server "
                 "name>.")
@@ -5250,9 +5268,10 @@ def decide_revocation(portal, cert_error, targets, probes, hidden):
             title=title,
             result="Not checked: no portal name was given.",
             observed="No portal was given, so nothing was measured this run. "
-                     "Network probes are opt-in.",
+                     "--offline contacts no host.",
             expected="Revocation hosts that accept a connection.",
-            fix="To test it, run prostall again with --portal <portal name>.")
+            fix="To test it, run prostall again without --offline, or with "
+                "--portal <portal name>.")
     if cert_error is not None:
         return dict(
             cid="PF-40", category="Network", status="Info", measured=False,
@@ -5613,7 +5632,7 @@ def decide_route(rows):
             title=title,
             result="Not checked: no server name was given.",
             observed="No host was given, so nothing was measured this run. "
-                     "Network probes are opt-in.",
+                     "--offline contacts no host.",
             expected="A wired link to the server.",
             fix="To test it, run prostall again with --sde-server <server "
                 "name> or --portal <host>.")
@@ -11868,32 +11887,98 @@ def probe_crash(env, facts):
                         len(dumps), helpers, folders, missed)
 
 
-def probe_sde_reach(env, facts, opts):
-    host = opts.get("sde_server")
-    port = opts.get("sde_port")
-    probe = env.tcp(host, port, opts["timeout"]) if host else None
-    if probe and len(probe) > 3:
-        # PF-32 runs later, when the DNS cache would answer in 0 ms.
-        facts["dns_first_ms"] = probe[3]
-    found = decide_tcp(
-        "DL-10", "Network", "Connection to the database server",
-        host, port, probe, SDE_LATENCY_WARN_MS,
-        impact="A slow or unreliable connection to the database server turns "
-               "a save into a timeout, and a save that times out can lose "
-               "edits.",
-        fix="Check the network connection and VPN, and test again from a "
-            "wired connection. If it is still slow or closed, give these "
-            "results to the network or database team.",
-        dataloss=True)
-    if found["status"] == "Fail":
-        found["fix"] += (" A named SQL Server instance listens on its own "
-                         "port, and Oracle or PostgreSQL do not use 1433. If "
-                         "the server is one of those, run prostall again "
-                         "with --sde-port <its port>.")
-    return found
+# The ports Esri's database clients use when a connection file names none.
+SDE_DEFAULT_PORTS = {"sqlserver": 1433, "postgresql": 5432, "oracle": 1521}
+SDE_HOSTS_MAX = 3
+SDE_READ_BYTES = 65536
+# The names a .sde file uses for its properties. Only SERVER and INSTANCE are
+# ever kept: the rest sit beside the user name and the saved password.
+SDE_KEYS = frozenset(["SERVER", "INSTANCE", "DBCLIENT", "DATABASE",
+                      "DB_CONNECTION_PROPERTIES", "IS_GEODATABASE", "DBMS",
+                      "AUTHENTICATION_MODE", "VERSION", "USER", "PASSWORD",
+                      "PROJECT_INSTANCE", "ACCOUNT"])
 
 
-def probe_sde_files(env, facts):
+def sde_properties(data):
+    """{"SERVER": ..., "INSTANCE": ...} read from the bytes of a .sde file.
+
+    A .sde file is a compound document whose properties are UTF-16LE
+    strings, each name followed by its value. Both byte alignments are tried
+    and the one that finds more wins. Only SERVER and INSTANCE are returned:
+    a connection file can hold a saved credential, and nothing else in it is
+    kept, shown or compared.
+    """
+    best = {}
+    for start in (0, 1):
+        chunk = data[start:]
+        text = chunk[:len(chunk) // 2 * 2].decode("utf-16-le", "replace")
+        runs = re.findall(r"[\x20-\x7e]{2,}", text)
+        found = {}
+        for key, value in zip(runs, runs[1:]):
+            if (key in ("SERVER", "INSTANCE") and key not in found
+                    and value not in SDE_KEYS):
+                found[key] = value
+        if len(found) > len(best):
+            best = found
+    return best
+
+
+def split_host_port(text):
+    """(host, port, instance) of host, host,port, host:port or host\\instance.
+
+    port is an int or None, instance is a string or None. Uses the same
+    shapes as --sde-server, which _PORT_OR_INSTANCE recognises.
+    """
+    text = text.strip()
+    if _PORT_OR_INSTANCE.match(text):
+        host, sep, rest = re.split(r"([,:\\])", text, maxsplit=1)
+        if sep == "\\":
+            return host, None, rest
+        digits = re.match(r"\d+", rest)
+        return host, int(digits.group(0)) if digits else None, None
+    return text, None, None
+
+
+def sde_target(properties):
+    """The database server a .sde file names, as a dict, or None.
+
+    SERVER comes first, then INSTANCE ("sde:sqlserver:HOST\\INST"). A value
+    with no host in it (Oracle's "sde:oracle11g:/") names nothing to test.
+    dbms is the part between the two colons, or None. A SERVER with no port
+    or instance borrows them from an INSTANCE that names the same host.
+    """
+    found = []
+    for key in ("SERVER", "INSTANCE"):
+        text = (properties.get(key) or "").strip()
+        dbms = None
+        prefix = re.match(r"^sde:([A-Za-z0-9$]+):(.*)$", text)
+        if prefix:
+            dbms, text = prefix.group(1).lower(), prefix.group(2)
+            dbms = re.sub(r"\d+[a-z]*$|\$.*$", "", dbms) or dbms
+        if text.lower() in (".", "(local)"):
+            text = "localhost"
+        host, port, instance = split_host_port(text)
+        if text and not host_problem(host):
+            found.append(dict(host=host, port=port, instance=instance,
+                              dbms=dbms))
+    if not found:
+        return None
+    lead = found[0]
+    for other in found[1:]:
+        if other["host"].lower() == lead["host"].lower():
+            for name in ("port", "instance", "dbms"):
+                lead[name] = lead[name] or other[name]
+    return lead
+
+
+def scan_sde_files(env, facts):
+    """(found, index_copies, stalled, roots) of the .sde files, once per run.
+
+    found is [(path, class)]. DL-10 and PF-32 read their servers from it, and
+    DL-11 lists it, so the folders are walked one time.
+    """
+    if "sde_scan" in facts:
+        return facts["sde_scan"]
     appdata = env.getenv("APPDATA") or ""
     local = env.getenv("LOCALAPPDATA") or ""
     roots = [ntpath.join(appdata, "ESRI", "ArcGISPro", "Favorites"),
@@ -11919,6 +12004,205 @@ def probe_sde_files(env, facts):
             if "\\index\\connections\\" in e.path.lower().replace("/", "\\"):
                 index_copies += 1
     found.sort()
+    facts["sde_scan"] = (found, index_copies, stalled, roots)
+    return facts["sde_scan"]
+
+
+def sde_hosts_from_files(env, found, sde_port):
+    """([target dicts], [notes]) from the .sde files in found, read only.
+
+    At most SDE_HOSTS_MAX distinct hosts, the user's favorites before Pro's
+    own copies. A file that is not on a local drive is not read: an
+    online-only OneDrive file would be downloaded and a share can hang. Each
+    target says which files named it.
+    """
+    ordered = sorted(found, key=lambda row: (
+        "\\index\\connections\\" in row[0].lower().replace("/", "\\"), row[0]))
+    targets = []
+    notes = []
+    for path, cls in ordered:
+        name = ntpath.basename(path)
+        if cls != "LOCAL":
+            notes.append("%s was not read: it is stored on %s." % (name, cls))
+            continue
+        data = env.read_bytes(path, SDE_READ_BYTES)
+        if data is None:
+            notes.append("%s could not be read." % name)
+            continue
+        target = sde_target(sde_properties(data))
+        if target is None:
+            notes.append("%s names no server host." % name)
+            continue
+        for known in targets:
+            if known["host"].lower() == target["host"].lower():
+                known["files"].append(name)
+                break
+        else:
+            if target["port"] is None and target["instance"] is None:
+                target["port"] = (SDE_DEFAULT_PORTS.get(target["dbms"])
+                                  if target["dbms"] != "sqlserver" else None
+                                  ) or sde_port
+            target["files"] = [name]
+            targets.append(target)
+    return targets[:SDE_HOSTS_MAX], notes
+
+
+def resolve_targets(env, facts, opts):
+    """opts with the hosts a run contacts filled in, unless --offline.
+
+    --portal and --sde-server win. Without them the portal is Pro's default,
+    ArcGIS Online, and the database servers are the ones named in the .sde
+    connection files. opts["portal_source"] says why a portal was used. With
+    no .sde file, opts["sde_discovery"] says what was searched, so DL-10 and
+    PF-32 report that and not "no host given". prostall reads no portal list
+    from an administrator's Pro.settingsConfig, so none is preferred.
+    """
+    opts = dict(opts)
+    if opts.get("offline"):
+        return opts
+    if opts.get("portal"):
+        opts["portal_source"] = "--portal"
+    else:
+        opts["portal"] = DEFAULT_PORTAL
+        opts["portal_source"] = "Pro's default portal, ArcGIS Online"
+    if opts.get("sde_server"):
+        return opts
+    try:
+        found, _copies, stalled, roots = scan_sde_files(env, facts)
+        targets, notes = sde_hosts_from_files(env, found, opts["sde_port"])
+    except Exception as exc:
+        found, stalled, roots, targets = [], 1, [], []
+        notes = ["the connection files could not be searched (%s)"
+                 % type(exc).__name__]
+    opts["sde_discovery"] = dict(roots=roots, files=len(found),
+                                 stalled=stalled, notes=notes)
+    if targets:
+        opts["sde_hosts"] = targets
+        opts["sde_server"] = targets[0]["host"]
+    return opts
+
+
+def sde_targets(opts):
+    """The database servers to test: [dict(host, port, instance, dbms, files)].
+
+    From --sde-server, else from the connection files resolve_targets read.
+    """
+    if opts.get("sde_hosts"):
+        return opts["sde_hosts"]
+    if opts.get("sde_server"):
+        return [dict(host=opts["sde_server"], port=opts["sde_port"],
+                     instance=None, dbms=None, files=["--sde-server"])]
+    return []
+
+
+def decide_no_sde(cid, category, title, discovery, dataloss=False):
+    """DL-10 and PF-32 when no server is to be tested, with --offline off.
+
+    Which folders were searched is a measurement. A search that found no
+    file says no enterprise geodatabase connection is in use. One that found
+    files but no server, or that could not finish, says it could not tell.
+    """
+    searched = "Searched for .sde connection files in: %s." % "; ".join(
+        discovery["roots"] or ["(no folder could be searched)"])
+    if discovery["files"] == 0 and not discovery["stalled"]:
+        return dict(
+            cid=cid, category=category, dataloss=dataloss, status="Info",
+            title=title,
+            result="No enterprise geodatabase connection is in use, so there "
+                   "is no database server to test.",
+            observed=[searched, "No .sde connection file was found."],
+            expected="A database server to test, if Pro edits an enterprise "
+                     "geodatabase.",
+            fix="If you use one, run prostall again with --sde-server "
+                "<server name>.")
+    why = (discovery["notes"] or ["a folder did not answer in time"])
+    return dict(
+        cid=cid, category=category, dataloss=dataloss, status="Info",
+        measured=False, title=title,
+        result="Could not check: no database server name could be read from "
+               "the .sde connection files.",
+        observed=[searched, "%d connection file(s) found." % discovery["files"]]
+                 + why,
+        expected="A connection file that names its server.",
+        fix="Run prostall again with --sde-server <server name>.")
+
+
+_TCP_RANK = {"Fail": 3, "Warn": 2, "Pass": 1}
+
+
+def merge_host_records(records, sources):
+    """One record for several hosts: the worst measured one leads.
+
+    Every host's own result and observed line stay, each with the files that
+    named it. Nothing measured means the first record is returned as it is.
+    """
+    measured = [r for r in records if r.get("measured", True)]
+    lead = dict(max(measured, key=lambda r: _TCP_RANK.get(r["status"], 0))
+                if measured else records[0])
+    lead["result"] = " ".join([r["result"] for r in records])
+    lead["observed"] = ["%s  [from %s]" % (_join(r["observed"]), src)
+                        for r, src in zip(records, sources)]
+    return lead
+
+
+def probe_sde_reach(env, facts, opts):
+    targets = sde_targets(opts)
+    if not targets:
+        if opts.get("sde_discovery"):
+            return decide_no_sde("DL-10", "Network",
+                                 "Connection to the database server",
+                                 opts["sde_discovery"], dataloss=True)
+        return decide_tcp("DL-10", "Network", "Connection to the database "
+                          "server", None, None, None, SDE_LATENCY_WARN_MS,
+                          impact="", fix="", dataloss=True)
+    records = []
+    sources = []
+    first_ms = {}
+    for target in targets:
+        host, port = target["host"], target["port"]
+        if port is None:
+            records.append(dict(
+                cid="DL-10", category="Network", dataloss=True,
+                status="Info", measured=False,
+                title="Connection to the database server",
+                result="%s was not tested: it is a named instance (%s), which "
+                       "listens on a port the connection file does not give."
+                       % (host, target["instance"]),
+                observed="%s\\%s has no fixed port in its connection file."
+                         % (host, target["instance"])))
+            sources.append(", ".join(target["files"]))
+            continue
+        probe = env.tcp(host, port, opts["timeout"])
+        if probe and len(probe) > 3:
+            first_ms[host.lower()] = probe[3]
+        records.append(decide_tcp(
+            "DL-10", "Network", "Connection to the database server",
+            host, port, probe, SDE_LATENCY_WARN_MS,
+            impact="A slow or unreliable connection to the database server "
+                   "turns a save into a timeout, and a save that times out "
+                   "can lose edits.",
+            fix="Check the network connection and VPN, and test again from a "
+                "wired connection. If it is still slow or closed, give these "
+                "results to the network or database team.",
+            dataloss=True))
+        sources.append(", ".join(target["files"]))
+    # PF-32 runs later, when the DNS cache would answer in 0 ms.
+    facts["dns_first"] = first_ms
+    if first_ms:
+        facts["dns_first_ms"] = first_ms.get(targets[0]["host"].lower())
+    found = (records[0] if len(records) == 1 and targets[0]["port"]
+             and targets[0]["files"] == ["--sde-server"]
+             else merge_host_records(records, sources))
+    if found["status"] == "Fail":
+        found["fix"] += (" A named SQL Server instance listens on its own "
+                         "port, and Oracle or PostgreSQL do not use 1433. If "
+                         "the server is one of those, run prostall again "
+                         "with --sde-port <its port>.")
+    return found
+
+
+def probe_sde_files(env, facts):
+    found, index_copies, stalled, _roots = scan_sde_files(env, facts)
     facts["sde_files"] = found
     facts["sde_paths"] = [path for path, _cls in found]
     # A favorites folder on a share that did not answer is a skipped folder.
@@ -12474,7 +12758,7 @@ def probe_platform(env, facts):
 def probe_portal(env, facts, opts):
     host = opts.get("portal")
     probe = env.tcp(host, 443, opts["timeout"]) if host else None
-    return decide_tcp(
+    return portal_source_note(opts, decide_tcp(
         "PF-19", "Network", "Connection to the portal",
         host, 443, probe, PORTAL_LATENCY_WARN_MS,
         impact="A slow portal makes sign-in slower, and every portal layer "
@@ -12485,7 +12769,15 @@ def probe_portal(env, facts, opts):
         flag="--portal",
         note="The connect is direct. It does not use the proxy or PAC script "
              "that PF-35 reports, so a portal reached through a proxy can "
-             "behave differently for Pro.")
+             "behave differently for Pro."))
+
+
+def portal_source_note(opts, record):
+    """The record with a line saying which portal was used and why."""
+    if opts.get("portal") and opts.get("portal_source"):
+        record["observed"] = ("%s\nPortal used: %s (%s)." % (
+            _join(record["observed"]), opts["portal"], opts["portal_source"]))
+    return record
 
 
 PROFILE_LIST_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
@@ -12752,7 +13044,9 @@ def probe_odbc(env, facts, opts):
     drivers = env.reg_subkeys(ODBC_DRIVERS_KEY)
     traces = [(scope, key) for scope, key in ODBC_TRACE_KEYS
               if "%s" % env.reg(key, "Trace") == "1"]
-    named = bool(opts.get("sde_server")) and opts.get("sde_port") == 1433
+    named = bool([t for t in sde_targets(opts)
+                  if t["dbms"] in (None, "sqlserver")
+                  and t["port"] in (1433, None)])
     return decide_odbc(env.registry_readable(), drivers, traces, named)
 
 
@@ -12764,7 +13058,7 @@ def dns_events_query():
 
 
 def probe_dns(env, facts, opts):
-    host = opts.get("sde_server")
+    targets = sde_targets(opts)
     suffixes = None
     if env.registry_readable():
         listed = (env.reg(DNS_POLICY_KEY, "SearchList")
@@ -12776,13 +13070,33 @@ def probe_dns(env, facts, opts):
     names = None if error else dns_query_names(text)
     if names is None and not error:
         error = "the reply was not XML"
-    lookup = None
-    if host:
-        addresses, elapsed, lookup_error = env.resolve(host)
-        first = facts.get("dns_first_ms")
-        lookup = (addresses, elapsed if first is None else first,
-                  lookup_error)
-    return decide_dns(host, lookup, suffixes, names, error)
+    if not targets:
+        if opts.get("sde_discovery"):
+            found = decide_no_sde("PF-32", "Network",
+                                  "Name lookup for the database server",
+                                  opts["sde_discovery"])
+            found["observed"] = (found["observed"]
+                                 + dns_context(None, suffixes, names,
+                                               error)[0])
+            return found
+        return decide_dns(None, None, suffixes, names, error)
+    records = []
+    by_host = facts.get("dns_first") or {}
+    for target in targets:
+        key = target["host"].lower()
+        addresses, elapsed, lookup_error = env.resolve(target["host"])
+        first = by_host.get(key)
+        if first is None and key == (opts.get("sde_server") or "").lower():
+            first = facts.get("dns_first_ms")
+        if first is not None:
+            elapsed = first
+        records.append(decide_dns(target["host"],
+                                  (addresses, elapsed, lookup_error),
+                                  suffixes, names, error))
+    if len(records) == 1:
+        return records[0]
+    return merge_host_records(records,
+                              [", ".join(t["files"]) for t in targets])
 
 
 def probe_proxy(env, facts, opts):
@@ -12812,13 +13126,14 @@ def probe_revocation(env, facts, opts):
         return decide_revocation(None, None, [], [], 0)
     cert, error = env.peer_cert(portal, 443, opts["timeout"])
     if not cert:
-        return decide_revocation(portal, error or "no certificate", [], [], 0)
+        return portal_source_note(opts, decide_revocation(
+            portal, error or "no certificate", [], [], 0))
     targets = revocation_targets(cert)
     probed = targets[:REVOCATION_HOSTS_MAX]
     probes = [env.tcp(host, port, opts["timeout"])
               for host, port, _kinds in probed]
-    return decide_revocation(portal, None, probed, probes,
-                             len(targets) - len(probed))
+    return portal_source_note(opts, decide_revocation(
+        portal, None, probed, probes, len(targets) - len(probed)))
 
 
 def probe_addins(env, facts):
@@ -13287,8 +13602,8 @@ def probe_bfs(env, facts):
 
 def probe_route(env, facts, opts):
     rows = []
-    for label, host in (("database server", opts.get("sde_server")),
-                        ("portal", opts.get("portal"))):
+    hosts = [("database server", t["host"]) for t in sde_targets(opts)]
+    for label, host in hosts + [("portal", opts.get("portal"))]:
         if not host:
             continue
         addresses, _ms, error = env.resolve(host)
@@ -13635,6 +13950,7 @@ def run_checks(env, opts):
     """
     checks = []
     facts = {}
+    opts = resolve_targets(env, facts, opts)
     enabled = opts.get("checks_enabled") or {}
     for cid, category, title, dataloss, probe in registrations(env, facts,
                                                                opts):
@@ -16545,7 +16861,7 @@ def fake_release(version, real, exe, updates=()):
 
 
 DEFAULT_OPTS = {"sde_server": None, "sde_port": 1433, "portal": None,
-                "timeout": 4000, "apply": False}
+                "timeout": 4000, "apply": False, "offline": True}
 
 
 def opts_with(**kwargs):
@@ -16578,7 +16894,7 @@ _QUIET_DEFAULTS = (("SDE_SERVER", None), ("PORTAL", None),
                    ("REPORT_DIR", None), ("HTML_FILE", None),
                    ("OPEN_HTML", False), ("ALLOW_APPLY", True),
                    ("HTML_ORG_NAME", ""), ("CHECKS_ENABLED", True),
-                   ("FIXES_ENABLED", True))
+                   ("FIXES_ENABLED", True), ("OFFLINE", True))
 
 
 # The running self-test's tallies, so a body that dies midway still ends with
@@ -18631,11 +18947,41 @@ def _self_test_body():
         check("nothing unusual" not in decide_rendering("c", some)["result"],
               "PF-05 never says nothing unusual over %s: it grades only "
               "stereoscopic mode  <-- pinned defect" % sorted(some))
-    check("not stored, so it was not graded" in decide_rendering(
-        "c", {"RenderingMode": "DirectX12"})["result"],
-          "and with stereoscopic mode absent it says that mode was not graded")
-    check(decide_rendering("c", {"StereoscopicMode": "FULL"})["status"] == "Warn",
-          "stereoscopic mode left on warns")
+    check(decide_rendering("c", {"RenderingMode": "DirectX12"})["result"]
+          == "Rendering engine: DirectX 12.",
+          "the engine is reported by name and never graded")
+    for stored in ("DirectX12", "DirectX11", "OpenGL", "Vulkan"):
+        got = decide_rendering("c", {"StereoscopicMode": stored})
+        check(got["status"] == "Info" and got["measured"] if "measured" in got
+              else got["status"] == "Info",
+              "StereoscopicMode %s is the rendering engine and is never a "
+              "Warn: Pro 3.5 and 3.6 store the engine under that name  "
+              "<-- pinned defect" % stored)
+    check(decide_rendering("c", {"StereoscopicMode": "DirectX12"})["result"]
+          == "Rendering engine: DirectX 12."
+          and "Stereoscopic (3D)" not in decide_rendering(
+              "c", {"StereoscopicMode": "DirectX12"})["result"],
+          "a DirectX12 StereoscopicMode is reported as the engine, not as a "
+          "3D display mode  <-- pinned defect")
+    check(decide_rendering("c", {"StereoscopicMode": "Vulkan"})["result"]
+          == "Rendering engine: Vulkan.",
+          "an engine name that is not DirectX is shown as stored")
+    default = decide_rendering("c", {"CreateProjectBackups": "True"})
+    check(default["status"] == "Info" and "measured" not in default
+          and default["result"] == "Rendering engine: DirectX 12 (Esri "
+          "default, not changed in Options)."
+          and "KB 000041173" in default["expected"]
+          and "OpenGL for crashes" in default["expected"],
+          "a readable user.config with no display key reports Esri's default "
+          "engine as a measured Info, with the KB advice  <-- pinned defect")
+    check(decide_rendering("c", {}, {}, "unreadable")["measured"] is False,
+          "with no display key and an unreadable administrator file the "
+          "default is not claimed")
+    check("not a 3D mode" in "\n".join(decide_rendering(
+        "c", {"RenderingMode": "DirectX11", "StereoscopicMode": "DirectX12"}
+    )["observed"]),
+          "when both names are stored the observed lines say the "
+          "StereoscopicMode value is an engine")
     check(all([n in "\n".join(decide_rendering("c", {})["observed"])
                for n in ("RenderingMode", "StereoscopicMode", "EnableVSync")]),
           "and every setting it looked for is listed, present or not, so the "
@@ -22393,7 +22739,7 @@ def _self_test_body():
     expected_run = {
         "DL-00": "Pass", "DL-03": "Info", "DL-05": "Fail", "DL-06": "Fail",
         "DL-07": "Warn", "DL-08": "Warn", "DL-09": "Warn", "DL-10": "Fail",
-        "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Warn",
+        "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Info",
         "PF-06": "Warn", "PF-07": "Warn", "PF-08": "Warn", "PF-11": "Warn",
         "PF-12": "Fail", "PF-13": "Warn", "PF-15": "Warn", "PF-19": "Warn",
         "PF-26": "Warn", "PF-27": "Info",
@@ -23551,7 +23897,16 @@ def _self_test_body():
           "--apply is off by default, so a plain run changes nothing  "
           "<-- pinned defect")
     check(args.sde_server is None and args.portal is None,
-          "and no host is probed by default, so a plain run sends no packet  "
+          "and no host is named by default: prostall picks Pro's default "
+          "portal and the servers in the .sde files  <-- pinned defect")
+    shipped = globals()["OFFLINE"]
+    globals()["OFFLINE"] = False
+    try:
+        shipped_args = _parse([])
+    finally:
+        globals()["OFFLINE"] = shipped
+    check(shipped_args.offline is False and _parse(["--offline"]).offline,
+          "by default hosts are contacted, and --offline turns that off  "
           "<-- pinned defect")
     check(args.report is None and args.html is None, "and writes no file")
     check(args.no_open is False, "and an HTML report opens by default")
@@ -23633,7 +23988,8 @@ def _self_test_body():
                   "OPEN_HTML": True, "ALLOW_APPLY": False,
                   "HTML_ORG_NAME": "Example County GIS",
                   "CHECKS_ENABLED": dict(CHECKS_ENABLED, **{"DL-13": False}),
-                  "FIXES_ENABLED": dict(FIXES_ENABLED, **{"AP-02": False})}
+                  "FIXES_ENABLED": dict(FIXES_ENABLED, **{"AP-02": False}),
+                  "OFFLINE": False}
     probed = []
     seen = {}
 
@@ -24565,10 +24921,11 @@ def _self_test_body():
             Env.tcp = real_tcp
         return result, printed, hosts
 
-    code, printed, json_probes = captured_probes(lambda: main(["--json"]))
+    code, printed, json_probes = captured_probes(
+        lambda: main(["--json", "--offline"]))
     check(json_probes == [],
-          "the live run attempts no tcp probe: no host is named, so no "
-          "packet is sent  <-- pinned defect")
+          "--offline sends no packet: the live run attempts no tcp probe  "
+          "<-- pinned defect")
     check(code in (0, 1, 2, 3),
           "a real run exits 0, 1, 2 or 3, whatever this machine turns out to "
           "be")
@@ -24593,9 +24950,9 @@ def _self_test_body():
     try:
         code, printed, report_probes = captured_probes(
             lambda: main(["--report", os.path.join(report_dir, "out"),
-                          "--verbose", "--no-open"]))
+                          "--verbose", "--no-open", "--offline"]))
         check(report_probes == [],
-              "the live --report run probes no host either")
+              "the live --report run with --offline probes no host either")
         written = sorted(os.listdir(os.path.join(report_dir, "out")))
         check(len(written) == 3,
               "--report writes exactly three files, and creates the directory")
@@ -28571,9 +28928,10 @@ def _self_test_body():
     unread_stereo = attempt(lambda: make_check(**decide_rendering(
         "c", None, locked, "ok")))
     check(not isinstance(unread_stereo, Exception)
-          and unread_stereo["status"] == "Warn",
-          "and a locked stereoscopic mode still warns when user.config is "
-          "unreadable")
+          and unread_stereo["status"] == "Info"
+          and unread_stereo["result"] == "Rendering engine: Full.",
+          "and a locked StereoscopicMode value is shown as stored, not "
+          "graded, when user.config is unreadable")
     unread_rendering = decide_rendering("c", None, admin, "ok")
     check(unread_rendering.get("measured", True) is not False
           and "RenderingMode = DirectX  (set by administrator, locked)"
@@ -28599,26 +28957,28 @@ def _self_test_body():
           "and the report says which version folder it read")
     r38 = view(decide_rendering(r"C:\u\3.8.0.0\user.config",
                                 parse_user_config(USER_CONFIG_38_XML)))
-    check(r38["status"] == "Info" and r38["measured"] is False
+    check(r38["status"] == "Info" and r38["measured"]
           and "nothing unusual" not in r38["result"]
-          and "outside user.config" in r38["result"]
-          and "Project > Options > Display" in r38["result"]
+          and "DirectX 12 (Esri default, not changed in Options)"
+          in r38["result"]
           and "RenderingMode: not stored in user.config" in r38["observed"],
-          "a 3.8 user.config holds no display setting, so PF-05 is Info and "
-          "unmeasured and never says nothing unusual  <-- pinned defect")
+          "a 3.8 user.config holds no display setting, so PF-05 reports "
+          "Esri's default engine, DirectX 12, as a measured Info  "
+          "<-- pinned defect")
     check("stable driver" not in r36["expected"],
           "the expected text no longer promises a stable driver path")
     check(view(decide_rendering(r"C:\u\user.config",
                                 {"RenderingEngine": "DirectX11"}))["measured"],
           "the older RenderingEngine name still counts as a display setting")
     stereo = view(decide_rendering(None, {}, locked, "ok"))
-    check(stereo["status"] == "Warn" and "administrator" in stereo["detail"]
-          and "(Full)" in stereo["result"],
-          "stereoscopic mode set by the administrator warns even with no "
-          "user.config")
+    check(stereo["status"] == "Info" and "administrator" in stereo["detail"]
+          and "Full" in stereo["result"],
+          "a StereoscopicMode set by the administrator is shown, and not "
+          "graded, even with no user.config")
     over = view(decide_rendering(r"C:\u\user.config",
                                  {"StereoscopicMode": "Off"}, locked, "ok"))
-    check(over["status"] == "Warn" and "overridden" in over["observed"],
+    check(over["status"] == "Info" and "overridden" in over["observed"]
+          and over["result"] == "Rendering engine: Full.",
           "a locked administrator value overrides the user's Off")
     check(view(decide_rendering(r"C:\u\user.config", {},
                                 {("Display", "RenderingMode"): ("DirectX",
@@ -32583,6 +32943,162 @@ def _self_test_body():
               "Move the whole local cache aside"],
           "and each skips the cache rather than running against nothing")
 
+    # ------------------------------------- default hosts: portal and .sde files
+    print("-" * 70)
+    print("default hosts: Pro's portal and the servers named in .sde files")
+
+    def sde_bytes(server, instance, shift=0):
+        """A .sde file the way Pro writes one: an OLE header, then each
+        property name and value as UTF-16LE, with a credential beside them."""
+        body = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 24 + b"\x03" * shift
+        for key, value in (("SERVER", server), ("INSTANCE", instance),
+                           ("DBCLIENT", "sqlserver"), ("DATABASE", "gis"),
+                           ("USER", "svc_gis"), ("PASSWORD", "s3cretValue"),
+                           ("AUTHENTICATION_MODE", "DBMS")):
+            body += (u"\x00\x00" + key + u"\x00\x00" + value
+                     + u"\x00\x00").encode("utf-16-le")
+        return body + b"\x00" * 64
+
+    props = sde_properties(sde_bytes("gisdb01", "sde:sqlserver:gisdb01"))
+    check(props == {"SERVER": "gisdb01", "INSTANCE": "sde:sqlserver:gisdb01"},
+          "a .sde file gives its SERVER and INSTANCE and nothing else: the "
+          "user name and password beside them are never kept  <-- pinned defect")
+    check(sde_properties(sde_bytes("gisdb01", "sde:sqlserver:gisdb01", 1))
+          == props and sde_properties(b"") == {}
+          and sde_properties(b"not a connection file") == {},
+          "the strings are found at an odd byte offset too, and a file that "
+          "is not one gives nothing")
+    forms = [
+        ({"SERVER": "gisdb01"}, ("gisdb01", None, None, None)),
+        ({"SERVER": "gisdb01,1500"}, ("gisdb01", 1500, None, None)),
+        ({"SERVER": "gisdb01:1600"}, ("gisdb01", 1600, None, None)),
+        ({"SERVER": "gisdb01", "INSTANCE": "sde:sqlserver:gisdb01\\GIS"},
+         ("gisdb01", None, "GIS", "sqlserver")),
+        ({"INSTANCE": "sde:sqlserver:db2\\GIS"}, ("db2", None, "GIS",
+                                                 "sqlserver")),
+        ({"INSTANCE": "sde:postgresql:pg1,5433"}, ("pg1", 5433, None,
+                                                   "postgresql")),
+        ({"SERVER": "(local)"}, ("localhost", None, None, None)),
+        ({"SERVER": "", "INSTANCE": "sde:oracle11g:/"}, None),
+        ({"SERVER": "http://x/y"}, None),
+        ({}, None)]
+    for given, want in forms:
+        got = sde_target(given)
+        check((got is None and want is None) or (
+                  got is not None and want is not None
+                  and (got["host"], got["port"], got["instance"],
+                       got["dbms"]) == want),
+              "the connection file values %r give the server %r"
+              % (given, want))
+
+    fav = r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro\Favorites"
+
+    def sde_machine(files):
+        env = fake_healthy()
+        env._tree[_norm(fav)] = (fav, [(n, 3072, 3, 0, False)
+                                       for n in sorted(files)])
+        for name, data in files.items():
+            env._blobs[_norm(fav + "\\" + name)] = data
+        calls = []
+        real_tcp = env.tcp
+        env.tcp = lambda host, port, ms: (calls.append((host, port)),
+                                          real_tcp(host, port, ms))[1]
+        env.calls = calls
+        return env
+
+    five = dict(("c%d.sde" % n, sde_bytes("db%d" % n,
+                                          "sde:sqlserver:db%d" % n))
+                for n in range(5))
+    five["dup.sde"] = sde_bytes("DB0", "sde:sqlserver:DB0")
+    env = sde_machine(five)
+    env._tcp.update(dict([("db%d" % n, (True, 20, None, 4)) for n in range(5)]))
+    env._dns.update(dict([("db%d" % n, (["10.0.0.%d" % n], 4, None))
+                          for n in range(5)]))
+    doc = run(env, opts_with(offline=False))["checks"]
+    dl10, pf19 = by_id(doc, "DL-10"), by_id(doc, "PF-19")
+    db_calls = [h for h, _p in env.calls if h.startswith("db")]
+    check(db_calls == ["db0", "db1", "db2"]
+          and ("db0", 1433) in env.calls,
+          "with no --sde-server, DL-10 tests the first three distinct hosts "
+          "from the .sde files and no more  <-- pinned defect")
+    check(dl10["status"] == "Pass" and "[from c0.sde, dup.sde]"
+          in dl10["observed"] and "[from c2.sde]" in dl10["observed"],
+          "and the report says which file each host came from, naming both "
+          "files for a host two files share")
+    check(("www.arcgis.com", 443) in env.calls
+          and "Portal used: www.arcgis.com (Pro's default portal, ArcGIS "
+              "Online)." in pf19["observed"],
+          "with no --portal the portal is ArcGIS Online and the report says "
+          "so  <-- pinned defect")
+    check(by_id(doc, "PF-32")["measured"] is not False
+          and by_id(doc, "PF-32")["status"] in ("Pass", "Warn", "Info")
+          and "db0" in _join(by_id(doc, "PF-32")["observed"]),
+          "PF-32 looks the servers up too")
+    check(env.written == [],
+          "reading connection files writes nothing")
+    named = sde_machine({"n.sde": sde_bytes("sqlbox",
+                                            "sde:sqlserver:sqlbox\\GIS")})
+    named_run = by_id(run(named, opts_with(offline=False))["checks"], "DL-10")
+    check([h for h, _p in named.calls if h == "sqlbox"] == []
+          and named_run["measured"] is False
+          and "named instance" in named_run["result"],
+          "a named instance has no fixed port, so DL-10 does not connect to "
+          "1433 and call it a failure  <-- pinned defect")
+    pg = sde_machine({"p.sde": sde_bytes("pgbox", "sde:postgresql:pgbox")})
+    run(pg, opts_with(offline=False))
+    check(("pgbox", 5432) in pg.calls,
+          "a PostgreSQL connection file is tested on 5432, not 1433")
+    given = sde_machine(five)
+    run(given, opts_with(offline=False, sde_server="given1",
+                         portal="gis.example.org"))
+    check([h for h, _p in given.calls if h.startswith("db")] == []
+          and ("gis.example.org", 443) in given.calls
+          and ("www.arcgis.com", 443) not in given.calls,
+          "--sde-server and --portal win over the defaults")
+    pf19_flag = by_id(run(sde_machine({}), opts_with(
+        offline=False, portal="gis.example.org"))["checks"], "PF-19")
+    check("(--portal)" in pf19_flag["observed"],
+          "a portal given with --portal says it came from --portal")
+    offline = sde_machine(five)
+    off_doc = run(offline, opts_with(offline=True))["checks"]
+    check(offline.calls == [] and by_id(off_doc, "DL-10")["status"]
+          == "Skipped" and by_id(off_doc, "PF-19")["status"] == "Skipped",
+          "--offline sends no packet and applies neither default  "
+          "<-- pinned defect")
+    none = sde_machine({})
+    none_doc = run(none, opts_with(offline=False))["checks"]
+    for cid in ("DL-10", "PF-32"):
+        rec = by_id(none_doc, cid)
+        check(rec["status"] == "Info" and rec.get("measured", True)
+              and "No enterprise geodatabase connection is in use"
+              in rec["result"] and "Favorites" in _join(rec["observed"]),
+              "%s with no .sde file is a measured Info that lists the "
+              "folders searched, not a 'not checked'  <-- pinned defect"
+              % cid)
+    gone = sde_machine({"g.sde": sde_bytes("gone1", "sde:sqlserver:gone1")})
+    del gone._blobs[_norm(fav + "\\g.sde")]
+    gone_rec = by_id(run(gone, opts_with(offline=False))["checks"], "DL-10")
+    check(gone_rec["measured"] is False
+          and "g.sde could not be read" in _join(gone_rec["observed"]),
+          "a .sde file that cannot be read is named, not skipped silently")
+    cloud = sde_machine({"o.sde": sde_bytes("cloud1", "sde:sqlserver:cloud1")})
+    cloud_scan = scan_sde_files(cloud, {})
+    cloud_hosts, cloud_notes = sde_hosts_from_files(
+        cloud, [(path, "ONEDRIVE") for path, _c in cloud_scan[0]], 1433)
+    check(cloud_hosts == [] and "stored on ONEDRIVE" in cloud_notes[0],
+          "a .sde file in OneDrive is not opened, so it is not downloaded")
+    broken = sde_machine({})
+    broken.scan = lambda *a, **k: 1 / 0
+    broken_rec = by_id(run(broken, opts_with(offline=False))["checks"],
+                       "DL-10")
+    check(broken_rec["measured"] is False,
+          "a search of the connection folders that raises is not 'none in use'")
+    bad = sde_machine({"x.sde": b"junk"})
+    bad_rec = by_id(run(bad, opts_with(offline=False))["checks"], "DL-10")
+    check(bad_rec["measured"] is False and "x.sde names no server"
+          in _join(bad_rec["observed"]),
+          "a .sde file that names no server is not 'none in use'")
+
     # ---------------------------------------------- the README names the tool
     readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "README.md")
@@ -32793,9 +33309,10 @@ def _self_test_body():
           and verdict("3.7", "PF-05")[0] == "Info",
           "a Vulkan engine on 3.7 is shown as read and not graded")
     check(verdict("3.8", "PF-05")[0] == "Info"
-          and not matrix.get("3.8", {}).get("PF-05", {}).get("measured", True),
-          "the 3.8 user.config holds no display setting, so PF-05 gives no "
-          "verdict there")
+          and matrix.get("3.8", {}).get("PF-05", {}).get("measured", True)
+          and "Esri default" in verdict("3.8", "PF-05")[1],
+          "the 3.8 user.config holds no display setting, so PF-05 reports "
+          "Esri's default engine there")
     for label in ("3.7", "an unknown release"):
         status, _r, observed = verdict(label, "DL-05")
         check(status == "Fail" and SOURCE_PRO not in observed
@@ -33002,14 +33519,20 @@ def _parse(argv):
         description="Diagnose why ArcGIS Pro is slow on this workstation, and "
                     "never report a finding the machine did not produce.",
         epilog="Check by default. Without --apply nothing on the machine "
-               "changes, and without --sde-server or --portal no host is "
-               "contacted, apart from reading a folder Pro already uses that "
-               "lives on a share (a project, an add-in folder, TEMP, the "
-               "cache, the log folder, the administrator settings folder, a "
-               "start-up configuration folder, a redirected AppData folder, "
-               "a conda environment folder or a folder a GIS variable such "
-               "as GDAL_DATA names). Connection files are "
-               "recorded by path and never opened.")
+               "changes. By default the hosts contacted are the portal "
+               "(ArcGIS Online unless --portal names another), the "
+               "revocation hosts its certificate names, and the database "
+               "servers named in your .sde connection files (up to three; "
+               "only SERVER and INSTANCE are read, never a credential). "
+               "--offline contacts no host. Prostall also reads a folder "
+               "Pro already uses that lives on a share (a project, an "
+               "add-in folder, TEMP, the cache, the log folder, the "
+               "administrator settings folder, a start-up configuration "
+               "folder, a redirected AppData folder, a conda environment "
+               "folder or a folder a GIS variable such as GDAL_DATA names). "
+               "On Windows without administrator rights it asks Windows "
+               "once (a UAC prompt) to read Defender's exclusion list, and "
+               "--no-elevate skips that prompt.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     ap.add_argument("--verbose", action="store_true",
@@ -33032,7 +33555,8 @@ def _parse(argv):
     ap.add_argument("--sde-server", dest="sde_server", metavar="HOST",
                     default=SDE_SERVER,
                     help="TCP-probe this enterprise geodatabase host. Connect "
-                         "only, no credential. Without it the probe is skipped.")
+                         "only, no credential. Without it prostall tests the "
+                         "servers named in your .sde connection files.")
     ap.add_argument("--sde-port", dest="sde_port", type=int, default=SDE_PORT,
                     metavar="PORT",
                     help="port for the geodatabase probe (default %d)"
@@ -33041,7 +33565,12 @@ def _parse(argv):
                     help="TCP-probe this portal host on 443, check the hosts "
                          "its certificate names for revocation (PF-40), and "
                          "fetch a PAC script if Windows has one (PF-35). "
-                         "Without it all three are skipped.")
+                         "Without it the portal is ArcGIS Online "
+                         "(www.arcgis.com), Pro's default.")
+    ap.add_argument("--offline", action="store_true", default=OFFLINE,
+                    help="contact no host: no portal, no database server, no "
+                         "revocation host. The checks that need one are "
+                         "reported as not checked.")
     ap.add_argument("--timeout", type=int, default=TIMEOUT_MS, metavar="MS",
                     help="bound on each network probe in milliseconds "
                          "(default %d)" % TIMEOUT_MS)
@@ -33143,6 +33672,7 @@ def _main(argv):
     document = run(env, {"sde_server": args.sde_server,
                          "sde_port": args.sde_port,
                          "portal": args.portal,
+                         "offline": args.offline,
                          "timeout": args.timeout,
                          "apply": args.apply,
                          "checks_enabled": CHECKS_ENABLED,
