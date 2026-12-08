@@ -196,8 +196,11 @@ CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
 CACHE_STALE_RATIO = 0.8
+# One old file of one is no pattern, so a handful of cache files never trips it.
+CACHE_STALE_MIN_FILES = 10
 CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
+PROTEMP_SCAN_LIMIT = 4000
 INDEX_MANY_CONNECTIONS = 10
 
 # DL-07 stats this many entries under the project folders, geodatabase
@@ -291,6 +294,7 @@ CLOCK_SKEW_WARN_S = 300
 # from the folder AdminSettingsPath names.
 ONEDRIVE_PROTECTED_FROM = (3, 8)
 ONEDRIVE_ACCOUNTS_KEY = r"HKCU\Software\Microsoft\OneDrive\Accounts"
+ONEDRIVE_ENV_VARS = ("OneDrive", "OneDriveCommercial", "OneDriveConsumer")
 
 # Project-folder scan bounds. A project folder is small; a file geodatabase
 # holds hundreds of files, so each .gdb gets its own, larger, one-level scan,
@@ -1472,13 +1476,15 @@ def cache_triggers(total_bytes, files, cache_files, stale_files):
     on a folder Pro keeps well under fifty files: fourteen files, of which all
     fourteen were orphaned caches two years old, reported Pass - exactly the
     state the check's own Expected text calls the failure. It is proportional
-    now. An age backstop on the single oldest file was removed: any folder
-    older than three months holds one old file, so it fired on nearly every
-    machine and printed "mostly old files (0%)".
+    now, and needs CACHE_STALE_MIN_FILES cache files, so one old file of one
+    is not "mostly old". An age backstop on the single oldest file was
+    removed: any folder older than three months holds one old file, so it
+    fired on nearly every machine and printed "mostly old files (0%)".
     """
     big = (total_bytes >= CACHE_BIG_BYTES or files >= CACHE_BIG_FILES)
     ratio = (float(stale_files) / float(cache_files)) if cache_files else 0.0
-    stale = stale_files > 0 and ratio >= CACHE_STALE_RATIO
+    stale = (cache_files >= CACHE_STALE_MIN_FILES
+             and ratio >= CACHE_STALE_RATIO)
     return big, stale, ratio
 
 
@@ -1488,7 +1494,7 @@ def cache_triggers(total_bytes, files, cache_files, stale_files):
 # =============================================================================
 
 def decide_session(me, profile, current_has_data, others, unreadable,
-                   elevated):
+                   elevated, profiles_root=""):
     """DL-00. Is this diagnostic reading the profile that actually edits?
 
     Pro leaves a roaming ESRI folder per profile. If a profile other than the
@@ -1503,6 +1509,10 @@ def decide_session(me, profile, current_has_data, others, unreadable,
     carry the folder; unreadable are the ones this account could not look
     inside. Two profiles with Pro data, or any profile that could not be read,
     is Info: the tool cannot tell which one the editor uses.
+
+    profiles_root is the folder whose sibling profiles were looked in. A
+    profile on another volume, or a redirected one, is outside it, so the
+    Pass sentence names that folder and claims no more.
     """
     title = "Account being checked"
     lines = ["Running as: %s  (elevated: %s)" % (me, elevated),
@@ -1564,8 +1574,9 @@ def decide_session(me, profile, current_has_data, others, unreadable,
     return dict(
         cid="DL-00", category="Session", dataloss=True, status="Pass",
         title=title,
-        result="prostall ran as %s, and no other account on this computer "
-               "has ArcGIS Pro data." % me,
+        result="prostall ran as %s, and no other profile under %s has "
+               "ArcGIS Pro data." % (me, profiles_root or "the profiles "
+                                                         "folder"),
         observed=lines,
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
@@ -1773,6 +1784,30 @@ def onedrive_support_gaps(kind, minor, admin):
     return gaps, unknowns
 
 
+NO_ACCOUNT = ("no OneDrive account is signed in for this profile, so "
+              "syncing was not confirmed")
+
+
+def onedrive_path_state(path, accounts, minor, admin, unconfirmed_roots):
+    """("supported" | "unconfirmed" | "", reason) for a path in OneDrive.
+
+    supported: Esri supports the setup (onedrive_support_gaps found nothing).
+    unconfirmed: the folder is named only by an environment variable while no
+    account is signed in (NO_ACCOUNT), or support could not be read and no
+    gap is known. The empty state is a known gap, which stays a finding.
+    """
+    gaps, unknowns = onedrive_support_gaps(
+        onedrive_account_kind(path, accounts), minor, admin)
+    if not gaps and not unknowns:
+        return "supported", ""
+    if [r for r in unconfirmed_roots if path_within(path, r)]:
+        return "unconfirmed", NO_ACCOUNT
+    if not gaps:
+        return "unconfirmed", ("whether Esri supports this setup could not "
+                               "be confirmed: %s" % "; ".join(unknowns))
+    return "", ""
+
+
 def onedrive_account_kind(path, accounts):
     """Personal, Business or None: the account whose folder holds path.
 
@@ -1813,6 +1848,9 @@ def decide_storage(entries, info=None):
     placeholders = set(ntpath.normcase(p)
                        for p in info.get("placeholders") or [])
     protected = set(ntpath.normcase(p) for p in info.get("protected") or [])
+    unconfirmed = dict((ntpath.normcase(p), why) for p, why
+                       in (info.get("unconfirmed") or {}).items())
+    unsure = []
     missing = info.get("missing") or []
     gone = [("Not checked, could not be opened (a path of %d characters, at "
              "Windows' 260-character limit): %s" % (len(p), p))
@@ -1860,6 +1898,9 @@ def decide_storage(entries, info=None):
         if cls == "ONEDRIVE" and ntpath.normcase(path) in protected:
             note += "  [work or school OneDrive, protected access on]"
             supported += 1
+        elif cls == "ONEDRIVE" and ntpath.normcase(path) in unconfirmed:
+            note += "  [OneDrive folder, sync or support not confirmed]"
+            unsure.append(unconfirmed[ntpath.normcase(path)])
         elif cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
             remote_classes.add(cls)
@@ -1927,6 +1968,17 @@ def decide_storage(entries, info=None):
             fix="Open the projects listed as not checked and look at "
                 "Project > Options > General > Current Settings > Home "
                 "Folder.")
+    if unsure:
+        return dict(
+            cid="DL-05", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="%d of %d recent project(s) are inside a OneDrive folder, "
+                   "but %s." % (len(unsure), len(entries),
+                                "; ".join(sorted(set(unsure)))) + synced,
+            observed=lines,
+            expected="Projects used for active editing on a local disk.",
+            fix="In File Explorer, check whether the folder shows the "
+                "OneDrive sync icons, and see DL-16 for the account.")
     return dict(
         cid="DL-05", category="Storage", dataloss=True, status="Pass",
         title=title,
@@ -1941,7 +1993,8 @@ def decide_storage(entries, info=None):
         expected="Projects used for active editing on a local disk.")
 
 
-def decide_kfm(documents, roots, account_lines, support=None):
+def decide_kfm(documents, roots, account_lines, support=None,
+               unconfirmed=""):
     """DL-06. Are the user's documents redirected into OneDrive?
 
     roots: every OneDrive root from onedrive_roots, the list DL-05 and DL-07
@@ -1958,7 +2011,9 @@ def decide_kfm(documents, roots, account_lines, support=None):
     support: (gaps, unknowns) from onedrive_support_gaps for the Documents
     folder, or None when not read. Pro 3.8 supports a work or school
     OneDrive with protected access, so that setup passes, as in DL-16. Only
-    a known gap is reported as unsupported.
+    a known gap is reported as unsupported. When the facts are only unknown,
+    or unconfirmed names a reason the folder may not sync (NO_ACCOUNT), the
+    result is Info and measured=False, as in DL-16.
     """
     title = "Documents folder synced by OneDrive"
     lines = ["Documents (Personal) = %s" % (documents or "<unreadable>"),
@@ -2002,9 +2057,19 @@ def decide_kfm(documents, roots, account_lines, support=None):
                    "protected access on, which Pro 3.8 and later support "
                    "(see DL-16).",
             observed=lines, expected=expected)
-    why = ("Esri does not support this setup: %s." % "; ".join(gaps) if gaps
-           else "Whether Esri supports this setup could not be confirmed: "
-                "%s." % "; ".join(unknowns))
+    reason = unconfirmed or ("" if gaps else
+                             "whether Esri supports this setup could not be "
+                             "confirmed: %s" % "; ".join(unknowns))
+    if reason:
+        return dict(
+            cid="DL-06", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not confirm that the Documents folder is synced: "
+                   "it is inside a OneDrive folder, but %s." % reason,
+            observed=lines, expected=expected,
+            fix="Look at the OneDrive icon in the notification area and "
+                "the Documents folder's Location tab (see DL-16).")
+    why = "Esri does not support this setup: %s." % "; ".join(gaps)
     return dict(
         cid="DL-06", category="Storage", dataloss=True, status="Fail",
         title=title,
@@ -2101,8 +2166,8 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
                        "placeholders today.",
                 observed=["No placeholder scan ran: no project folder was "
                           "found under Documents."] + sense_lines,
-                expected="No dehydrated item anywhere Pro reads a project or "
-                         "a geodatabase.",
+                expected="No dehydrated item in the project folders or the "
+                         "geodatabases inside them.",
                 impact=sense_impact, fix=sense_fix)
         return dict(
             cid="DL-07", category="Storage", dataloss=True, status="Info",
@@ -2127,8 +2192,8 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
                       + (["The scan stopped at its %d-entry limit, so more "
                           "may exist." % inspected] if truncated else [])
                       + missed_lines + sense_lines),
-            expected="No dehydrated item anywhere Pro reads a project or a "
-                     "geodatabase.",
+            expected="No dehydrated item in the project folders or the "
+                     "geodatabases inside them.",
             impact="Pro freezes while each file downloads, and OneDrive can "
                    "lock a file while Pro is writing to it."
                    + (" " + sense_impact if risk else ""),
@@ -2198,7 +2263,8 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
     return dict(
         cid="DL-07", category="Storage", dataloss=True, status="Pass",
         title=title,
-        result="No online-only files under %s, two folder levels down."
+        result="No online-only files under %s, two folder levels down. A "
+               "default geodatabase outside those folders was not scanned."
                % "; ".join(roots),
         observed=[scanned] + sense_lines,
         expected="No dehydrated items.", paths=list(roots))
@@ -2749,10 +2815,12 @@ def decide_sde_files(paths, index_copies):
             expected="A small, curated set of connection files.")
     lines = []
     risky = []
+    risky_classes = set()
     for path, cls in paths:
         lines.append("%s%s" % (path, "" if cls == "LOCAL" else " [%s]" % cls))
         if cls != "LOCAL":
             risky.append(path)
+            risky_classes.add(cls)
     status = "Info"
     if risky or index_copies >= INDEX_MANY_CONNECTIONS:
         status = "Warn"
@@ -2761,14 +2829,18 @@ def decide_sde_files(paths, index_copies):
         if index_copies >= INDEX_MANY_CONNECTIONS:
             reasons.append("%d old copies are kept in Pro's search index"
                            % index_copies)
+        # A OneDrive file is on this computer, so "off this computer" is
+        # said only when every risky file is on a share.
+        place = ("off this computer" if risky_classes == set(["NETWORK"])
+                 else off_disk_place(risky_classes))
         if risky:
-            reasons.append("%d are stored off this computer" % len(risky))
+            reasons.append("%d are stored %s" % (len(risky), place))
         if index_copies >= INDEX_MANY_CONNECTIONS:
             result = ("Found %d connection files, more than needed: %s."
                       % (len(paths), " and ".join(reasons)))
         else:
-            result = ("Found %d connection file(s); %d stored off this "
-                      "computer." % (len(paths), len(risky)))
+            result = ("Found %d connection file(s); %d stored %s."
+                      % (len(paths), len(risky), place))
     else:
         result = "Found %d connection file(s)." % len(paths)
     return dict(
@@ -2855,6 +2927,18 @@ def decide_pro_running(processes, elsewhere=None, account=None):
                    "file or touch the cache, and --apply refuses the cache fix.",
             fix="Ask the editor to save their edits, stop editing and close "
                 "ArcGIS Pro. Then run prostall again.")
+    if unknown:
+        return dict(
+            cid="DL-12", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not tell whether ArcGIS Pro is open: it runs in "
+                   "another session whose account could not be read, so the "
+                   "project-file check and the cache fix were not run.",
+            observed=["No ArcGIS Pro process is running in this session."]
+                     + notes + ["Whether Pro is closed for this account was "
+                                "not measured this run."],
+            expected="Pro closed.",
+            fix="Close ArcGIS Pro in every session, then run prostall again.")
     return dict(
         cid="DL-12", category="ArcGISPro", dataloss=True, status="Pass",
         title=title,
@@ -2864,10 +2948,14 @@ def decide_pro_running(processes, elsewhere=None, account=None):
         expected="Pro closed.")
 
 
-def decide_protemp(folders, temp_root):
+def decide_protemp(folders, temp_root, cut=()):
     """PF-07. Leftover session folders, read as a recovery lead.
 
     folders: (name, when, bytes, project_files, non_empty_tables) newest first.
+    cut: names of folders whose listing stopped at the entry limit. A project
+    file or table past that point was not seen, so such a folder is never
+    called empty. Its name goes in the detail, which keeps the move script
+    from renaming it aside.
 
     This keeps its performance id and runs in the data-loss block. The earlier
     version reported a count and a size and called it disk churn, which routed
@@ -2907,6 +2995,11 @@ def decide_protemp(folders, temp_root):
     observed.append("%d of %d folder(s) still hold a project file or a "
                     "non-empty scratch table."
                     % (len(with_work), len(folders)))
+    cut = [name for name, _, _, _, _ in folders if name in cut]
+    if cut:
+        observed.append("Listing stopped at %d entries in: %s. A project or "
+                        "scratch table past that point was not seen."
+                        % (PROTEMP_SCAN_LIMIT, ", ".join(cut)))
     status = "Info"
     if with_work or len(folders) >= PROTEMP_MANY:
         status = "Warn"
@@ -2919,6 +3012,10 @@ def decide_protemp(folders, temp_root):
                "lost. After that, with Pro closed, delete session folders "
                "older than a few days. prostall never deletes these, because "
                "they may hold the last copy of the work.")
+    elif cut:
+        result = ("%d leftover session folders. %d of them were only partly "
+                  "listed, so they may hold work." % (len(folders), len(cut)))
+        fix = ("Open the partly listed folders before deleting anything.")
     else:
         result = ("%d leftover session folders, none holding work."
                   % len(folders))
@@ -2936,7 +3033,8 @@ def decide_protemp(folders, temp_root):
                "project that was never saved. It may be the only copy of the "
                "lost work.",
         fix=fix,
-        detail=("Inspect first: " + "; ".join(with_work)) if with_work
+        detail=("Inspect first: " + "; ".join(with_work + cut))
+               if with_work or cut
                else "No folder holds a project file or a non-empty scratch "
                     "table.")
 
@@ -3292,8 +3390,8 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
             why.append("is large (%s in %d files)"
                        % (format_bytes(total_bytes), files))
         if stale:
-            why.append("is mostly old cache files Pro no longer uses (%d of "
-                       "%d, %.0f%%, are older than %d days)"
+            why.append("is mostly old cache files (%d of %d, %.0f%%, are "
+                       "older than %d days)"
                        % (stale_files, cache_files, ratio * 100.0,
                           CACHE_STALE_DAYS))
         parts.append("The local cache %s." % " and ".join(why))
@@ -3641,16 +3739,22 @@ def decide_search_index(start, state, local_roots, network_roots, counts,
             indexed.append(root)
     if unqueried:
         lines.append("%d more project folder(s) were not queried" % unqueried)
+    sample = ""
+    if unqueried:
+        sample = (" Only %d of %d project folders were queried."
+                  % (len(local_roots), len(local_roots) + unqueried))
     if not indexed:
         return dict(
             cid="PF-43", category="System", status="Pass", title=title,
-            result="Windows Search holds no item from the project folders.",
+            result="Windows Search holds no item from the project folders."
+                   + sample,
             observed=lines, expected="Project folders excluded from Windows "
                                      "Search.",
             impact="")
     return dict(
         cid="PF-43", category="System", status="Info", title=title,
-        result="Windows Search is indexing %d project folder(s)." % len(indexed),
+        result="Windows Search is indexing %d project folder(s)."
+               % len(indexed) + sample,
         observed=lines + ["Microsoft says an index above 400,000 items can "
                           "slow Windows Search. This check counts only the "
                           "project folders, up to %d each." % SEARCH_ROW_CAP],
@@ -4780,6 +4884,18 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     elif infos:
         status = "Info"
         result = " ".join(infos)
+    elif gp_files is None or (active_env and active_missing is None):
+        # A Pass would rest on a read that did not happen.
+        status = "Info"
+        measured = False
+        unread = []
+        if gp_files is None:
+            unread.append("the geoprocessing cache folder could not be listed")
+        if active_env and active_missing is None:
+            unread.append("whether the environment Pro uses exists was not "
+                          "verified")
+        result = "Could not check everything: %s." % " and ".join(unread)
+        observed.append("Not measured this run: %s." % "; ".join(unread))
     else:
         status = "Pass"
         result = ("Nothing found that makes Pro rebuild its geoprocessing "
@@ -8004,6 +8120,10 @@ def decide_share_latency(rows, omitted=0):
     if status == "Pass":
         result = ("Listing a project folder on the share took %d ms, which is "
                   "fine." % worst)
+        if omitted:
+            result = ("Listing a project folder on the share took %d ms, "
+                      "which is fine. Only %d of %d share folders were timed."
+                      % (worst, len(rows), len(rows) + omitted))
     elif stalled:
         result = ("A project folder on the share %s. Pro waits on the share "
                   "every time it opens a project there." % stalled[0])
@@ -8818,7 +8938,10 @@ def decide_aprx(pro_state, projects, omitted=0):
     Pro runs refuses it too.
 
     projects: dicts from scan_aprx, or {"path", "error"} for one that could
-    not be opened, each with "truncated". omitted: how many older recent
+    not be opened, each with "truncated". A project whose default
+    geodatabase is in OneDrive may carry "gdb_state", the pair
+    onedrive_path_state returns: a supported setup is not asked to move, and
+    an unconfirmed one is Info, as in DL-05. omitted: how many older recent
     projects the cap left unread.
     """
     title = "Layer refresh timers and default geodatabase"
@@ -8854,6 +8977,7 @@ def decide_aprx(pro_state, projects, omitted=0):
     hits = []
     remote_gdb = []
     remote_classes = set()
+    unsure = []
     incomplete = []
     for p in projects:
         if p.get("error") or not p.get("parsed"):
@@ -8872,7 +8996,15 @@ def decide_aprx(pro_state, projects, omitted=0):
                 continue
             lines.append("   %-12s: %s -> %s  [%s]" % (label, value[0],
                                                       value[1], value[2]))
-            if slot == "gdb" and value[2] != "LOCAL":
+            state, why = p.get("gdb_state") or ("", "")
+            if slot == "gdb" and value[2] == "ONEDRIVE" and state:
+                lines.append("   %-12s  %s" % ("", "work or school OneDrive "
+                              "with protected access on (see DL-16)"
+                              if state == "supported"
+                              else "OneDrive folder, but " + why))
+                if state == "unconfirmed":
+                    unsure.append(why)
+            elif slot == "gdb" and value[2] != "LOCAL":
                 remote_gdb.append(value[1])
                 remote_classes.add(value[2])
         for hit in p["refresh"]:
@@ -8895,17 +9027,29 @@ def decide_aprx(pro_state, projects, omitted=0):
                      % off_disk_place(remote_classes))
         steps.append("Point the project's default geodatabase at a folder on "
                      "this computer that OneDrive does not sync.")
+    scope = "the recent projects"
+    if omitted:
+        scope = ("the newest %d of %d recent projects"
+                 % (len(projects), len(projects) + omitted))
     if found:
         status = "Warn"
-        result = "In the recent projects, %s." % " and ".join(found)
+        result = "In %s, %s." % (scope, " and ".join(found))
     elif incomplete:
         status = "Info"
         result = ("Could not read every project file in full; no refresh "
                   "timers were found in the parts that were read.")
+    elif unsure:
+        status = "Info"
+        result = ("In %s, no layer refreshes on a timer, but a default "
+                  "geodatabase is inside a OneDrive folder and %s."
+                  % (scope, unsure[0]))
     else:
         status = "Pass"
         result = ("No layer refreshes on a timer, and the default "
                   "geodatabase is on this computer.")
+        if omitted:
+            result = ("In %s, no layer refreshes on a timer, and the default "
+                      "geodatabase is on this computer." % scope)
     return dict(
         cid="PF-22", category="ArcGISPro", status=status, title=title,
         result=result,
@@ -11262,8 +11406,7 @@ def onedrive_roots(env):
     the interactive user's hive: an elevated run under another administrator
     reads the wrong one and finds fewer roots.
     """
-    raw = [env.getenv("OneDrive"), env.getenv("OneDriveCommercial"),
-           env.getenv("OneDriveConsumer")]
+    raw = [env.getenv(name) for name in ONEDRIVE_ENV_VARS]
     for account in env.reg_subkeys(ONEDRIVE_ACCOUNTS_KEY):
         if not account.lower().startswith("business"):
             continue
@@ -11271,8 +11414,16 @@ def onedrive_roots(env):
         raw.append(env.reg(key, "UserFolder"))
         raw.extend(env.reg_values(key + r"\ScopeIdToMountPointPathCache")
                    .values())
-    for provider in env.reg_subkeys(SYNC_ENGINE_KEY):
-        raw.append(env.reg(SYNC_ENGINE_KEY + "\\" + provider, "MountPoint"))
+    raw.extend(sync_engine_mounts(env))
+    return clean_roots(env, raw)
+
+
+def sync_engine_mounts(env):
+    return [env.reg(SYNC_ENGINE_KEY + "\\" + provider, "MountPoint")
+            for provider in env.reg_subkeys(SYNC_ENGINE_KEY)]
+
+
+def clean_roots(env, raw):
     roots = []
     for value in raw:
         root = clean_root(expand_vars(env, value)
@@ -11280,6 +11431,26 @@ def onedrive_roots(env):
         if root and root.lower() not in [r.lower() for r in roots]:
             roots.append(root)
     return roots
+
+
+def onedrive_unconfirmed_roots(env):
+    """The roots only an OneDrive variable names, while no account is signed in.
+
+    The variable can stay set after sign-out, so nothing proves that the
+    folder syncs. Any Personal or Business<N> subkey, or a SyncEngines mount
+    point, is a sign of a live account and leaves the root confirmed. HKCU is
+    the interactive user's hive, so an elevated run under another
+    administrator also lands here, which is why the checks say "not
+    confirmed" and do not say "not synced".
+    """
+    for account in env.reg_subkeys(ONEDRIVE_ACCOUNTS_KEY):
+        if account.lower() == "personal" or account.lower().startswith(
+                "business"):
+            return []
+    mounts = [m.lower() for m in clean_roots(env, sync_engine_mounts(env))]
+    return [r for r in clean_roots(env, [env.getenv(n)
+                                         for n in ONEDRIVE_ENV_VARS])
+            if r.lower() not in mounts]
 
 
 def documents_path(env, name="Personal"):
@@ -11515,7 +11686,7 @@ def probe_session(env, facts):
     # The same condition decide_session calls the wrong account (Fail).
     facts["wrong_account"] = bool(others) and current is False
     return decide_session(me, profile, current, others, unreadable,
-                          env.elevated())
+                          env.elevated(), profiles_root)
 
 
 def probe_backup(env, facts):
@@ -11539,14 +11710,23 @@ def probe_storage(env, facts):
     facts["recent_online_only"] = set(ntpath.normcase(p)
                                       for p in info["online_only"])
     synced = [path for path, _when, cls in entries if cls == "ONEDRIVE"]
+    facts["recent_no_account"] = set()
     if synced:
         accounts = onedrive_accounts(env)
         minor = pro_minor(env, facts)
         admin = read_admin_settings(env)
-        info["protected"] = [
-            path for path in synced
-            if onedrive_support_gaps(onedrive_account_kind(path, accounts),
-                                     minor, admin) == ([], [])]
+        unconfirmed_roots = onedrive_unconfirmed_roots(env)
+        info["protected"] = []
+        info["unconfirmed"] = {}
+        for path in synced:
+            state, why = onedrive_path_state(path, accounts, minor, admin,
+                                             unconfirmed_roots)
+            if state == "supported":
+                info["protected"].append(path)
+            elif state:
+                info["unconfirmed"][path] = why
+                if why == NO_ACCOUNT:
+                    facts["recent_no_account"].add(ntpath.normcase(path))
     return decide_storage(entries, info)
 
 
@@ -11567,7 +11747,10 @@ def probe_kfm(env, facts):
         support = onedrive_support_gaps(
             onedrive_account_kind(documents, onedrive_accounts(env)),
             pro_minor(env, facts), read_admin_settings(env))
-    return decide_kfm(documents, onedrive_roots(env), lines, support)
+    no_account = bool(documents) and any(
+        path_within(documents, r) for r in onedrive_unconfirmed_roots(env))
+    return decide_kfm(documents, onedrive_roots(env), lines, support,
+                      NO_ACCOUNT if no_account else "")
 
 
 def onedrive_projects(facts):
@@ -11599,7 +11782,9 @@ def storage_sense_facts(env, facts):
     system = (env.getenv("SystemDrive") or "C:").rstrip("\\/").lower()
     projects = [path for path in (onedrive_projects(facts) or [])
                 if ntpath.splitdrive(path.replace("/", "\\"))[0].lower()
-                == system]
+                == system
+                and ntpath.normcase(path)
+                not in facts.get("recent_no_account", ())]
     if not projects:
         return None
     user = []
@@ -11659,9 +11844,8 @@ def probe_placeholders(env, facts):
         for e in entries:
             if e.attrs & PLACEHOLDER_ATTRS and e.path not in found:
                 found.append(e.path)
-        for line in unreadable:
-            found.append("%s  [unreadable, so its contents were not measured]"
-                         % line)
+        # An unreadable folder is not a placeholder; it is a folder not scanned.
+        missed.extend(unreadable)
     return decide_placeholders(roots, inspected, found, truncated,
                                storage_sense_facts(env, facts), missed)
 
@@ -12275,7 +12459,7 @@ def probe_sde_files(env, facts):
 def probe_pro_running(env, facts):
     processes, elsewhere = env.pro_sessions("ArcGISPro.exe")
     check = decide_pro_running(processes, elsewhere, account_name(env))
-    facts["pro_running"] = (None if processes is None
+    facts["pro_running"] = (None if check.get("measured") is False
                             else check["status"] == "Warn")
     return check
 
@@ -12289,6 +12473,7 @@ def account_name(env):
 def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
+    cut = []
     unreadable = 0
     # A TEMP on a share is asked with a deadline first, as PF-33 asks.
     if (temp and path_class(temp, onedrive_roots(env), env.network_drives())
@@ -12308,8 +12493,11 @@ def probe_protemp(env, facts):
         if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
         root = ntpath.join(temp, name)
-        entries, bad, _ = env.scan(root, depth=4, limit=4000)
+        entries, bad, truncated = env.scan(root, depth=4,
+                                           limit=PROTEMP_SCAN_LIMIT)
         unreadable += len(bad)
+        if truncated:
+            cut.append(name)
         size = 0
         newest = 0.0
         projects = 0
@@ -12328,7 +12516,8 @@ def probe_protemp(env, facts):
         folders.append((name, stamp(newest or env.now()), size, projects,
                         tables))
     folders.sort(key=lambda row: row[1], reverse=True)
-    return note_unreadable(decide_protemp(folders, temp or "<TEMP unset>"),
+    return note_unreadable(decide_protemp(folders, temp or "<TEMP unset>",
+                                         cut),
                            unreadable)
 
 
@@ -13908,6 +14097,11 @@ def probe_aprx(env, facts):
                              % (type(exc).__name__, exc)})
             continue
         found["truncated"] = truncated
+        gdb = found.get("gdb")
+        if gdb and gdb[2] == "ONEDRIVE":
+            found["gdb_state"] = onedrive_path_state(
+                gdb[1], onedrive_accounts(env), pro_minor(env, facts),
+                read_admin_settings(env), onedrive_unconfirmed_roots(env))
         projects.append(found)
     return decide_aprx(state, projects, max(len(recent) - APRX_MAX_PROJECTS, 0))
 
@@ -14177,7 +14371,7 @@ def fix_cache_aside(env, checks, facts):
     elsewhere = env.processes_elsewhere("ArcGISPro.exe") or []
     if (env.processes("ArcGISPro.exe") != []
             or [1 for _line, owner in elsewhere
-                if same_account(owner, account_name(env))]):
+                if not owner or same_account(owner, account_name(env))]):
         raise FixRefused("ArcGIS Pro is open, or could not be checked, right "
                          "before the rename. Close it and run --apply again")
     moved = "%s.prostall-%s" % (path,
@@ -16611,6 +16805,8 @@ def _healthy_machine():
              PRO_REG_KEY: {"Version": "3.4", "RealVersion": "3.4.0",
                            "BuildNumber": "55405",
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro",
+                           "PythonCondaRoot":
+                               r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython",
                            "PythonCondaEnv": "arcgispro-py3"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
              PRO_USER_KEY + r"\Licensing": {"AUTHORIZATION_TYPE": "SINGLE_USE",
@@ -16652,6 +16848,9 @@ def _healthy_machine():
               docs: [("ArcGIS", 0, 0, 0, True)],
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
               projects: [("Roads.aprx", 240000, 2, 0, False)],
+              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs":
+                  [("arcgispro-py3", 0, 5, 0, True)],
+              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs\arcgispro-py3": [],
               r"C:\Program Files\ArcGIS\Pro\bin":
                   [("ArcGISPro.exe", 900000, 30, 0, False),
                    ("ArcGISPro.runtimeconfig.json", 400, 30, 0, False)],
@@ -17576,6 +17775,12 @@ def _self_test_body():
           "under fifty files, and reported PASS on exactly the state its own "
           "expected text calls the failure  <-- pinned defect")
     check(abs(ratio - 1.0) < 1e-9, "and the stale fraction is reported as 100%")
+    check(cache_triggers(0, 1, 1, 1)[1] is False
+          and cache_triggers(0, 9, 9, 9)[1] is False
+          and cache_triggers(0, 10, 10, 10)[1] is True
+          and decide_caches("C:/c", True, 1000, 3, "2020-01-01",
+                            cache_files=1, stale_files=1)["status"] != "Warn",
+          "pf-06 ignores a single old cache file  <-- pinned defect")
     check(cache_triggers(0, 100, 100, 50)[1] is False,
           "half stale is not stale: the trigger is proportional, not a count")
     check(cache_triggers(0, 100, 100, 85)[1] is True,
@@ -18229,6 +18434,11 @@ def _self_test_body():
           "unmeasured, not a Pass off a folder nobody found  "
           "<-- pinned defect")
     named = decide_session("jsmith", "jsmith.CORP", True, [], [], False)
+    check("no other profile under C:/Users has" in decide_session(
+              "jsmith", "jsmith.CORP", True, [], [], False,
+              "C:/Users")["result"]
+          and "no other account" not in named["result"],
+          "dl-00 names the profile folder it looked in  <-- pinned defect")
     check(named["status"] == "Pass"
           and "Profile folder: jsmith.CORP" in _join(named["observed"]),
           "and the report names the profile folder, which is not the user "
@@ -18639,13 +18849,15 @@ def _self_test_body():
           "an unreadable Documents path leaves redirection undetermined")
     check(decide_kfm(r"C:\Users\ed\Documents", None, [])["status"] == "Pass",
           "a plain Documents folder is not redirected")
+    known_gap = onedrive_support_gaps("Personal", (3, 8), {
+        "state": "read", "path": "x", "value": "true"})
     check(decide_kfm(r"D:\Sync\Contoso\Documents", [r"D:\Sync\Contoso"],
-                     [])["status"] == "Fail",
+                     [], known_gap)["status"] == "Fail",
           "Documents under a OneDrive root at a custom location is synced, "
           "not a normal local folder  <-- pinned defect")
     kfm = decide_kfm(r"C:\Users\ed\OneDrive - Example\Documents", None,
                      ["KFM Business1: FoldersProtectedNow = 7 (bitmask, not "
-                      "decoded); ProtectedOnce = 7"])
+                      "decoded); ProtectedOnce = 7"], known_gap)
     check(kfm["status"] == "Fail", "Documents inside OneDrive fails")
     check("not decoded" in _join(kfm["observed"]),
           "and the bitmask is printed undecoded, because the value most guides "
@@ -18682,11 +18894,22 @@ def _self_test_body():
                         "state": "read", "path": "x", "value": "yes"}),
                     onedrive_support_gaps("Business", None, opted_in)):
         unsure = decide_kfm(kfm_docs, None, [], support)
-        check(unsure["status"] == "Fail"
+        check(unsure["status"] == "Info" and unsure["measured"] is False
               and "could not be confirmed" in unsure["result"]
               and "does not support" not in unsure["result"],
-              "with a support fact unread, DL-06 still reports the sync but "
-              "does not claim Esri rejects it  [%s]" % unsure["result"][-60:])
+              "dl-06 does not fail when oneDrive support could not be "
+              "confirmed, as DL-16 is Info  <-- pinned defect  [%s]"
+              % unsure["result"][-60:])
+    check(decide_kfm(kfm_docs, None, [], onedrive_support_gaps(
+              "Personal", None, opted_in))["status"] == "Fail",
+          "a known gap beside an unknown one still gives Fail")
+    no_account = decide_kfm(kfm_docs, [r"C:\Users\ed\OneDrive - Example"],
+                            [], known_gap, NO_ACCOUNT)
+    check(no_account["status"] == "Info" and no_account["measured"] is False
+          and "no OneDrive account is signed in" in no_account["result"]
+          and "synced to the cloud" not in no_account["result"],
+          "dl-06 gives no Fail for a OneDrive variable while no account is "
+          "signed in  <-- pinned defect")
     synced_entry = [(kfm_docs + r"\ArcGIS\Projects\a.aprx", "t", "ONEDRIVE")]
     synced_ok = decide_storage(synced_entry, {"protected": [
         synced_entry[0][0].upper()]})
@@ -18697,6 +18920,36 @@ def _self_test_body():
           "is synced  <-- pinned defect")
     check(decide_storage(synced_entry, {"protected": []})["status"] == "Fail",
           "and still fails the same project when the setup is not supported")
+    for why in (NO_ACCOUNT, "whether Esri supports this setup could not be "
+                            "confirmed: the Pro version could not be read"):
+        unsure_entry = decide_storage(synced_entry, {"unconfirmed": {
+            synced_entry[0][0].upper(): why}})
+        check(unsure_entry["status"] == "Info"
+              and unsure_entry["measured"] is False
+              and why in unsure_entry["result"]
+              and "stored in" not in unsure_entry["result"],
+              "dl-05 is Info, not Fail, for a OneDrive folder whose sync or "
+              "support is unconfirmed  <-- pinned defect")
+    od_key = r"HKCU\Software\Microsoft\OneDrive\Accounts"
+    # The same machine through the probes: variable set, no account folder.
+    kfm_shell = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
+                 r"\User Shell Folders")
+    od_root = r"C:\Users\ed\OneDrive"
+    signed_out = FakeEnv(
+        envvars={"OneDrive": od_root, "SystemDrive": "C:"},
+        reg={kfm_shell: {"Personal": od_root + r"\Documents"}},
+        subkeys={od_key: []})
+    check(onedrive_unconfirmed_roots(signed_out) == [od_root]
+          and probe_kfm(signed_out, {})["status"] == "Info",
+          "probe_kfm gives Info for Documents under a OneDrive variable with "
+          "no account subkey  <-- pinned defect")
+    signed_in = FakeEnv(
+        envvars={"OneDrive": od_root},
+        reg={kfm_shell: {"Personal": od_root + r"\Documents"}},
+        subkeys={od_key: ["Business1"]})
+    check(onedrive_unconfirmed_roots(signed_in) == []
+          and probe_kfm(signed_in, {})["status"] == "Fail",
+          "and a Business1 account subkey keeps today's Fail")
 
     check(decide_placeholders([], 0, [])["status"] == "Info",
           "no project folder: placeholder state is undetermined")
@@ -18838,6 +19091,12 @@ def _self_test_body():
           and "1 stored off this computer" in off_box["result"],
           "one connection file on a share is not 'more than needed': the "
           "problem is where it is stored  <-- pinned defect")
+    od_sde = decide_sde_files([("C:/Users/a/OneDrive/x.sde", "ONEDRIVE")], 0)
+    check(od_sde["status"] == "Warn"
+          and "off this computer" not in od_sde["result"]
+          and "OneDrive-synced folder" in od_sde["result"],
+          "sde files in a oneDrive folder are not called off this computer  "
+          "<-- pinned defect")
     check("more than needed" in decide_sde_files([(r"C:\c.sde", "LOCAL")],
                                                  12)["result"],
           "twelve index copies are")
@@ -18851,12 +19110,28 @@ def _self_test_body():
           "Pro running during the diagnostic warns, and blocks the cache fix")
     remote = "ArcGISPro.exe 7788 RDP-Tcp#3 3 1,000 K"
     unknown_owner = decide_pro_running([], [(remote, None)], "CORP\\jsmith")
-    check(unknown_owner["status"] == "Pass"
+    check(unknown_owner["status"] == "Info"
+          and unknown_owner["measured"] is False
           and "account is unknown" in _join(unknown_owner["observed"])
           and "this account's cache" in _join(unknown_owner["observed"]),
-          "Pro in another session whose owner is unknown is a Pass for this "
-          "session, with a line saying it may still hold this account's "
-          "cache  <-- pinned defect")
+          "Pro in another session whose owner is unknown is Info and not "
+          "measured, with a line saying it may still hold this account's "
+          "cache")
+    check(unknown_owner["status"] == "Info"
+          and decide_pro_running([], [(remote, "CORP\\editor"),
+                                      (remote, None)],
+                                 "CORP\\jsmith")["measured"] is False
+          and decide_pro_running([], [(remote, "CORP\\editor")],
+                                 "CORP\\jsmith")["status"] == "Pass",
+          "dl-12 does not assume pro is closed when another session owner is "
+          "unknown  <-- pinned defect")
+    unknown_facts = {}
+    probe_pro_running(FakeEnv(procs=[], elsewhere=[(remote, None)]),
+                      unknown_facts)
+    check(unknown_facts["pro_running"] is None
+          and decide_aprx("unknown", [])["measured"] is False,
+          "and the fact PF-22 and the cache fix read is None, so they "
+          "refuse  <-- pinned defect")
     own_elsewhere = decide_pro_running([], [(remote, "CORP\\JSmith")],
                                        "CORP\\jsmith")
     check(own_elsewhere["status"] == "Warn"
@@ -18908,6 +19183,22 @@ def _self_test_body():
                            for n in range(40)], "T")
     check("10 more folder(s) not listed" in _join(many["observed"]),
           "and a long list is truncated with a count of what it left out")
+    cut_temp = r"C:\Users\editor\AppData\Local\Temp"
+    cut_root = cut_temp + r"\ArcGISProTemp777\scratch.gdb"
+    cut_env = FakeEnv(
+        envvars={"TEMP": cut_temp},
+        tree={cut_temp: [("ArcGISProTemp777", 0, 1, 0, True)],
+              cut_temp + r"\ArcGISProTemp777": [("scratch.gdb", 0, 1, 0, True)],
+              cut_root: [("%05d.txt" % n, 1, 1, 0, False)
+                         for n in range(4500)]
+                        + [("a00000001.gdbtable", 100000, 1, 0, False)]})
+    cut_check = probe_protemp(cut_env, {})
+    check("none holding work" not in cut_check["result"]
+          and "ArcGISProTemp777" in cut_check["detail"]
+          and "stopped at 4000 entries" in _join(cut_check["observed"]),
+          "a session folder listing cut at the limit is not called empty, "
+          "and its name is in the detail so the move script keeps it  "
+          "<-- pinned defect")
 
     p38_none = decide_pro_version(None, None, None, None, False, None, [])
     check(p38_none["status"] == "Info" and p38_none["measured"] is False,
@@ -19489,6 +19780,11 @@ def _self_test_body():
     check("2 more project folder(s) were not queried" in
           pf43(unqueried=2)["observed"],
           "folders beyond the cap say how many were left out")
+    check("Only 1 of 3 project folders were queried"
+          in pf43(unqueried=2)["result"]
+          and "queried" not in pf43()["result"],
+          "pf-43 names how many project folders it queried when others were "
+          "skipped  <-- pinned defect")
 
     # the probe: what it asks, and what it must not ask
     class Spy(FakeEnv):
@@ -20887,6 +21183,11 @@ def _self_test_body():
           "<-- pinned defect")
     check(make_check(**mixed)["status"] == "Info",
           "and the record constructor accepts it")
+    check("Only 1 of 6 share folders were timed" in decide_share_latency(
+              [("s", 10, 5, None)], omitted=5)["result"]
+          and "timed" not in decide_share_latency([("s", 10, 5, None)])["result"],
+          "pf-03 names how many share folders it timed when others were "
+          "skipped  <-- pinned defect")
     slow_mixed = decide_share_latency([("a", None, 0, "gone"),
                                        ("b", 450, 5, None)])
     check(slow_mixed["status"] == "Warn",
@@ -21729,6 +22030,14 @@ def _self_test_body():
 
     check(decide_aprx("closed", [project()])["status"] == "Pass",
           "a project read in full, local, with no refresh timer passes")
+    sampled = decide_aprx("closed", [project()] * 3, omitted=8)
+    check(sampled["status"] == "Pass"
+          and sampled["result"].startswith("In the newest 3 of 11 recent "
+                                           "projects, no layer refreshes")
+          and decide_aprx("closed", [project()])["result"].startswith(
+              "No layer refreshes"),
+          "pf-22 names how many recent projects it read when older ones were "
+          "skipped  <-- pinned defect")
     check(decide_aprx("closed", [project(refresh=["m: L refreshRate = 30"])])
           ["status"] == "Warn", "a refresh timer warns")
     check(decide_aprx("closed", [project(gdb=("g", r"\\s\g", "NETWORK"))])
@@ -21748,6 +22057,18 @@ def _self_test_body():
           synced_gdb["fix"] + synced_gdb["result"],
           "a OneDrive-synced default geodatabase is called synced, on this "
           "computer, with no share named  <-- pinned defect")
+    od_gdb = ("g", "C:/Users/e/OneDrive/g.gdb", "ONEDRIVE")
+    check(decide_aprx("closed", [project(gdb=od_gdb, gdb_state=(
+        "supported", ""))])["status"] == "Pass"
+          and decide_aprx("closed", [project(gdb=od_gdb, gdb_state=(
+              "", ""))])["status"] == "Warn",
+          "pf-22 does not warn about a supported oneDrive geodatabase, and "
+          "an unsupported one still warns  <-- pinned defect")
+    od_unsure = decide_aprx("closed", [project(gdb=od_gdb, gdb_state=(
+        "unconfirmed", NO_ACCOUNT))])
+    check(od_unsure["status"] == "Info"
+          and "no OneDrive account is signed in" in od_unsure["result"],
+          "and a OneDrive folder with no signed-in account is Info")
     check("network drive, not on this computer" in share_gdb["result"]
           and "OneDrive" not in share_gdb["result"],
           "and one on a share is called off this computer, with no OneDrive "
@@ -23181,12 +23502,13 @@ def _self_test_body():
     blind._unreadable = set([_norm(
         r"C:\Users\editor\OneDrive - Example\Documents\ArcGIS\Projects")])
     blind_record = probe_placeholders(blind, {})
-    check(blind_record["status"] == "Warn"
-          and "unreadable" in _join(blind_record["observed"]),
-          "a project folder the walk could not open is reported as unreadable "
-          "rather than as clean: a scan that returns nothing for a folder it "
-          "could not read says the tree is fine when it has no idea  "
-          "<-- pinned defect")
+    check(blind_record["status"] == "Info"
+          and blind_record["measured"] is False
+          and "could not be opened" in _join(blind_record["observed"]),
+          "a project folder the walk could not open is reported as not "
+          "scanned rather than as clean: a scan that returns nothing for a "
+          "folder it could not read says the tree is fine when it has no "
+          "idea  <-- pinned defect")
     limited, _, _ = blind.scan(r"C:\Users\editor\OneDrive - Example\Documents",
                             depth=4, limit=1)
     check(len(limited) == 1, "and the stand-in walk honours a limit too")
@@ -23673,10 +23995,12 @@ def _self_test_body():
     stranger._procs = []
     stranger._elsewhere = [(remote_pro, None)]
     stranger_run = run(stranger, opts_with(apply=True))
-    check(by_id(stranger_run["checks"], "DL-12")["status"] == "Pass"
-          and "AP-01" in [r["id"] for r in stranger_run["applied"]],
-          "Pro in a session whose owner is unknown does not block the "
-          "cache fix, as the spec's same-user rule asks")
+    check(by_id(stranger_run["checks"], "DL-12")["status"] == "Info"
+          and "AP-01" not in [r["id"] for r in stranger_run["applied"]]
+          and not [w for w in stranger.written if w[0] == "rename"],
+          "Pro in a session whose owner is unknown blocks the cache fix: "
+          "that Pro may be this account's, and the owner was not read  "
+          "<-- pinned defect")
     own_late = fake_sick()
     own_late._procs = []
     own_late._elsewhere = [(remote_pro, "editor")]
@@ -27156,6 +27480,21 @@ def _self_test_body():
         {})["status"] == "Pass",
         "a tree that fills the cap exactly, with nothing left over, is "
         "complete and passes")
+    unreadable_only = decide_placeholders(["C:/r"], 40, [], False, None,
+                                          ["C:/r/x"])
+    unreadable_next = decide_placeholders(["C:/r"], 40, ["C:/r/p"], False,
+                                          None, ["C:/r/x"])
+    check(unreadable_only["status"] == "Info"
+          and unreadable_only["measured"] is False
+          and unreadable_next["status"] == "Warn"
+          and unreadable_next["result"].startswith("1 file(s)"),
+          "dl-07 does not count an unreadable folder as an online-only file  "
+          "<-- pinned defect")
+    check("outside those folders was not scanned"
+          in decide_placeholders(["C:/r"], 40, [])["result"],
+          "dl-07 says a default geodatabase outside the project folder was "
+          "not scanned, so the Pass claims no more than it read  "
+          "<-- pinned defect")
     check(decide_placeholders(["r"], 40, [], True)["status"] == "Info"
           and decide_placeholders(["r"], 40, [], True)["measured"] is False
           and decide_placeholders(["r"], 40, [], False)["status"] == "Pass",
@@ -29438,8 +29777,20 @@ def _self_test_body():
     # PF-30
     gpc = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
         pro_version="3.8", cache_path=r"C:\c", gp_files=[], python_vars=[],
-        active_env="arcgispro-py3", clones=[], history=None), **kw)))
+        active_env="arcgispro-py3", clones=[], history=None,
+        active_missing=False), **kw)))
     nofile = gpc()
+    check(gpc(gp_files=None)["status"] == "Info"
+          and gpc(gp_files=None)["measured"] is False
+          and "could not be listed" in gpc(gp_files=None)["result"],
+          "pf-30 gives no pass when the cache folder could not be listed  "
+          "<-- pinned defect")
+    check(gpc(active_missing=None)["status"] == "Info"
+          and gpc(active_missing=None)["measured"] is False
+          and "not verified" in gpc(active_missing=None)["result"]
+          and gpc(active_missing=False)["status"] == "Pass",
+          "pf-30 gives no pass when the active environment folder was not "
+          "verified  <-- pinned defect")
     check(nofile["status"] == "Pass"
           and r"none found in C:\c" in nofile["observed"]
           and "no geoprocessing cache file yet" not in nofile["observed"],
@@ -29580,8 +29931,8 @@ def _self_test_body():
           "without starting its Python")
     gp = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
         pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.5D0326377D0E.cache", 9, 1.0)],
-        python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
-        **kw)))
+        python_vars=[], active_env="arcgispro-py3", clones=[], history=None,
+        active_missing=False), **kw)))
     check(gp()["status"] == "Pass", "a clean setup passes")
     check(gp()["fix"] == NO_ACTION and gp()["autofixable"] is False,
           "with no fix advice, where it used to tell a healthy machine to "
@@ -32708,10 +33059,10 @@ def _self_test_body():
           and "<folder not verified>" not in gp_run(
               folders=root_tree, reg=hklm_root)["observed"],
           "arcgispro-py3 under PythonCondaRoot is found, and not warned about")
-    check(gp_run(reg=hklm_root)["status"] == "Pass"
+    check(gp_run(reg=hklm_root)["status"] == "Info"
           and "<folder not verified>" in gp_run(reg=hklm_root)["observed"],
-          "with no folder readable, Pro's own arcgispro-py3 gets the benefit "
-          "of the doubt and is flagged as not verified, never warned about")
+          "with no folder readable, Pro's own arcgispro-py3 is flagged as not "
+          "verified, and is neither warned about nor passed")
 
     # A redirected AppData, a .condarc envs_dirs folder and a GIS variable on
     # a share that does not answer are read only through the share_* calls,
@@ -32859,9 +33210,9 @@ def _self_test_body():
         **kw)))
     check(gpd(active_missing=True)["status"] == "Warn"
           and gpd(active_missing=False)["status"] == "Pass"
-          and gpd(active_missing=None)["status"] == "Pass",
+          and gpd(active_missing=None)["status"] == "Info",
           "only a missing environment warns, and one that could not be "
-          "verified does not")
+          "verified is Info and not a Pass")
     check(gpd(archives=[(r"C:\e\a.tar.bz2", 5)], clones=[("old", "3.2")],
              active_env=None)["result"].count("archive") == 1
           and "older release" in gpd(archives=[(r"C:\e\a.tar.bz2", 5)],
