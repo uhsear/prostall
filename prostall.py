@@ -14165,11 +14165,23 @@ _CACHE_LOCAL = (
     # a trailing backslash would put the dated folder inside the cache
     "    $cache = $cache.TrimEnd('\\')\n"
     # A rename or move across a share, or out of OneDrive, is not offered:
-    # $cache becomes $null and each script below skips it.
-    "    if ($cache -like '\\\\*' -or $cache -match '\\\\OneDrive( -|\\\\|$)' "
-    "-or\n"
-    "        ($cache -match '^[A-Za-z]:' -and (New-Object IO.DriveInfo "
-    "($cache.Substring(0, 1))).DriveType -eq 'Network')) {\n"
+    # $cache becomes $null and each script below skips it. A mapped drive's
+    # share is read with Get-PSDrive: Constrained Language Mode blocks
+    # IO.DriveInfo, and a test that cannot run refuses the move.
+    "    $onShare = $cache -like '\\\\*' -or $cache -match "
+    "'\\\\OneDrive( -|\\\\|$)'\n"
+    "    if (-not $onShare -and $cache -match '^[A-Za-z]:') {\n"
+    "        try {\n"
+    "            $onShare = \"$((Get-PSDrive -Name $cache.Substring(0, 1) "
+    "-PSProvider FileSystem -ErrorAction SilentlyContinue).DisplayRoot)\" "
+    "-like '\\\\*'\n"
+    "        } catch {\n"
+    "            Write-Warning \"Could not tell whether $cache is on a network "
+    "drive ($($_.Exception.Message)), so this script leaves it alone.\"\n"
+    "            $cache = $null\n"
+    "        }\n"
+    "    }\n"
+    "    if ($cache -and $onShare) {\n"
     "        Write-Warning \"The cache is on the network or in OneDrive "
     "($cache), so this script leaves it alone. Set a local cache folder in "
     "Project > Options > Display.\"\n"
@@ -14185,14 +14197,19 @@ _CACHE_GUARD = (
     "        $full = $p.TrimEnd('\\')\n"
     "        if ($full -match '^[A-Za-z]:$' -or $full -match "
     "'^\\\\\\\\[^\\\\]+\\\\[^\\\\]+$') { return 'it is a drive or share root' }\n"
-    "        $shell = @([Environment]::GetFolderPath('Desktop'), "
-    "[Environment]::GetFolderPath('MyDocuments'), $env:USERPROFILE, "
+    # The shell folders come from the registry and the prefix test from -eq,
+    # which ignores case: Constrained Language Mode blocks
+    # [Environment]::GetFolderPath and [StringComparison].
+    "        $known = Get-ItemProperty -LiteralPath "
+    "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+    "User Shell Folders' -ErrorAction SilentlyContinue\n"
+    "        $shell = @($known.Desktop, $known.Personal, $env:USERPROFILE, "
     "$env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer) |\n"
     "                 Where-Object { $_ }\n"
     "        foreach ($s in $shell) {\n"
     "            $s = $s.TrimEnd('\\')\n"
-    "            if ($s -eq $full -or $s.StartsWith($full + '\\', "
-    "[StringComparison]::OrdinalIgnoreCase)) {\n"
+    "            if ($s -eq $full -or ($s.Length -gt $full.Length -and "
+    "$s.Substring(0, $full.Length + 1) -eq ($full + '\\'))) {\n"
     "                return \"it is, or holds, $s\"\n"
     "            }\n"
     "        }\n"
@@ -14209,7 +14226,13 @@ _CACHE_GUARD = (
     "        if ($walkErr) { return \"$($walkErr.Count) folder(s) in it could "
     "not be read, so a project in them would not be seen\" }\n"
     "    }\n"
-    "    $why = if ($cache) { & $cacheUnsafe $cache }\n"
+    # A guard that fails part way refuses the move rather than allowing it.
+    "    $why = $null\n"
+    "    if ($cache) {\n"
+    "        try { $why = & $cacheUnsafe $cache }\n"
+    "        catch { $why = \"the check that keeps it off a profile or project "
+    "folder could not run ($($_.Exception.Message))\" }\n"
+    "    }\n"
     % (CACHE_SCAN_DEPTH - 1))
 
 # Each file moves on its own, so one that is locked is reported and left
@@ -27719,7 +27742,7 @@ def _self_test_body():
           "PF-06 and PF-30 measure the administrator's cache folder, not the "
           "Cache Path the user set  <-- pinned defect")
     check(admin_gp and "$cache = 'D:\\AdminCache'\n" in admin_gp[0]
-          and "Get-ItemProperty" not in admin_gp[0]
+          and "-Name 'Cache Path'" not in admin_gp[0]
           and all(["$cache = 'D:\\AdminCache'\n" in code
                    for code in admin_doc_scripts[:2] + admin_doc_scripts[-2:-1]]),
           "and the PF-30 script and the optional cache scripts are built from "
@@ -27728,7 +27751,7 @@ def _self_test_body():
           == [r"D:\AdminCache"],
           "and AP-01 renames that folder, never the registry one  "
           "<-- pinned defect")
-    check("Get-ItemProperty" in _gp_cache_script()
+    check("-Name 'Cache Path'" in _gp_cache_script()
           and "'HKCU:\\Software\\ESRI\\ArcGISPro\\Settings'"
           in _whole_cache_script(),
           "with no measured folder the scripts still read Cache Path when "
@@ -27740,12 +27763,20 @@ def _self_test_body():
                      ("all", _everything_script()),
                      ("one", cleanup_scripts(spaced_check)[0][2])]
     check(all(["$cacheUnsafe" in code and "$why" in code
-               and "GetFolderPath('MyDocuments')" in code
-               and "GetFolderPath('Desktop')" in code
+               and "Explorer\\User Shell Folders'" in code
+               and "$known.Desktop, $known.Personal" in code
                and "$env:USERPROFILE" in code and "$env:OneDrive," in code
                for name, code in cache_scripts]),
           "every script that renames the cache folder checks for a drive "
           "root, a shell folder and the profile first")
+    check(not [t for t in ("[Environment]", "[StringComparison]",
+                           "New-Object", "IO.DriveInfo")
+               if t in _CACHE_LOCAL + _CACHE_GUARD]
+          and "catch { $why = " in _CACHE_GUARD
+          and "catch {\n            Write-Warning" in _CACHE_LOCAL,
+          "and those checks use no .NET type that Constrained Language Mode "
+          "blocks, and refuse the move when they cannot run  <-- pinned "
+          "defect")
     check(all(["|".join([s[1:] for s in WORK_SUFFIXES]) in code
                and "-Depth %d " % (CACHE_SCAN_DEPTH - 1) in code
                for name, code in cache_scripts]),
@@ -27864,7 +27895,7 @@ def _self_test_body():
     # asserted on a host with no powershell.exe, and the skip is printed.
     ps_exe = shutil.which("powershell") if os.name == "nt" else None
     if not ps_exe:
-        skip(17, "the generated PowerShell is parsed and run only where "
+        skip(20, "the generated PowerShell is parsed and run only where "
                 "powershell.exe is found")
     else:
         import subprocess
@@ -27963,12 +27994,12 @@ def _self_test_body():
                   "rebuilt one is kept and nothing is overwritten  "
                   "<-- pinned defect")
             # The cache guard itself, run on folders made here.
-            def guard_says(folder):
-                code = ("& {\n    $cache = %s\n" % _ps_quote(folder)
-                        + _CACHE_GUARD + "    Write-Output \"WHY=$why\"\n}")
+            def guard_says(folder, mode="", guard=_CACHE_GUARD, env=None):
+                code = ("%s& {\n    $cache = %s\n" % (mode, _ps_quote(folder))
+                        + guard + "    Write-Output \"WHY=$why\"\n}")
                 done = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     code], timeout=120)
+                     code], timeout=120, env=env)
                 return done.stdout.strip()
             absent = os.path.join(box, "no such cache")
             check(guard_says(absent) == "WHY=",
@@ -28002,6 +28033,31 @@ def _self_test_body():
                 subprocess.run(["icacls", shut, "/remove:d", who],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=60)
+            # Constrained Language Mode, which AppLocker and WDAC enforce,
+            # set first in a normal session, with the profile in the sandbox.
+            clm = ("$ExecutionContext.SessionState.LanguageMode = "
+                   "'ConstrainedLanguage'\n")
+            fake_profile = os.path.join(box, "profile")
+            os.makedirs(os.path.join(fake_profile, "Documents"))
+            as_profile = dict(os.environ, USERPROFILE=fake_profile)
+            check(guard_says(fake_profile, clm, env=as_profile)
+                  == "WHY=it is, or holds, %s" % fake_profile,
+                  "in Constrained Language Mode the guard still runs and "
+                  "refuses the profile folder  <-- pinned defect")
+            check(guard_says(fake_profile, clm, _CACHE_GUARD.replace(
+                "param($p)\n", "param($p)\n        throw 'planted'\n"))
+                  .endswith("could not run (planted)"),
+                  "and a guard that fails part way refuses the move")
+            whole_out = run_child(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                 clm + _whole_cache_script(fake_profile).replace(
+                     _PRO_CLOSED, "")], timeout=120, env=as_profile)
+            check(os.path.isdir(os.path.join(fake_profile, "Documents"))
+                  and "Not touching" in whole_out.stdout + whole_out.stderr
+                  and not [d for d in os.listdir(box)
+                           if d.startswith("profile.")],
+                  "and the whole-cache script run in that mode leaves the "
+                  "profile folder where it is  <-- pinned defect")
             # The all-at-once script, with a cache on a share, run with
             # LOCALAPPDATA and APPDATA pointed into the sandbox and the
             # Pro-running guard left out. It must not touch the real folders,
@@ -28105,7 +28161,7 @@ def _self_test_body():
                   "exactly as they were")
         finally:
             shutil.rmtree(box, ignore_errors=True)
-        ran(ps_start, 17, "the PowerShell script block")
+        ran(ps_start, 20, "the PowerShell script block")
 
     # ------------------------------ Pro 3.8 settings: names and sources
     print("-" * 70)
