@@ -32745,10 +32745,10 @@ def _self_test_body():
           and "<folder not verified>" not in gp_run(
               folders=root_tree, reg=hklm_root)["observed"],
           "arcgispro-py3 under PythonCondaRoot is found, and not warned about")
-    check(gp_run(reg=hklm_root)["status"] == "Pass"
+    check(gp_run(reg=hklm_root)["status"] == "Info"
           and "<folder not verified>" in gp_run(reg=hklm_root)["observed"],
-          "with no folder readable, Pro's own arcgispro-py3 gets the benefit "
-          "of the doubt and is flagged as not verified, never warned about")
+          "with no folder readable, Pro's own arcgispro-py3 is flagged as not "
+          "verified, and is neither warned about nor passed")
 
     # A redirected AppData, a .condarc envs_dirs folder and a GIS variable on
     # a share that does not answer are read only through the share_* calls,
