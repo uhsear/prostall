@@ -1853,8 +1853,12 @@ def decide_storage(entries, info=None):
         expected="Projects used for active editing on a local disk.")
 
 
-def decide_kfm(documents, onedrive_root, account_lines, support=None):
+def decide_kfm(documents, roots, account_lines, support=None):
     """DL-06. Are the user's documents redirected into OneDrive?
+
+    roots: every OneDrive root from onedrive_roots, the list DL-05 and DL-07
+    use. The OneDrive variable alone missed a root at a custom location or
+    in an elevated shell, so DL-06 passed Documents that DL-05 called synced.
 
     The verdict is the Documents path, which is measured directly. The
     redirection bitmask is printed as supporting evidence and is not decoded:
@@ -1870,7 +1874,8 @@ def decide_kfm(documents, onedrive_root, account_lines, support=None):
     """
     title = "Documents folder synced by OneDrive"
     lines = ["Documents (Personal) = %s" % (documents or "<unreadable>"),
-             "OneDrive root        = %s" % (onedrive_root or "<unset>")]
+             "OneDrive roots       = %s" % ("; ".join(roots or [])
+                                            or "<none found>")]
     lines.extend(account_lines or
                  ["KFM: no OneDrive account subkey for this profile."])
     if not documents:
@@ -1885,8 +1890,7 @@ def decide_kfm(documents, onedrive_root, account_lines, support=None):
             fix="Right-click the Documents folder, choose Properties, and "
                 "look at the Location tab. If it points into OneDrive, "
                 "projects saved there are synced.")
-    redirected = is_onedrive_path(
-        documents, [onedrive_root] if onedrive_root else [])
+    redirected = is_onedrive_path(documents, roots or [])
     if not redirected:
         return dict(
             cid="DL-06", category="Storage", dataloss=True, status="Pass",
@@ -11284,7 +11288,7 @@ def probe_kfm(env, facts):
         support = onedrive_support_gaps(
             onedrive_account_kind(documents, onedrive_accounts(env)),
             pro_minor(env, facts), read_admin_settings(env))
-    return decide_kfm(documents, env.getenv("OneDrive"), lines, support)
+    return decide_kfm(documents, onedrive_roots(env), lines, support)
 
 
 def onedrive_projects(facts):
@@ -17637,6 +17641,10 @@ def _self_test_body():
           "an unreadable Documents path leaves redirection undetermined")
     check(decide_kfm(r"C:\Users\ed\Documents", None, [])["status"] == "Pass",
           "a plain Documents folder is not redirected")
+    check(decide_kfm(r"D:\Sync\Contoso\Documents", [r"D:\Sync\Contoso"],
+                     [])["status"] == "Fail",
+          "Documents under a OneDrive root at a custom location is synced, "
+          "not a normal local folder  <-- pinned defect")
     kfm = decide_kfm(r"C:\Users\ed\OneDrive - Example\Documents", None,
                      ["KFM Business1: FoldersProtectedNow = 7 (bitmask, not "
                       "decoded); ProtectedOnce = 7"])
@@ -31721,6 +31729,37 @@ def _self_test_body():
               "a work OneDrive project with protected access on Pro 3.8 is "
               "a %s Pass, so the report does not contradict itself  <-- "
               "pinned defect  [%s]" % (cid, found["result"][:70]))
+    custom = fake_release("3.8.0.4371", "3.8.0", "3.8.0.4371")
+    old_docs = r"C:\Users\editor\OneDrive - Example\Documents"
+    custom_root = r"D:\Sync\Contoso"
+    new_docs = custom_root + r"\Documents"
+    for sub in ("", r"\ArcGIS", r"\ArcGIS\Projects"):
+        custom._tree[_norm(new_docs + sub)] = (
+            new_docs + sub, custom._tree[_norm(old_docs + sub)][1])
+    custom._tree[_norm(custom_root)] = (custom_root,
+                                        [("Documents", 0, 0, 0, True)])
+    custom._zips[_norm(new_docs + r"\ArcGIS\Projects\Roads.aprx")] = (
+        custom._zips[_norm(old_docs + r"\ArcGIS\Projects\Roads.aprx")])
+    for key, text in list(custom._text.items()):
+        if key.endswith("user.config"):
+            custom._text[key] = text.replace(old_docs, new_docs)
+    custom._reg[_norm(ONEDRIVE_ACCOUNTS_KEY + r"\Business1")] = {
+        "UserFolder": custom_root}
+    custom._reg[_norm(r"HKCU\Software\Microsoft\Windows\CurrentVersion"
+                      r"\Explorer\User Shell Folders")] = {
+        "Personal": new_docs}
+    custom._env.pop("OneDrive", None)
+    custom_checks = attempt(run_checks, custom, opts_with())
+    custom_checks = ([] if isinstance(custom_checks, Exception)
+                     else custom_checks[0])
+    dl05 = by_id(custom_checks, "DL-05") or {"status": None}
+    dl06 = by_id(custom_checks, "DL-06") or {"status": None, "observed": []}
+    check(dl05["status"] == "Fail" and dl06["status"] == "Fail"
+          and custom_root in _join(dl06["observed"]),
+          "Documents in a OneDrive root found only in the registry, with the "
+          "OneDrive variable unset, fails DL-06 as DL-05 fails its project, so "
+          "the report does not contradict itself  <-- pinned defect  "
+          "[%s %s]" % (dl05["status"], dl06["status"]))
 
     # ----------------------------------------------- the configuration block
     print("-" * 70)
