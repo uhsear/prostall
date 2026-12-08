@@ -337,7 +337,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-five checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-eight checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -377,10 +377,13 @@ silent edit loss outranks every performance finding.
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
 | PF-27 | Symbology that does not refresh after a field calculation. |
-| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, and Pro pointed at a conda environment cloned under an older release. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
+| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a named environment that is in no conda folder (including the `envs_dirs` folders a `.condarc` names). The `.tar.bz2` backups an environment upgrade leaves are reported as `Info`, safe to delete once the upgraded environment works. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-38 | Compatibility settings Windows stores for `ArcGISPro.exe` (run as administrator, an older-Windows mode, a reduced colour mode), read from the user, machine and 32-bit machine keys. A high-DPI setting alone is `Info`. |
+| PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.8 and later needs at version 132 or later. |
+| PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
 | PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. |
 | PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. |
 | PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
@@ -399,7 +402,32 @@ recovery lead for the lost work into the performance section and out of the act-
   check `Info`, not a verdict either way. The same holds when the Pro release cannot be read:
   with clones present and nothing to compare them with, the check is `Info`. A third-party package or add-in that breaks the cache
   build cannot be told apart from a working one by reading files, so the fix names it and the
-  check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure.
+  check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure. Besides
+  the default `ESRI\conda\envs` folder, it lists the folders named in `envs_dirs` in
+  `%USERPROFILE%\.condarc` and in a file `%CONDARC%` names; other `.condarc` locations and
+  `CONDA_ENVS_PATH` are not read. A named environment that is in none of those folders, nor in the
+  `envs` folder of `PythonCondaRoot`, warns. Pro's own `arcgispro-py3` is only judged missing when
+  that `envs` folder can be listed. An environment upgrade leaves a `.tar.bz2` archive of the old
+  one beside it: that is a backup, so it is `Info` and never a failed upgrade.
+- **PF-38, compatibility settings.** Windows stores one value per program path under
+  `AppCompatFlags\Layers`. The three keys are matched on the path in any case. The check cannot see
+  a shortcut's Run as administrator box, a Group Policy setting, or Pro started from another
+  folder, and the result says so. An elevated Pro "can lose" mapped drives is worded as a
+  possibility, because that effect is UNCONFIRMED. Settings the check does not know are listed as
+  `Info` and not graded.
+- **PF-39, .NET and WebView2.** The runtimeconfig is read up to 64 KB and the runtime folders are
+  listed under `DOTNET_ROOT`, the registered install location and the 64-bit Program Files, never
+  by running `dotnet`. A newer major version never satisfies the requirement: .NET 11 does not
+  stand in for 10, and a prerelease does not stand in for a release. `rollForward` in the file is
+  honoured. The WebView2 floor of 132 applies to Pro 3.8 and later only. A Fixed Version WebView2
+  has no registry key, so "not registered" says that it could not be seen. A runtimeconfig that is
+  missing or unusable makes the check `Info`, never a verdict.
+- **PF-47, environment variables.** Read from the registry, as PF-30 does. A machine environment
+  key with no values at all is treated as an unreadable registry, because a real one always holds
+  `Path`. A PROJ or GDAL variable warns when any entry is outside Pro's install, `PythonCondaRoot`
+  or the clone folder, or names a folder that is not there. 8.3 short paths are not resolved. The
+  effect on Pro's own GDAL is UNCONFIRMED, so the text names pyproj, rasterio and GDAL tools run
+  with Pro's or a cloned Python. `SSL_CERT_FILE` is never said to replace the certificate store.
 - **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a
   second installed version. With no supported driver, the check is `Info` unless a host was given
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
