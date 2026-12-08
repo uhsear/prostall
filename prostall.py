@@ -138,6 +138,11 @@ CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
 INDEX_MANY_CONNECTIONS = 10
 
+# DL-07 stats this many entries under the project folders, geodatabase
+# component files included. One file geodatabase holds hundreds, so the cap is
+# well above the project count. Past it the check reports Info, not Pass.
+PLACEHOLDER_SCAN_LIMIT = 3000
+
 # The event timeline reads this many days back, and at most this many events
 # per log. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
@@ -552,6 +557,10 @@ def parse_user_config(text):
     it finds and never writes it back. First value wins: the names are unique
     within a section, and a later duplicate is a merge artefact.
 
+    Returns None when there is no text or it is not XML, and {} when the XML
+    holds no settings. The two differ: None is a file nobody could read, and
+    {} is a file that was read and names nothing.
+
     ElementTree's default parser does not resolve external entities and does
     not expand custom ones - it raises on an undefined entity instead - so a
     user.config cannot make this read a file off a share. Malformed XML is a
@@ -561,13 +570,13 @@ def parse_user_config(text):
     from xml.etree import ElementTree   # imported here so a run with no
                                         # user.config never pays for it
 
-    out = {}
     if not text or not text.strip():
-        return out
+        return None
     try:
         root = ElementTree.fromstring(text)
     except ElementTree.ParseError:
-        return out
+        return None
+    out = {}
     for node in root.iter("setting"):
         name = node.get("name")
         if not name or name in out:
@@ -678,6 +687,18 @@ def decide_backup(config_path, settings, home_class):
             expected="A readable user.config for the installed Pro release.",
             fix="In Pro, open Project > Options > General and look at "
                 "\"Create backups of project\".")
+    if settings is None:
+        return dict(
+            cid="DL-03", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read or parsed.",
+            observed="user.config at %s could not be read or parsed, so the "
+                     "backup settings were not measured this run."
+                     % config_path,
+            expected="A readable user.config for the installed Pro release.",
+            fix="In Pro, open Project > Options > General and look at "
+                "\"Create backups of project\".")
     enabled = cfg(settings, "CreateProjectBackups")
     interval = cfg(settings, "CreateProjectBackupsIntervalMinutes")
     limit = cfg(settings, "SaveProProjectLimit")
@@ -703,15 +724,19 @@ def decide_backup(config_path, settings, home_class):
     elif str(enabled) == "True":
         result = "Project backups are on, every %s minutes." % interval
         fix = ""
+    elif enabled is None:
+        result = ("The backup setting is not written in user.config, so Pro "
+                  "is using its default.")
+        fix = ""
     else:
         result = "Project backups are off."
         fix = ""
     return dict(
         cid="DL-03", category="ArcGISPro", dataloss=True, status=status,
         title=title, result=result,
-        observed=["CreateProjectBackups = %s" % enabled,
-                  "CreateProjectBackupsIntervalMinutes = %s" % interval,
-                  "SaveProProjectLimit = %s" % limit,
+        observed=[cfg_line(settings, "CreateProjectBackups"),
+                  cfg_line(settings, "CreateProjectBackupsIntervalMinutes"),
+                  cfg_line(settings, "SaveProProjectLimit"),
                   "recent project storage: %s" % home_class,
                   "user.config: %s" % config_path],
         expected="Understood as a project-file backup only. On a network or "
@@ -837,12 +862,16 @@ def decide_kfm(documents, onedrive_root, account_lines):
             "change this setting.")
 
 
-def decide_placeholders(roots, inspected, placeholders):
+def decide_placeholders(roots, inspected, placeholders, truncated=False):
     """DL-07. Dehydrated Files-On-Demand items under the project tree.
 
     A geodatabase whose component files are split between cloud-only
     placeholders and local copies stalls on every recall, and OneDrive can hold
     a lock on one of them while Pro writes another.
+
+    truncated: the scan hit its entry cap, so entries were left unchecked. A
+    clean result on a partial scan is not a Pass; a placeholder that was
+    found still warns, because it is real.
     """
     title = "Online-only OneDrive files in project folders"
     if not roots:
@@ -865,7 +894,9 @@ def decide_placeholders(roots, inspected, placeholders):
                    % len(placeholders),
             observed=(["%d placeholder item(s) in %d inspected "
                        "entries:" % (len(placeholders), inspected)]
-                      + list(placeholders[:15])),
+                      + list(placeholders[:15])
+                      + (["The scan stopped at its %d-entry limit, so more "
+                          "may exist." % inspected] if truncated else [])),
             expected="No dehydrated item anywhere Pro reads a project or a "
                      "geodatabase.",
             impact="Pro freezes while each file downloads, and OneDrive can "
@@ -873,6 +904,20 @@ def decide_placeholders(roots, inspected, placeholders):
             fix="Move the projects out of OneDrive (see DL-05 and DL-06). "
                 "Until then, right-click the project folder and choose "
                 "\"Always keep on this device\".")
+    if truncated:
+        return dict(
+            cid="DL-07", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not finish checking: the project folders hold more "
+                   "files than this scan covers, and none of the %d it "
+                   "inspected was online-only." % inspected,
+            observed="The scan stopped at its %d-entry limit under %s, so the "
+                     "remaining files were not measured this run."
+                     % (inspected, "; ".join(roots)),
+            expected="Any project folder fully local, with no Files-On-Demand "
+                     "placeholders.",
+            fix="In File Explorer, look in the project folders for files with "
+                "a cloud icon (\"available when online\").")
     return dict(
         cid="DL-07", category="Storage", dataloss=True, status="Pass",
         title=title,
@@ -1306,6 +1351,17 @@ def decide_rendering(config_path, settings):
                      "could not be read.",
             expected="A readable user.config.",
             fix="In Pro, open Project > Options > Display to see them.")
+    if settings is None:
+        return dict(
+            cid="PF-05", category="Display", status="Info", measured=False,
+            title=title,
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read or parsed.",
+            observed="user.config at %s could not be read or parsed, so the "
+                     "display settings were not measured this run."
+                     % config_path,
+            expected="A readable user.config.",
+            fix="In Pro, open Project > Options > Display to see them.")
     names = ("RenderingEngine", "RenderingQuality", "EnableRenderingAntialiasing",
              "AntialiasingMode", "TextAntialiasingMode", "EnableVSync",
              "StereoscopicMode", "ManageFeatureCaching",
@@ -1397,9 +1453,13 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
                                                 res_files),
              "Cached connection files indexed: %d" % connection_copies,
              "Index status last written: %s" % status_stamp]
-    lines.extend([cfg_line(settings, n) for n in
-                  ("IndexLocalContent", "IndexNetworkConnections",
-                   "SkipServerConnections", "RunEvenLoggedOut")])
+    if settings is None:
+        lines.append("user.config settings: could not be read or parsed, so "
+                     "they were not measured this run.")
+    else:
+        lines.extend([cfg_line(settings, n) for n in
+                      ("IndexLocalContent", "IndexNetworkConnections",
+                       "SkipServerConnections", "RunEvenLoggedOut")])
     network = cfg(settings, "IndexNetworkConnections")
     status = "Info"
     if connection_copies >= INDEX_MANY_CONNECTIONS or network == "True":
@@ -1409,6 +1469,18 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
         why.append("indexes network folders")
     if connection_copies >= INDEX_MANY_CONNECTIONS:
         why.append("holds %d cached connection files" % connection_copies)
+    if settings is None and status == "Info":
+        return dict(
+            cid="PF-08", category="ArcGISPro", status="Info", measured=False,
+            title="Pro search index",
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read or parsed, so the index settings are unknown.",
+            observed=lines,
+            expected="Network-connection indexing off on a machine whose data "
+                     "is on a share, and a handful of connection copies, not "
+                     "dozens.",
+            fix="In Pro, open Project > Options > General > Search Index to "
+                "see the settings.")
     return dict(
         cid="PF-08", category="ArcGISPro", status=status,
         title="Pro search index",
@@ -1800,9 +1872,19 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         observed.append("%s  %d log file(s), %s  (listed, not graded)"
                         % (history[0], history[1], format_bytes(history[2])))
 
+    measured = True
     if problems:
         status = "Warn"
         result = "Geoprocessing start-up is slowed: %s." % "; ".join(problems)
+    elif release is None and clones:
+        # With no release there is nothing to compare a clone against, so
+        # "no stale clone" is a verdict nobody measured.
+        status = "Info"
+        measured = False
+        observed.append("Clone age was not measured this run: no Pro release "
+                        "to compare the cloned environments with.")
+        result = ("Could not check: the Pro release could not be read, so the "
+                  "cloned environments could not be compared with it.")
     elif stale and not active_name:
         status = "Info"
         result = ("An environment cloned from an older release is on this "
@@ -1813,7 +1895,7 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                   "cache.")
     return dict(
         cid="PF-30", category="ArcGISPro", status=status, title=title,
-        result=result, observed=observed,
+        measured=measured, result=result, observed=observed,
         expected="No Python variables set for every program, Pro using its "
                  "own environment or a clone made under this release, and a "
                  "geoprocessing cache built once per release in seconds.",
@@ -2179,7 +2261,6 @@ def decide_events(rows, unreadable, queried, capped):
     title = "Crashes and freezes in the Windows event log"
     lines = ["Window: the last %d days, newest first, times in UTC."
              % EVENT_WINDOW_DAYS]
-    app_unreadable = any(log == "Application" for log, _ in unreadable)
     for log, reason in unreadable:
         lines.append("%s: unreadable (%s)" % (log, reason))
     for log in capped:
@@ -2215,17 +2296,30 @@ def decide_events(rows, unreadable, queried, capped):
                    "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
                    "41, EventLog 6008); SMB client connectivity warnings and "
                    "errors, ids printed uninterpreted.")
-    if app_unreadable or len(unreadable) == queried:
+    if len(unreadable) == queried:
         return dict(
             cid="DL-13", category="System", dataloss=True, status="Info",
             measured=False, title=title,
-            result="Could not check: the Application log, which records Pro "
-                   "crashes and hangs, could not be read.",
-            observed=lines + ["The Application log was not read, so the "
-                              "timeline was not measured this run."],
+            result="Could not check: the Windows event logs could not be read.",
+            observed=lines + ["No log could be read, so the timeline was not "
+                              "measured this run."],
             expected="Readable Application and System logs.",
             fix="Open Event Viewer and look in the Application and System "
                 "logs for ArcGIS Pro errors and unexpected shutdowns.")
+    if any(log == "Application" for log, _reason in unreadable):
+        # The Application log holds the Pro crash and hang events. Without it
+        # an empty or SMB-only timeline says nothing about Pro.
+        return dict(
+            cid="DL-13", category="System", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the Application event log, which records "
+                   "Pro crashes and hangs, could not be read.",
+            observed=lines + ["Pro crashes and hangs were not measured this "
+                              "run."],
+            expected="A readable Application log.",
+            fix="Open Event Viewer and look in the Application log for "
+                "Application Error and Application Hang events naming "
+                "ArcGISPro.exe.")
     if rows:
         # SMB events alone say nothing about a Pro hang or a crash. A laptop
         # off the VPN raises them, and a Warn titled "Pro hangs" on that
@@ -2854,7 +2948,7 @@ class Env(object):
             return []
 
     def scan(self, root, depth=3, limit=5000):
-        """Depth-bounded walk. Returns (entries, unreadable).
+        """Depth-bounded walk. Returns (entries, unreadable, truncated).
 
         Bounded on purpose: a full recursive walk of a synced profile is
         minutes slow and can itself trigger the hydration of every file it
@@ -2863,11 +2957,15 @@ class Env(object):
         The walk reports the folders it could not open. A scanner that returns
         nothing for a folder it could not read tells you the tree is clean when
         it has no idea, which is the same lie as a verdict with no measurement.
+
+        truncated is True when the limit stopped the walk with an entry still
+        waiting. A caller that reports "nothing found" must check it, or the
+        cap becomes a silent clean bill of health.
         """
         entries = []
         unreadable = []
         if not self.isdir(root):
-            return entries, unreadable
+            return entries, unreadable, False
         base = root.rstrip("\\/").count(os.sep)
         for folder, dirs, names in os.walk(root,
                                            onerror=lambda e: unreadable.append(
@@ -2881,6 +2979,8 @@ class Env(object):
             if folder.rstrip("\\/").count(os.sep) - base + 1 >= depth:
                 dirs[:] = []
             for name in children + list(names):
+                if len(entries) >= limit:
+                    return entries, unreadable, True
                 path = os.path.join(folder, name)
                 try:
                     st = os.stat(path)
@@ -2890,9 +2990,7 @@ class Env(object):
                 entries.append(Entry(path, name, st.st_size, st.st_mtime,
                                      getattr(st, "st_file_attributes", 0),
                                      os.path.isdir(path)))
-                if len(entries) >= limit:
-                    return entries, unreadable
-        return entries, unreadable
+        return entries, unreadable, False
 
     def read_text(self, path):
         """File contents, or None. Never called on a connection file."""
@@ -3256,7 +3354,7 @@ def user_config_path(env):
     appdata = env.getenv("APPDATA")
     if not appdata:
         return None
-    entries, _ = env.scan(ntpath.join(appdata, "Esri"), depth=4, limit=4000)
+    entries, _, _ = env.scan(ntpath.join(appdata, "Esri"), depth=4, limit=4000)
     candidates = [e for e in entries
                   if not e.isdir and e.name.lower() == "user.config"]
     if not candidates:
@@ -3266,9 +3364,15 @@ def user_config_path(env):
 
 
 def read_settings(env, path):
-    """The parsed user.config, or an empty mapping."""
+    """The parsed user.config, or None when there is none or it did not read.
+
+    None and {} are different answers. A mapping, even an empty one, is a file
+    that was read: a key missing from it is genuinely absent. None is a file
+    that was never read, and the checks that take it say so and stay
+    undetermined instead of reporting a setting nobody saw.
+    """
     if not path:
-        return {}
+        return None
     return parse_user_config(env.read_text(path))
 
 
@@ -3301,7 +3405,7 @@ def recent_projects(env, limit=12):
     docs = documents_path(env)
     roots = [ntpath.join(docs, "ArcGIS", "Projects")] if docs else []
     for root in roots:
-        entries, _ = env.scan(root, depth=2, limit=2000)
+        entries, _, _ = env.scan(root, depth=2, limit=2000)
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
                 out.append((e.path, e.mtime))
@@ -3363,8 +3467,24 @@ def probe_placeholders(env, facts):
             roots.append(candidate)
     inspected = 0
     found = []
+    truncated = False
     for root in roots:
-        entries, unreadable = env.scan(root, depth=2, limit=800)
+        entries, unreadable, cut = env.scan(root, depth=2,
+                                            limit=PLACEHOLDER_SCAN_LIMIT)
+        truncated = truncated or cut
+        # The project scan stops at the project folder, so a geodatabase's
+        # component files sit one level below it. Each .gdb is listed on its
+        # own, within the same entry budget.
+        for gdb in [e.path for e in entries
+                    if e.isdir and e.name.lower().endswith(".gdb")]:
+            room = PLACEHOLDER_SCAN_LIMIT - len(entries)
+            if room <= 0:
+                truncated = True
+                break
+            inner, inner_bad, cut = env.scan(gdb, depth=1, limit=room)
+            entries = entries + inner
+            unreadable = unreadable + inner_bad
+            truncated = truncated or cut
         inspected += len(entries)
         for e in entries:
             if e.attrs & PLACEHOLDER_ATTRS:
@@ -3372,7 +3492,7 @@ def probe_placeholders(env, facts):
         for line in unreadable:
             found.append("%s  [unreadable, so its contents were not measured]"
                          % line)
-    return decide_placeholders(roots, inspected, found)
+    return decide_placeholders(roots, inspected, found, truncated)
 
 
 def probe_offline_files(env, facts):
@@ -3388,7 +3508,7 @@ def probe_crash(env, facts):
     recent = 0
     for root in (ntpath.join(local, "ESRI", "ErrorReports"),
                  ntpath.join(local, "CrashDumps")):
-        entries, _ = env.scan(root, depth=2, limit=500)
+        entries, _, _ = env.scan(root, depth=2, limit=500)
         for e in entries:
             # The extension is re-checked rather than trusted to a filter: a
             # Windows name filter matches the short alias too, so .dmpold and
@@ -3443,7 +3563,7 @@ def probe_sde_files(env, facts):
     index_copies = 0
     seen = set()
     for root in roots:
-        entries, _ = env.scan(root, depth=3, limit=2000)
+        entries, _, _ = env.scan(root, depth=3, limit=2000)
         for e in entries:
             if e.isdir or not e.name.lower().endswith(".sde"):
                 continue
@@ -3470,7 +3590,7 @@ def probe_protemp(env, facts):
         if not name.lower().startswith("arcgisprotemp"):
             continue
         root = ntpath.join(temp, name)
-        entries, _ = env.scan(root, depth=4, limit=4000)
+        entries, _, _ = env.scan(root, depth=4, limit=4000)
         size = 0
         newest = 0.0
         projects = 0
@@ -3517,7 +3637,7 @@ def probe_caches(env, facts):
     facts["cache_path"] = path
     if not env.isdir(path):
         return decide_caches(path, False, 0, 0, "n/a", None, 0)
-    entries, _ = env.scan(path, depth=4, limit=30000)
+    entries, _, _ = env.scan(path, depth=4, limit=30000)
     files = [e for e in entries if not e.isdir]
     total = sum([e.size for e in files])
     now = env.now()
@@ -3531,17 +3651,17 @@ def probe_caches(env, facts):
 
 def probe_index(env, facts):
     root = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI", "Index")
-    entries, _ = env.scan(ntpath.join(root, "ResourceIndex"), depth=4,
+    entries, _, _ = env.scan(ntpath.join(root, "ResourceIndex"), depth=4,
                           limit=30000)
     files = [e for e in entries if not e.isdir]
-    conn_entries, _ = env.scan(ntpath.join(root, "Connections"), depth=2,
+    conn_entries, _, _ = env.scan(ntpath.join(root, "Connections"), depth=2,
                                limit=2000)
     connections = len([e for e in conn_entries
                        if not e.isdir and e.name.lower().endswith(".sde")])
     status_file = ntpath.join(root, "Config", "Status.cfg")
     status_stamp = "<absent>"
     if env.isfile(status_file):
-        found, _ = env.scan(ntpath.join(root, "Config"), depth=1, limit=200)
+        found, _, _ = env.scan(ntpath.join(root, "Config"), depth=1, limit=200)
         for e in found:
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
@@ -3601,7 +3721,7 @@ def probe_portal(env, facts, opts):
 
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
-    entries, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
+    entries, _, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
     files = [e for e in entries if not e.isdir]
     roaming = None
     profile = (env.getenv("USERPROFILE") or "").rstrip("\\/").lower()
@@ -3624,7 +3744,7 @@ def probe_geoprocessing(env, facts):
     cache = facts.get("cache_path")
     gp_files = None
     if cache and env.isdir(cache):
-        entries, unreadable = env.scan(cache, depth=1, limit=30000)
+        entries, unreadable, _ = env.scan(cache, depth=1, limit=30000)
         if not unreadable:
             now = env.now()
             gp_files = [(e.name, e.size, (now - e.mtime) / 86400.0)
@@ -3642,12 +3762,12 @@ def probe_geoprocessing(env, facts):
     envs_root = ntpath.join(local, "ESRI", "conda", "envs") if local else ""
     for name in env.subdirs(envs_root):
         meta = ntpath.join(envs_root, name, "conda-meta")
-        entries, _ = env.scan(meta, depth=1, limit=5000)
+        entries, _, _ = env.scan(meta, depth=1, limit=5000)
         clones.append((name, arcpy_version([e.name for e in entries])))
     history = None
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
     if appdata and env.isdir(folder):
-        entries, _ = env.scan(folder, depth=1, limit=100000)
+        entries, _, _ = env.scan(folder, depth=1, limit=100000)
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
@@ -5415,7 +5535,7 @@ class FakeEnv(Env):
         unreadable = []
         key = _norm(root)
         if key not in self._tree:
-            return entries, unreadable
+            return entries, unreadable, False
         queue = [(key, 0)]
         while queue:
             current, level = queue.pop(0)
@@ -5427,15 +5547,15 @@ class FakeEnv(Env):
                                   % (shown, shown))
                 continue
             for name, size, age_days, attrs, is_dir in children:
+                if len(entries) >= limit:
+                    return entries, unreadable, True
                 path = ntpath.join(shown, name)
                 entries.append(Entry(path, name, size,
                                      self._clock - age_days * 86400.0, attrs,
                                      is_dir))
-                if len(entries) >= limit:
-                    return entries, unreadable
                 if is_dir and level + 1 < depth:
                     queue.append((_norm(path), level + 1))
-        return entries, unreadable
+        return entries, unreadable, False
 
     def read_text(self, path):
         return self._text.get(_norm(path))
@@ -6109,9 +6229,15 @@ def _self_test_body():
     check(settings["CreateProjectBackups"] == "True", "a setting is read")
     check(settings["CreateProjectBackupsIntervalMinutes"] == "3",
           "and so is its neighbour")
-    check(parse_user_config("") == {}, "no text is an empty mapping")
-    check(parse_user_config("<configuration>") == {},
-          "malformed XML is a missing answer, not a traceback")
+    check(parse_user_config("") is None and parse_user_config(None) is None,
+          "no text is None, a file nobody read, and not an empty mapping  "
+          "<-- pinned defect")
+    check(parse_user_config("<configuration>") is None,
+          "malformed XML is a missing answer, not a traceback and not an "
+          "empty mapping  <-- pinned defect")
+    check(parse_user_config("<configuration/>") == {},
+          "well-formed XML with no settings is an empty mapping, a file that "
+          "was read")
     check(parse_user_config(
         "<c><setting name='A'><value>1</value></setting>"
         "<setting name='A'><value>2</value></setting></c>")["A"] == "1",
@@ -7129,7 +7255,7 @@ def _self_test_body():
           "rather than as clean: a scan that returns nothing for a folder it "
           "could not read says the tree is fine when it has no idea  "
           "<-- pinned defect")
-    limited, _ = blind.scan(r"C:\Users\editor\OneDrive - Example\Documents",
+    limited, _, _ = blind.scan(r"C:\Users\editor\OneDrive - Example\Documents",
                             depth=4, limit=1)
     check(len(limited) == 1, "and the stand-in walk honours a limit too")
 
@@ -7661,21 +7787,25 @@ def _self_test_body():
         check(live.subdirs(os.path.join(root, "nope")) == [],
               "and a missing directory lists nothing rather than raising")
 
-        shallow, bad = live.scan(root, depth=1)
+        shallow, bad, _ = live.scan(root, depth=1)
         check(sorted([e.name for e in shallow]) == ["a.txt", "sub"],
               "a depth of one stops at the first level, because a full walk of "
               "a synced profile can itself hydrate every file it touches")
         check(bad == [], "and nothing was unreadable")
-        full, _ = live.scan(root, depth=3)
+        full, _, full_cut = live.scan(root, depth=3)
         check("c.txt" in [e.name for e in full],
               "a depth of three reaches the third level")
         check([e.size for e in full if e.name == "a.txt"] == [5],
               "and the sizes are the real ones")
         check([e.isdir for e in full if e.name == "sub"] == [True],
               "a directory is reported as one")
-        bounded, _ = live.scan(root, depth=3, limit=2)
+        bounded, _, bounded_cut = live.scan(root, depth=3, limit=2)
         check(len(bounded) == 2, "the limit stops the walk where it says it will")
-        missing, missing_bad = live.scan(os.path.join(root, "nope"))
+        _, _, edge_cut = live.scan(root, depth=3, limit=len(full))
+        check(bounded_cut is True and full_cut is False and edge_cut is False,
+              "a walk the limit cut short says so, and one that ended exactly "
+              "on its limit does not  <-- pinned defect")
+        missing, missing_bad, _ = live.scan(os.path.join(root, "nope"))
         check(missing == [] and missing_bad == [],
               "scanning a directory that is not there is empty, not an error")
 
@@ -8306,6 +8436,162 @@ def _self_test_body():
     check(probe_placeholders(linked, {})["status"] == "Pass",
           "a junction under the project tree is not counted as a placeholder")
 
+    # DL-07: geodatabase component files, and the entry cap. The layout is
+    # the one Pro makes: Projects\<Name>\<Name>.gdb\<component files>.
+    projects_dir = r"C:\Users\editor\Documents\ArcGIS\Projects"
+
+    def with_project(env, name, files):
+        folder = projects_dir + "\\" + name
+        gdb = folder + "\\" + name + ".gdb"
+        env._tree[_norm(projects_dir)][1].append((name, 0, 1, 0, True))
+        env._tree[_norm(folder)] = (folder, [(name + ".gdb", 0, 1, 0, True)])
+        env._tree[_norm(gdb)] = (gdb, files)
+        return env
+
+    split = with_project(fake_healthy(), "Roads", [
+        ("a00000001.gdbtable", 4096, 1, 0, False),
+        ("a00000002.gdbtable", 4096, 1, FILE_ATTRIBUTE_RECALL_ON_OPEN, False)])
+    split_record = probe_placeholders(split, {})
+    check(split_record["status"] == "Warn"
+          and "a00000002.gdbtable" in _join(split_record["observed"]),
+          "an online-only component file inside a .gdb warns, though the "
+          "project scan stops at the .gdb folder itself  <-- pinned defect")
+    local_record = probe_placeholders(with_project(
+        fake_healthy(), "Roads", [("a00000001.gdbtable", 4096, 1, 0, False)]),
+        {})
+    check(local_record["status"] == "Pass"
+          and "4 entries" in local_record["observed"],
+          "a .gdb whose files are all local passes, and its files count as "
+          "inspected")
+    big_record = probe_placeholders(with_project(
+        fake_healthy(), "Big", [("a%08d.gdbtable" % n, 10, 1, 0, False)
+                                for n in range(PLACEHOLDER_SCAN_LIMIT + 5)]),
+        {})
+    check(big_record["status"] == "Info" and big_record["measured"] is False
+          and "limit" in _join(big_record["observed"]),
+          "a project tree larger than the scan cap is Info and says it "
+          "stopped, not Pass  <-- pinned defect")
+    check(probe_placeholders(with_project(
+        fake_healthy(), "Exact", [("a%08d.gdbtable" % n, 10, 1, 0, False)
+                                  for n in range(PLACEHOLDER_SCAN_LIMIT - 3)]),
+        {})["status"] == "Pass",
+        "a tree that fills the cap exactly, with nothing left over, is "
+        "complete and passes")
+    check(decide_placeholders(["r"], 40, [], True)["status"] == "Info"
+          and decide_placeholders(["r"], 40, [], True)["measured"] is False
+          and decide_placeholders(["r"], 40, [], False)["status"] == "Pass",
+          "the pure decision turns a truncated clean scan into Info")
+    check(decide_placeholders(["r"], 40, ["x"], True)["status"] == "Warn"
+          and "may exist" in _join(decide_placeholders(
+              ["r"], 40, ["x"], True)["observed"]),
+          "a placeholder found before the cap still warns, and the result "
+          "admits the scan was cut short")
+    capped = fake_healthy()
+    for name in ("A", "B", "C"):
+        with_project(capped, name, [("t%d" % k, 1, 1, 0, False)
+                                    for k in range(PLACEHOLDER_SCAN_LIMIT)])
+    check(probe_placeholders(capped, {})["status"] == "Info",
+          "several geodatabases that together overflow the shared budget "
+          "are Info, with the later ones left unlisted  <-- pinned defect")
+    walk = with_project(fake_healthy(), "Roads", [("t", 1, 1, 0, False)])
+    all_entries, _, whole = walk.scan(projects_dir, depth=2, limit=500)
+    cut_entries, _, cut = walk.scan(projects_dir, depth=2,
+                                    limit=len(all_entries) - 1)
+    _, _, exact_cut = walk.scan(projects_dir, depth=2, limit=len(all_entries))
+    check(len(cut_entries) == len(all_entries) - 1 and cut is True
+          and whole is False and exact_cut is False,
+          "the stand-in scan flags a cut walk, and not one that ended on its "
+          "limit with nothing left")
+
+    # user.config: None is a file nobody read, {} is a file that was read.
+    config_at = r"C:\Users\editor\user.config"
+    check(read_settings(fake_healthy(), None) is None,
+          "no user.config path reads as None, not as empty settings  "
+          "<-- pinned defect")
+    unread = fake_healthy()
+    del unread._text[_norm(config_at)]
+    check(read_settings(unread, config_at) is None,
+          "a user.config that cannot be read is None")
+    garbled_config = fake_healthy()
+    garbled_config._text[_norm(config_at)] = "<configuration><oops"
+    check(read_settings(garbled_config, config_at) is None,
+          "and so is one that is not XML  <-- pinned defect")
+    check(read_settings(fake_healthy(), config_at)["CreateProjectBackups"]
+          == "False", "a good one reads as a mapping")
+    for env_name, env_obj in (("unreadable", unread),
+                              ("garbled", garbled_config)):
+        records = run(env_obj, opts_with())["checks"]
+        for cid in ("DL-03", "PF-05"):
+            record = by_id(records, cid)
+            check(record["status"] == "Info" and record["measured"] is False
+                  and "off" not in record["result"].lower().split(),
+                  "a %s user.config leaves %s undetermined instead of "
+                  "reporting settings nobody saw  <-- pinned defect"
+                  % (env_name, cid))
+    bare = decide_backup("c", {}, "LOCAL")
+    check("CreateProjectBackups = <absent>" in _join(bare["observed"])
+          and "off" not in bare["result"].lower().split()
+          and "not written" in bare["result"],
+          "a backup key missing from a readable user.config prints <absent> "
+          "and is not called off  <-- pinned defect")
+    check("Project backups are off." == decide_backup(
+        "c", {"CreateProjectBackups": "False"}, "LOCAL")["result"],
+          "a backup setting that is explicitly False is still off")
+    check(decide_backup("c", None, "ONEDRIVE")["measured"] is False
+          and decide_backup("c", None, "ONEDRIVE")["status"] == "Info",
+          "the backup decision takes None as unread")
+    check(decide_rendering("c", None)["measured"] is False
+          and decide_rendering("c", None)["status"] == "Info"
+          and "look normal" not in decide_rendering("c", None)["result"],
+          "the display decision takes None as unread")
+    unread_index = decide_index(0, 0, 0, "s", None)
+    check(unread_index["status"] == "Info"
+          and unread_index.get("measured", True) is False
+          and "look normal" not in unread_index["result"],
+          "the index decision takes None as unread and does not say the "
+          "settings look normal  <-- pinned defect")
+    check(decide_index(0, 0, 12, "s", None)["status"] == "Warn",
+          "but a dozen cached connections warn whether or not the settings "
+          "were read")
+
+    # DL-13: an unreadable Application log hides the Pro events.
+    app_blind = decide_events([], [("Application", "Access is denied.")],
+                              3, [])
+    check(app_blind["status"] == "Info"
+          and app_blind.get("measured", True) is False
+          and "nothing recorded" not in app_blind["result"].lower()
+          and "Application" in app_blind["result"],
+          "an unreadable Application log is Info, unmeasured, and says which "
+          "log, instead of 'nothing recorded'  <-- pinned defect")
+    check(decide_events([("2026-09-02 14:29:55", "SMB client connectivity "
+                          "event 30999, level 3, uninterpreted")],
+                        [("Application", "x")], 3, [])
+          .get("measured", True) is False,
+          "SMB events with the Application log unread say nothing about "
+          "Pro, so that is unmeasured too  <-- pinned defect")
+    check(decide_events([("2026-09-02 14:31:07", "ArcGIS Pro hung and was "
+                          "ended (Application Hang 1002)")],
+                        [("Application", "x")], 3, [])["status"] == "Warn",
+          "a Pro hang found in the logs that were read still warns")
+    check(decide_events([("2026-09-02 14:31:07", "Windows restarted without "
+                          "a clean shutdown (Kernel-Power 41)")],
+                        [("Application", "x")], 3, [])["status"] == "Warn",
+          "a dirty shutdown in the System log still warns when the "
+          "Application log is unread")
+    sys_blind = decide_events([], [("System", "Access is denied.")], 3, [])
+    check(sys_blind.get("measured", True) and "nothing recorded"
+          in sys_blind["result"].lower(),
+          "an unreadable System log alone does not hide the Pro events")
+    app_env = fake_healthy()
+    app_env._events = {"Application": (None, "Access is denied."),
+                       "System": (event_xml(), None),
+                       "Microsoft-Windows-SMBClient/Connectivity":
+                           (event_xml(), None)}
+    check(by_id(run(app_env, opts_with())["checks"], "DL-13")["measured"]
+          is False,
+          "in a whole run the Application log failing leaves DL-13 "
+          "undetermined")
+
     # Defender: the controls the mutation sweep found unpinned.
     no_hide = decide_defender({"HideExclusionsFromLocalAdmins": False,
                                "ExclusionPath": [], "ExclusionProcess": []},
@@ -8507,7 +8793,7 @@ def _self_test_body():
 
         os.stat = stat_denies
         try:
-            walked, walked_bad = live.scan(scan_root)
+            walked, walked_bad, _ = live.scan(scan_root)
         finally:
             os.stat = real_stat
         check([e.name for e in walked] == ["b.txt"] and len(walked_bad) == 1
@@ -8878,6 +9164,18 @@ def _self_test_body():
     check(gp(pro_version=None, gp_files=None)["status"] == "Info"
           and gp(pro_version=None, gp_files=None)["measured"] is False,
           "no Pro and no cache folder is unmeasured, not a pass")
+    no_release = gp(pro_version=None, clones=[("old", "3.2")],
+                    active_env="old")
+    check(no_release["status"] == "Info" and no_release["measured"] is False
+          and "release" in no_release["result"],
+          "clones with no Pro release to compare them with are Info, not a "
+          "pass  <-- pinned defect")
+    check(gp(pro_version=None)["status"] == "Pass",
+          "no Pro release and no clones leaves nothing to compare, and "
+          "passes as before")
+    check(gp(pro_version=None, clones=[("old", "3.2")],
+             python_vars=[("user", "PYTHONPATH", "x")])["status"] == "Warn",
+          "a Python variable still warns when the release is unknown")
     var_env = fake_healthy()
     var_env._env["PYTHONPATH"] = r"C:\launcher\lib"
     check(by_id(run(var_env, opts_with())["checks"], "PF-30")["status"]

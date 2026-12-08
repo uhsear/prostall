@@ -348,7 +348,7 @@ silent edit loss outranks every performance finding.
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
-| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits. A junction or symbolic link is not a placeholder. |
+| DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits, including the component files inside each `.gdb`. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit is `Info`, never `Pass`. |
 | DL-08 | The Offline Files cache, read from the policy value and from nowhere else. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. |
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. |
@@ -392,7 +392,8 @@ recovery lead for the lost work into the performance section and out of the act-
   prostall may set Python variables of its own. A clone's release is read from its `conda-meta`
   record names (`arcpy-3.2.0-....json`), without starting its Python. An old clone Pro is not using
   is listed and not graded. If which environment Pro uses cannot be read, an old clone makes the
-  check `Info`, not a verdict either way. A third-party package or add-in that breaks the cache
+  check `Info`, not a verdict either way. The same holds when the Pro release cannot be read:
+  with clones present and nothing to compare them with, the check is `Info`. A third-party package or add-in that breaks the cache
   build cannot be told apart from a working one by reading files, so the fix names it and the
   check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure.
 - **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a
@@ -410,7 +411,12 @@ recovery lead for the lost work into the performance section and out of the act-
   No event is `Info`, never `Pass`: a hang the editor waits out leaves no event at all. The SMB
   client events are listed by id and level and are not interpreted, so a log holding only those
   is `Info` and stays out of the act-first list: a laptop off the VPN raises them without any Pro
-  hang.
+  hang. If the Application log, which holds the Pro crash and hang events, cannot be read and no
+  crash, freeze or dirty shutdown was found in the logs that were read, the check is `Info` and
+  unmeasured. A crash, freeze or dirty shutdown found in another log still makes it `Warn`.
+- **DL-03, PF-05 and PF-08, user.config.** A `user.config` that cannot be read or is not XML
+  leaves these checks `Info` and unmeasured, instead of reporting settings nobody saw. A setting
+  missing from a readable file prints as `<absent>` and is not called "off".
 - **PF-02 and PF-03, SMB and share latency.** Multichannel is on by default in Windows. Off, it
   warns only when a recent project is on a share. The listing time is graded at 400 ms (Warn) and
   1500 ms (Fail). Those are this tool's allowances, not a published figure. Only the first two
