@@ -39,6 +39,7 @@ from __future__ import print_function
 
 import argparse
 import collections
+import email.utils
 import json
 import ntpath
 import os
@@ -102,6 +103,8 @@ CHECKS_ENABLED = {
     "PF-49": True,   # Start-up paths and unlisted Pro settings
     "PF-50": True,   # Esri-recommended settings for remote data
     "PF-59": True,   # Graphics adapter, video memory and driver
+    "PF-36": True,   # Licensing mode
+    "PF-41": True,   # Clock synchronization
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -189,6 +192,12 @@ APRX_MAX_BYTES = 32 * 1024 ** 2
 # name lookup on a LAN answers in a few milliseconds; Pro looks the database
 # host up again for every connection it opens at start-up.
 DNS_WARN_MS = 200
+
+# Kerberos, which a Windows-authenticated database login uses, rejects a clock
+# more than five minutes from the domain controller's by default. The portal's
+# Date header is only a stand-in for that reference, so it is graded with the
+# same figure and reported as approximate.
+CLOCK_SKEW_WARN_S = 300
 
 # =============================================================================
 # THE STATUS CONTRACT. This is the whole point of the tool.
@@ -298,6 +307,35 @@ ENVIRONMENT_KEYS = (
      r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
 )
 PYTHON_VARIABLES = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")
+
+# Pro's licensing settings, per computer and per user. Esri does not say which
+# hive wins (UNCONFIRMED), so both are read and shown side by side. The last
+# three names are not documented, and Esri's list of values for two of the
+# others does not match what current installs write. All are shown raw and
+# none is graded except the ones the check reads.
+LICENSING_KEYS = (
+    ("machine", PRO_REG_KEY + r"\Licensing"),
+    ("user", PRO_USER_KEY + r"\Licensing"),
+)
+LICENSING_VALUES = (
+    "AUTHORIZATION_TYPE", "SEAT_PREFERENCE", "SOFTWARE_CLASS",
+    "SOFTWARE_CLASS_FN", "ARCPRO_AUTH_TYPE", "SOFTWARE_TYPE",
+    "LOCK_AUTH_SETTINGS", "LICENSE_SERVER", "SingleUse_Installed",
+    "ARCPROWORKOFFLINE", "FlexNetService", "LICENSE_SERVER_PRO_ON_PREMISE",
+    "DESKTOP_CONFIG",
+)
+# Esri deprecated Concurrent Use on 2025-07-01 and says it is not valid from
+# Pro 3.7 on.
+CONCURRENT_USE_ENDS = (3, 7)
+
+# The Windows Time service, its sync settings (a policy overrides the service's
+# own), and the primary DNS suffix, which a domain member carries.
+W32TIME_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\W32Time"
+W32TIME_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\W32time\Parameters"
+TCPIP_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+# dwCurrentState values of a service, from winsvc.h.
+SERVICE_STOPPED = 1
+SERVICE_RUNNING = 4
 
 # Each installed ODBC driver is one subkey here. ODBC tracing writes every
 # database call to a log file, and is switched on per user or per machine.
@@ -3870,6 +3908,277 @@ def decide_remote_session(session, counts, real_gpus):
         impact="Without a GPU, a remote desktop draws maps on the CPU, and "
                "several Pro sessions on one server compete for it.",
         fix=" ".join([f[2] for f in findings if f[2]]))
+def _lic_get(values, name):
+    """One Licensing value as text, or None when it is absent. Names are not
+    case-sensitive in the registry, so they are not here either."""
+    for key, data in values.items():
+        if key.upper() == name.upper():
+            return "" if data is None else "%s" % data
+    return None
+
+
+def _lic_set(values, name):
+    """The value as stripped text, "" when absent, blank or "@Not_Set"."""
+    text = (_lic_get(values, name) or "").strip()
+    return "" if text.lower() == "@not_set" else text
+
+
+def decide_licensing(pro_version, machine, user):
+    """PF-36. How Pro is licensed, and whether that is still valid.
+
+    Esri deprecated Concurrent Use on 2025-07-01 and says it is not valid from
+    Pro 3.7 on, so a Concurrent Use or Float setting left over from an older
+    release makes a current Pro fail or stall at sign-in. A blank
+    AUTHORIZATION_TYPE is read as Named User; Esri's text does not say so
+    (UNCONFIRMED). Values nobody documents are shown and never graded.
+
+    machine, user: {name: data} of the Licensing key in each hive, empty when
+    the key is missing. Nothing here probes a license server.
+    """
+    title = "Licensing mode"
+    if not machine and not user:
+        return dict(
+            cid="PF-36", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: neither Licensing key exists.",
+            observed="Neither the machine nor the user Licensing key was found, "
+                     "so no licensing value was read.",
+            expected="A readable Licensing key.",
+            fix="Run prostall on the workstation where Pro is installed, in "
+                "the editor's own session.")
+    hives = (("machine", machine), ("user", user))
+    release = major_minor(pro_version)
+    modern = (release is not None
+              and tuple([int(n) for n in release.split(".")])
+              >= CONCURRENT_USE_ENDS)
+    modes = [(s, _lic_set(v, "AUTHORIZATION_TYPE")) for s, v in hives]
+    seats = [(s, _lic_set(v, "SEAT_PREFERENCE")) for s, v in hives]
+    concurrent = (["%s AUTHORIZATION_TYPE %s" % (s, t) for s, t in modes
+                   if t.upper() == "CONCURRENT_USE"]
+                  + ["%s SEAT_PREFERENCE %s" % (s, t) for s, t in seats
+                     if t.upper() == "FLOAT"])
+    server = (_lic_set(user, "LICENSE_SERVER")
+              or _lic_set(machine, "LICENSE_SERVER"))
+    offline = (_lic_set(user, "ARCPROWORKOFFLINE")
+               or _lic_set(machine, "ARCPROWORKOFFLINE")).upper() == "TRUE"
+    single = [s for s, v in hives if _lic_set(v, "SingleUse_Installed")]
+    fixed = [s for s, t in seats if t.upper() == "FIXED"]
+    blank_mode = all([not t for _s, t in modes])
+    odd = ([t for _s, t in modes
+            if t and t.upper() not in ("NAMED_USER", "SINGLE_USE",
+                                       "CONCURRENT_USE")]
+           + [t for _s, t in seats
+              if t and t.upper() not in ("FIXED", "FLOAT")])
+
+    observed = ["ArcGIS Pro release: %s" % (pro_version or "<unknown>")]
+    for name in LICENSING_VALUES:
+        cells = []
+        for scope, values in hives:
+            raw = _lic_get(values, name)
+            shown = ("<absent>" if raw is None else "<blank>" if not raw.strip()
+                     else raw.strip()[:60])
+            cells.append("%s=%s" % (scope, shown))
+        observed.append("%s  %s" % (name, "  ".join(cells)))
+    detail = ("Value names: Esri knowledge base article 000026114, "
+              "support.esri.com/en-us/knowledge-base/"
+              "how-to-lock-licensing-options-in-arcgis-pro-000026114. Esri "
+              "does not say whether the user or the machine value wins "
+              "(UNCONFIRMED), so both are shown. ARCPRO_AUTH_TYPE and SOFTWARE_TYPE "
+              "can hold values Esri does not list, and the last three values "
+              "are not documented at all, so they are shown as found and "
+              "never judged.")
+    expected = ("Named User, or a Single Use license, with no Concurrent Use "
+                "setting left over.")
+
+    if concurrent and modern:
+        return dict(
+            cid="PF-36", category="ArcGISPro", status="Warn", title=title,
+            result="Concurrent Use is still set (%s), and Esri says Concurrent "
+                   "Use licenses are not valid for Pro %s." % (
+                       ", ".join(concurrent), release),
+            observed=observed, detail=detail, expected=expected,
+            impact="Pro can stall at sign-in, or open unlicensed, so the "
+                   "project opens slowly or not at all.",
+            fix="Sign in to Pro with a Named User license (Project > "
+                "Licensing). Ask the ArcGIS administrator to remove the "
+                "AUTHORIZATION_TYPE and SEAT_PREFERENCE settings if a "
+                "deployment script sets them.")
+    notes = []
+    if concurrent and release is None:
+        notes.append("Concurrent Use is set (%s), and the Pro release is "
+                     "unknown, so it cannot be judged" % ", ".join(concurrent))
+    elif concurrent:
+        named = ("with license server %s (not contacted)" % server if server
+                 else "with no license server named")
+        notes.append("Concurrent Use is set (%s) and is valid before Pro "
+                     "%d.%d, %s" % (", ".join(concurrent),
+                                    CONCURRENT_USE_ENDS[0],
+                                    CONCURRENT_USE_ENDS[1], named))
+    if offline:
+        notes.append("the license is checked out to this machine for a set "
+                     "time and works only here until then")
+    leftovers = (["%s SingleUse_Installed" % s for s in single]
+                 + ["%s SEAT_PREFERENCE Fixed" % s for s in fixed])
+    if blank_mode and leftovers and not concurrent:
+        notes.append("Single Use values are set (%s) but AUTHORIZATION_TYPE is "
+                     "blank, so the mode is not stated. A blank is read as "
+                     "Named User, which Esri's text does not confirm"
+                     % ", ".join(leftovers))
+    if odd:
+        notes.append("a licensing mode value is not one prostall knows (%s)"
+                     % ", ".join(odd))
+    if notes:
+        return dict(
+            cid="PF-36", category="ArcGISPro", status="Info", title=title,
+            result="Licensing needs a look: %s." % "; ".join(notes),
+            observed=observed, detail=detail, expected=expected,
+            impact="A licensing setting that disagrees with the sign-in Pro "
+                   "uses is a possible cause of a slow or failed start.",
+            fix="Confirm the license type in Pro: Project > Licensing. Ask the "
+                "ArcGIS administrator if the values above are not what the "
+                "license should be.")
+    mode = ("Single Use" if "SINGLE_USE" in [t.upper() for _s, t in modes]
+            else "Named User")
+    return dict(
+        cid="PF-36", category="ArcGISPro", status="Pass", title=title,
+        result="The license reads as %s, and no Concurrent Use setting is "
+               "present." % mode,
+        observed=observed, detail=detail, expected=expected)
+
+
+def _service_text(start, state):
+    names = {2: "automatic", 3: "manual", 4: "disabled"}
+    return "start setting %s, state %s" % (
+        "unknown" if start is None else names.get(start, start),
+        {SERVICE_RUNNING: "running", SERVICE_STOPPED: "stopped",
+         None: "unknown"}.get(state, "changing"))
+
+
+def clock_skew(date_text, now):
+    """Seconds this clock is ahead of an HTTP Date header, or None.
+
+    The header is trusted only when it parses as a UTC time. Windows without a
+    zone, or in another zone, cannot be compared with the epoch, and a guess
+    would put a false Warn on a machine that is right.
+    """
+    if not date_text:
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(date_text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None or when.utcoffset().total_seconds() != 0:
+        return None
+    return now - when.timestamp()
+
+
+def decide_clock(start, ntype, server, state, domain, policy, portal, skew):
+    """PF-41. Whether this computer keeps its clock in step.
+
+    A Windows-authenticated database login uses Kerberos, which rejects a
+    clock more than five minutes from the domain controller's by default.
+    Everything here is read from the registry and the service manager, which
+    do not change with the Windows display language; no w32tm text is parsed.
+
+    start: the Windows Time service's Start value (2 automatic, 3 manual, 4
+    disabled). ntype, server: the sync Type and NtpServer, from a policy when
+    one is set. state: the service's dwCurrentState. domain: the primary DNS
+    suffix, whose absence is how a workgroup computer is told apart
+    (UNCONFIRMED: a suffix set by hand fools it). portal, skew: the host
+    named with --portal and how far this clock is ahead of its Date header.
+    """
+    title = "Clock synchronization"
+    try:
+        start = None if start is None else int(start)
+    except (TypeError, ValueError):
+        start = None
+    kind = ("%s" % (ntype or "")).strip().upper()
+    if start is None and not kind and state is None:
+        return dict(
+            cid="PF-41", category="System", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Windows Time settings and service "
+                   "were not readable.",
+            observed="Neither the Windows Time registry settings nor the "
+                     "service state returned a value.",
+            expected="Readable Windows Time settings.",
+            fix="Run prostall on the Windows workstation itself.")
+    stopped = state == SERVICE_STOPPED
+    problems = []
+    if start == 4:
+        problems.append("the Windows Time service is disabled")
+    if kind == "NOSYNC":
+        problems.append("Windows Time is set never to synchronize (Type "
+                        "NoSync)")
+    if start == 2 and stopped:
+        problems.append("Windows Time is set to automatic but not running")
+    off_by = skew is not None and round(abs(skew)) > CLOCK_SKEW_WARN_S
+    if off_by:
+        problems.append("the clock differs from the portal server by %d s; "
+                        "Windows-authenticated database logins may fail if it "
+                        "also differs from the domain controller"
+                        % round(abs(skew)))
+    notes = []
+    if start == 3 and stopped:
+        notes.append("Windows Time is stopped and starts on demand")
+    elif start is None and stopped:
+        notes.append("Windows Time is stopped and its start setting is "
+                     "unknown")
+    if kind == "NT5DS" and not (domain or "").strip():
+        notes.append("the sync Type is NT5DS (time from a domain controller) "
+                     "but this computer does not look domain-joined")
+    elif kind not in ("NTP", "NT5DS", "NOSYNC"):
+        notes.append("the sync Type is %s, which prostall does not judge"
+                     % (kind or "not set"))
+    if start is None and state is None:
+        notes.append("the service state is unknown")
+
+    observed = ["Windows Time service: %s" % _service_text(start, state),
+                "Sync type: %s%s" % ((ntype or "<not set>"),
+                                     "  (set by policy)" if policy else ""),
+                "Time server: %s" % (server or "<not set>"),
+                "Primary DNS suffix: %s" % ((domain or "").strip()
+                                            or "<none>")]
+    if not portal:
+        observed.append("Portal clock: compared only when --portal names a "
+                        "host")
+    elif skew is None:
+        observed.append("Portal clock (%s): no usable Date header, so no "
+                        "difference is shown" % portal)
+    else:
+        observed.append("Portal clock (%s): this clock is %+d s from the "
+                        "server's (approximate: caching and the request's "
+                        "travel time add to it)" % (portal, round(skew)))
+    expected = ("Windows Time running and set to sync, and a clock within %d "
+                "s of the portal server's." % CLOCK_SKEW_WARN_S)
+    if problems:
+        return dict(
+            cid="PF-41", category="System", status="Warn", title=title,
+            result="The clock may drift: %s." % "; ".join(problems),
+            observed=observed, expected=expected,
+            impact="Kerberos rejects a clock more than 5 minutes from the "
+                   "domain controller's by default, so a database login can "
+                   "fail and layers from that database do not load.",
+            fix="Set the Windows Time service to Automatic and start it "
+                "(Services > Windows Time). If the clock still differs, sync "
+                "it in Settings > Time & language > Date & time, and ask IT "
+                "if a policy sets the time source.")
+    if notes:
+        return dict(
+            cid="PF-41", category="System", status="Info", title=title,
+            result="Clock settings need a look: %s." % "; ".join(notes),
+            observed=observed, expected=expected,
+            impact="A clock that is not kept in step can break a "
+                   "Windows-authenticated database login.",
+            fix="Confirm the computer syncs its clock: Settings > Time & "
+                "language > Date & time. Ask IT if the source is not what "
+                "was meant.")
+    return dict(
+        cid="PF-41", category="System", status="Pass", title=title,
+        result="Windows Time is set to sync%s." % (
+            " and the clock is within %d s of the portal server's "
+            "(approximate)" % CLOCK_SKEW_WARN_S if skew is not None else ""),
+        observed=observed, expected=expected)
 
 
 # ------------------------------------------------ the causes added in 1.6
@@ -5245,6 +5554,77 @@ class Env(object):
                 addresses.append(info[4][0])
         return addresses, int((time.time() - started) * 1000), None
 
+    def service_state(self, name):
+        """A service's dwCurrentState (1 stopped, 4 running ...), or None.
+
+        Asked of the service manager, not of sc.exe, whose text is localized.
+        A standard user may connect and query a service's status, so no
+        elevation is needed. Any failure is None: an unknown state is not a
+        stopped service.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+            advapi.OpenSCManagerW.restype = ctypes.c_void_p
+            advapi.OpenSCManagerW.argtypes = [wintypes.LPCWSTR,
+                                              wintypes.LPCWSTR, wintypes.DWORD]
+            advapi.OpenServiceW.restype = ctypes.c_void_p
+            advapi.OpenServiceW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                            wintypes.DWORD]
+            advapi.QueryServiceStatus.restype = wintypes.BOOL
+            advapi.QueryServiceStatus.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD * 7)]
+            advapi.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+            manager = advapi.OpenSCManagerW(None, None, 0x1)   # CONNECT
+            if not manager:
+                return None
+            try:
+                service = advapi.OpenServiceW(manager, name, 0x4)   # QUERY_STATUS
+                if not service:
+                    return None
+                try:
+                    status = (wintypes.DWORD * 7)()
+                    if not advapi.QueryServiceStatus(service,
+                                                     ctypes.byref(status)):
+                        return None
+                    return int(status[1])   # dwCurrentState
+                finally:
+                    advapi.CloseServiceHandle(service)
+            finally:
+                advapi.CloseServiceHandle(manager)
+        except Exception:
+            return None
+
+    # Replaced by the self-test, which must not open a real connection.
+    https_connection = None
+
+    def http_date(self, host, timeout_ms):
+        """The Date header of one HTTPS HEAD to the host, or None.
+
+        Certificates are verified, no redirect is followed, and the request
+        is bounded by the timeout. HEAD / is the lightest request that carries
+        the header and sends no credential. A 405, a missing header and any
+        error are all None: a clock nobody could read is not a wrong clock.
+        """
+        import http.client
+        connect = self.https_connection or http.client.HTTPSConnection
+        conn = None
+        try:
+            conn = connect(host, timeout=timeout_ms / 1000.0)
+            conn.request("HEAD", "/")
+            reply = conn.getresponse()
+            if reply.status == 405:
+                return None
+            return reply.getheader("Date")
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
     # -- read-only PowerShell, event log, share and project reads (1.6) ------
 
     powershell = "powershell.exe"
@@ -6517,6 +6897,33 @@ def probe_envvars(env, facts):
         roots.append(ntpath.join(local, "ESRI", "conda", "envs"))
     return decide_envvars(env.registry_readable() and anchored, found, roots,
                           missing)
+def probe_licensing(env, facts):
+    version = (facts.get("pro_release") or pro_reg(env, "RealVersion")
+               or pro_reg(env, "Version"))
+    machine, user = [env.reg_values(key) for _scope, key in LICENSING_KEYS]
+    return decide_licensing(version, machine, user)
+
+
+def probe_clock(env, facts, opts):
+    policy_type = env.reg(W32TIME_POLICY_KEY, "Type")
+    parameters = W32TIME_KEY + r"\Parameters"
+    try:
+        state = env.service_state("W32Time")
+    except Exception:
+        state = None
+    portal = opts.get("portal")
+    skew = None
+    if portal:
+        try:
+            skew = clock_skew(env.http_date(portal, opts["timeout"]), env.now())
+        except Exception:
+            skew = None
+    return decide_clock(
+        env.reg(W32TIME_KEY, "Start"),
+        policy_type or env.reg(parameters, "Type"),
+        (env.reg(W32TIME_POLICY_KEY, "NtpServer")
+         or env.reg(parameters, "NtpServer")),
+        state, env.reg(TCPIP_KEY, "Domain"), bool(policy_type), portal, skew)
 
 
 def probe_nic(env, facts):
@@ -6738,6 +7145,10 @@ def registrations(env, facts, opts):
          False, lambda: probe_graphics(env, facts)),
         ("PF-34", "System", "Remote, virtual and multi-session hosts", False,
          lambda: probe_remote_session(env, facts)),
+        ("PF-36", "ArcGISPro", "Licensing mode", False,
+         lambda: probe_licensing(env, facts)),
+        ("PF-41", "System", "Clock synchronization", False,
+         lambda: probe_clock(env, facts, opts)),
     ]
 
 
@@ -8420,7 +8831,8 @@ class FakeEnv(Env):
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
                  dns=None, blobs=None, fileversions=None,
-                 metrics=None, sessions=None, modes=None):
+                 metrics=None, sessions=None, modes=None, services=None,
+                 http=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -8448,6 +8860,10 @@ class FakeEnv(Env):
         self._metrics = dict(metrics or {})
         self._sessions = sessions
         self._modes = modes
+        self._services = dict(services or {})
+        self._http = dict(http or {})
+        self.service_calls = []
+        self.http_calls = []
         self.zip_reads = []
         self.written = []
 
@@ -8613,6 +9029,20 @@ class FakeEnv(Env):
     def resolve(self, host):
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
                                               "machine"))
+
+    def service_state(self, name):
+        self.service_calls.append(name)
+        answer = self._services.get(name)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def http_date(self, host, timeout_ms):
+        self.http_calls.append((host, timeout_ms))
+        answer = self._http.get(host)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def _answer(self, key):
         return self._ps.get(key, (None, "not available on the stand-in machine"))
@@ -8908,6 +9338,11 @@ def _healthy_machine():
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro",
                            "PythonCondaEnv": "arcgispro-py3"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
+             PRO_USER_KEY + r"\Licensing": {"AUTHORIZATION_TYPE": "SINGLE_USE",
+                                            "SEAT_PREFERENCE": "Fixed"},
+             W32TIME_KEY: {"Start": 2},
+             W32TIME_KEY + r"\Parameters": {"Type": "NTP",
+                                            "NtpServer": "time.windows.com,0x9"},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
              ENVIRONMENT_KEYS[1][1]: {"Path": r"C:\Windows\system32"},
@@ -8965,6 +9400,7 @@ def _healthy_machine():
         events=QUIET_LOGS,
         fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "3.4.0.55405"},
+        services={"W32Time": SERVICE_RUNNING},
         zips={projects + r"\Roads.aprx": (aprx_texts(".", "Roads.gdb", 0),
                                           False)})
 
@@ -9011,6 +9447,10 @@ def _sick_machine():
                  {r"\\files\gis\addins": ""},
              PRO_SETTINGS_MACHINE: {"AdminSettingsPath": r"\\files\gis\proadmin"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 1},
+             PRO_REG_KEY + r"\Licensing": {"AUTHORIZATION_TYPE": "CONCURRENT_USE",
+                                           "LICENSE_SERVER": "@lic01"},
+             W32TIME_KEY: {"Start": 4},
+             W32TIME_KEY + r"\Parameters": {"Type": "NTP"},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"}},
@@ -9072,6 +9512,7 @@ def _sick_machine():
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
+        services={"W32Time": SERVICE_STOPPED},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
         ps={"defender": ({"DisableRealtimeMonitoring": False,
@@ -11001,6 +11442,7 @@ def _self_test_body():
         "PF-38": "Warn", "PF-39": "Info", "PF-47": "Warn",
         "PF-48": "Warn", "PF-49": "Warn", "PF-50": "Info",
         "PF-34": "Info", "PF-59": "Warn",
+        "PF-36": "Info", "PF-41": "Warn",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -14933,6 +15375,414 @@ def _self_test_body():
           and not _setting_matches("", "0"),
           "values compare as numbers or as lowercase text, and nothing else "
           "matches")
+    def licensing_and_clock_tests():
+        # ------------------------------------------------ PF-36, licensing mode
+        print("-" * 70)
+        print("PF-36 licensing mode and PF-41 clock synchronization")
+        lic = lambda version="3.8.0", machine=None, user=None: make_check(
+            **decide_licensing(version, machine or {}, user or {}))
+        blank = {"AUTHORIZATION_TYPE": "", "SEAT_PREFERENCE": "",
+                 "LICENSE_SERVER": "@Not_Set"}
+        check(lic(machine=blank)["status"] == "Pass"
+              and "Named User" in lic(machine=blank)["result"],
+              "every licensing value blank reads as a consistent Named User")
+        check(lic(machine={"AUTHORIZATION_TYPE": "SINGLE_USE"},
+                  user={"SEAT_PREFERENCE": "Fixed"})["status"] == "Pass"
+              and "Single Use" in lic(machine={"AUTHORIZATION_TYPE": "SINGLE_USE"},
+                                      user={"SEAT_PREFERENCE": "Fixed"})["result"],
+              "Single Use in one hive and Fixed in the other is consistent")
+        check(lic(machine={"AUTHORIZATION_TYPE": "NAMED_USER"})["status"] == "Pass",
+              "an explicit NAMED_USER passes too")
+        warn = lic(user={"AUTHORIZATION_TYPE": "CONCURRENT_USE"})
+        check(warn["status"] == "Warn" and "user AUTHORIZATION_TYPE" in warn["result"]
+              and "not valid for Pro 3.8" in warn["result"],
+              "Concurrent Use in the user hive warns on Pro 3.8 and names the hive")
+        check(not warn["autofixable"] and warn["fix"],
+              "and the warning offers advice but no automatic fix")
+        old = lic("3.6.0", user={"AUTHORIZATION_TYPE": "CONCURRENT_USE",
+                                 "LICENSE_SERVER": "@lic01"})
+        check(old["status"] == "Info" and "@lic01" in old["result"]
+              and "not contacted" in old["result"],
+              "Concurrent Use on Pro 3.6 is still valid: Info, naming the license "
+              "server without contacting it")
+        check("no license server named" in lic("3.6", user={
+            "AUTHORIZATION_TYPE": "CONCURRENT_USE",
+            "LICENSE_SERVER": "@Not_Set"})["result"],
+              "and an @Not_Set server counts as none, in either letter case  "
+              "<-- pinned defect")
+        check(lic("3.7.0", machine={"SEAT_PREFERENCE": "Float"})["status"] == "Warn"
+              and lic("3.7", machine={"SEAT_PREFERENCE": "float"})["status"]
+              == "Warn",
+              "Float on Pro 3.7 warns, whatever its letter case  <-- pinned defect")
+        check(lic("3.6.9", machine={"SEAT_PREFERENCE": "Float"})["status"] == "Info"
+              and lic("3.7.0.4000", machine={"SEAT_PREFERENCE": "Float"})["status"]
+              == "Warn",
+              "the cut-off is Pro 3.7 exactly")
+        check(lic("3.10.0", machine={"SEAT_PREFERENCE": "Float"})["status"] == "Warn",
+              "Pro 3.10 is later than 3.7: releases compare as numbers, not text  "
+              "<-- pinned defect")
+        check(lic("3.8", machine={"authorization_type": "concurrent_use"})["status"]
+              == "Warn",
+              "value names and values are matched in any letter case  "
+              "<-- pinned defect")
+        unknown = lic(None, user={"AUTHORIZATION_TYPE": "CONCURRENT_USE"})
+        check(unknown["status"] == "Info" and "release is unknown" in
+              unknown["result"],
+              "Concurrent Use with no Pro release is Info, not a guess either way  "
+              "<-- pinned defect")
+        away = lic(user={"ARCPROWORKOFFLINE": "TRUE"})
+        check(away["status"] == "Info"
+              and "checked out to this machine for a set time" in away["result"]
+              and "borrow" not in away["result"].lower(),
+              "an offline license is Info, worded as a check-out and never as a "
+              "borrow, which is not Esri's word")
+        check(lic(machine={"ARCPROWORKOFFLINE": "TRUE"})["status"] == "Info"
+              and lic(machine={"ARCPROWORKOFFLINE": "TRUE"},
+                      user={"ARCPROWORKOFFLINE": "FALSE"})["status"] == "Pass"
+              and lic(machine={"ARCPROWORKOFFLINE": "FALSE"},
+                      user={"ARCPROWORKOFFLINE": "true"})["status"] == "Info",
+              "the user's offline setting wins over the machine's when both are "
+              "set  <-- pinned defect")
+        mixed = lic(machine={"AUTHORIZATION_TYPE": ""},
+                    user={"SEAT_PREFERENCE": "Fixed", "SingleUse_Installed":
+                          "Professional", "LICENSE_SERVER": "@Not_Set",
+                          "ARCPROWORKOFFLINE": "FALSE"})
+        check(mixed["status"] == "Info" and "AUTHORIZATION_TYPE is blank"
+              in mixed["result"] and mixed["measured"] is True,
+              "Single Use leftovers beside a blank mode are Info: this "
+              "workstation's own mix")
+        check(lic(machine={"SingleUse_Installed": "Professional"})["status"]
+              == "Info" and lic(user={"SEAT_PREFERENCE": "Fixed"})["status"]
+              == "Info",
+              "either leftover alone is enough for Info")
+        raw = lic(user={"AUTHORIZATION_TYPE": "SINGLE_USE",
+                        "ARCPRO_AUTH_TYPE": "STANDARD", "SOFTWARE_TYPE": "ArcPro",
+                        "FlexNetService": "False", "DESKTOP_CONFIG": "TRUE",
+                        "LICENSE_SERVER_PRO_ON_PREMISE": "none"})
+        check(raw["status"] == "Pass" and "ARCPRO_AUTH_TYPE  machine=<absent>  "
+              "user=STANDARD" in raw["observed"]
+              and "SOFTWARE_TYPE  machine=<absent>  user=ArcPro" in raw["observed"]
+              and "FlexNetService  machine=<absent>  user=False" in raw["observed"],
+              "values Esri does not document are shown as found and never graded")
+        check("000026114" in raw["detail"] and "UNCONFIRMED" in raw["detail"],
+              "the check cites Esri's article and says which hive wins is "
+              "unconfirmed")
+        check(lic(user={"AUTHORIZATION_TYPE": "FUTURE_MODE"})["status"] == "Info",
+              "a mode value prostall does not know is Info, never a verdict")
+        nokeys = lic(machine={}, user={})
+        check(nokeys["status"] == "Info" and nokeys["measured"] is False,
+              "no Licensing key at all is unmeasured, not a pass  "
+              "<-- pinned defect")
+        check(len(set(LICENSING_VALUES)) == len(LICENSING_VALUES) == 13,
+              "thirteen licensing values are shown, each once")
+
+        class Spy(FakeEnv):
+            """Records the network and the child processes a probe reaches for."""
+            def tcp(self, host, port, timeout_ms):
+                self.reached = getattr(self, "reached", []) + [("tcp", host)]
+                return FakeEnv.tcp(self, host, port, timeout_ms)
+
+            def _run(self, argv, timeout=120):
+                self.reached = getattr(self, "reached", []) + [("run", argv)]
+                return 1, "", "spy"
+
+        spy = Spy()
+        spy.tcp("host", 443, 10)
+        spy._run(["w32tm"])
+        check(spy.reached == [("tcp", "host"), ("run", ["w32tm"])],
+              "the spy records a connect and a child process, so an empty "
+              "record below means something")
+        lic_env = Spy(reg={PRO_REG_KEY: {"RealVersion": "3.8.0", "Version":
+                                         "3.8.0.4371"},
+                           LICENSING_KEYS[1][1]: {"AUTHORIZATION_TYPE":
+                                                  "CONCURRENT_USE"}})
+        check(probe_licensing(lic_env, {})["status"] == "Warn"
+              and getattr(lic_env, "reached", []) == [],
+              "the probe reads RealVersion and both hives, and reaches no server, "
+              "no process and no command  <-- pinned defect")
+        check(probe_licensing(lic_env, {"pro_release": "3.6.1"})["status"] == "Info",
+              "a release from PF-04's facts takes precedence")
+        check(probe_licensing(FakeEnv(reg={
+            PRO_REG_KEY: {"Version": "3.8.0.4371"},
+            LICENSING_KEYS[0][1]: {"SEAT_PREFERENCE": "Float"}}), {})["status"]
+              == "Warn",
+              "and Version is the fallback when RealVersion is absent")
+        check(probe_licensing(FakeEnv(reg={
+            PRO_USER_KEY: {"RealVersion": "3.8.0"},
+            LICENSING_KEYS[1][1]: {"AUTHORIZATION_TYPE": "CONCURRENT_USE"}}),
+            {})["status"] == "Warn",
+              "and a per-user Pro install gives the release when PF-04 did "
+              "not run")
+
+        # ------------------------------------------------ PF-41, clock skew
+        skew_now = 1700000000.0
+        http_date_text = lambda ahead: email.utils.formatdate(skew_now - ahead,
+                                                              usegmt=True)
+        check(abs(clock_skew(http_date_text(0), skew_now)) < 1e-6
+              and abs(clock_skew(http_date_text(400), skew_now) - 400) < 1e-6
+              and abs(clock_skew(http_date_text(-400), skew_now) + 400) < 1e-6,
+              "a UTC Date header gives the seconds this clock is ahead, and a "
+              "clock behind gives a negative number")
+        check(clock_skew("Tue, 14 Nov 2023 22:13:20 +0000", skew_now) == 0.0,
+              "a +0000 zone is UTC")
+        check(clock_skew("Tue, 14 Nov 2023 23:13:20 +0100", skew_now) is None
+              and clock_skew("Tue, 14 Nov 2023 22:13:20 -0000", skew_now) is None,
+              "a Date in another zone, or with no zone, is not trusted  "
+              "<-- pinned defect")
+        check(clock_skew("not a date", skew_now) is None
+              and clock_skew("", skew_now) is None
+              and clock_skew(None, skew_now) is None
+              and clock_skew("Fri, 99 Zzz 2023 99:99:99 GMT", skew_now) is None,
+              "a missing or malformed Date is unknown  <-- pinned defect")
+        clock = lambda **kw: make_check(**decide_clock(**dict(dict(
+            start=2, ntype="NTP", server="time.windows.com,0x9",
+            state=SERVICE_RUNNING, domain="", policy=False, portal=None,
+            skew=None), **kw)))
+        check(clock()["status"] == "Pass" and clock(start=3)["status"] == "Pass",
+              "an NTP clock with a running service passes, automatic or manual")
+        check(clock(start=4, state=SERVICE_STOPPED)["status"] == "Warn"
+              and "disabled" in clock(start=4)["result"],
+              "a disabled Windows Time service warns")
+        check(clock(ntype="NoSync")["status"] == "Warn"
+              and clock(ntype="nosync")["status"] == "Warn",
+              "Type NoSync warns, in any letter case")
+        check(clock(start=3, state=SERVICE_STOPPED)["status"] == "Info"
+              and "starts on demand" in clock(start=3,
+                                              state=SERVICE_STOPPED)["result"],
+              "a stopped service that starts on demand is Info")
+        check(clock(start=2, state=SERVICE_STOPPED)["status"] == "Warn"
+              and "set to automatic but not running"
+              in clock(start=2, state=SERVICE_STOPPED)["result"],
+              "an automatic service that is not running warns")
+        check(clock(start=None, state=SERVICE_STOPPED)["status"] == "Info",
+              "a stopped service with an unreadable start setting is Info")
+        check(clock(ntype="NT5DS", domain="corp.example.org")["status"] == "Pass"
+              and clock(ntype="NT5DS", domain="")["status"] == "Info"
+              and clock(ntype="NT5DS", domain=None)["status"] == "Info",
+              "domain time passes on a domain member and is Info on a workgroup "
+              "computer, which has no domain controller to sync from")
+        check(clock(ntype="AllSync")["status"] == "Info"
+              and clock(ntype=None)["status"] == "Info"
+              and clock(ntype="Weird")["status"] == "Info",
+              "AllSync, a missing Type and an unknown Type are Info")
+        check(clock(start=4, ntype=None, state=None)["status"] == "Warn",
+              "with only the start setting readable, a disabled service still "
+              "warns")
+        check(clock(start="4")["status"] == "Warn"
+              and clock(start="x")["status"] == "Pass",
+              "a start value is read as a number, and text that is not one is "
+              "unknown")
+        check(clock(start=2, ntype=None, state=None)["status"] == "Info",
+              "a clock with no Type and no service state is Info")
+        check(clock(start=None, ntype="NTP", state=None)["status"] == "Info"
+              and clock(start=2, ntype="NTP", state=None)["status"] == "Pass",
+              "NTP with neither a start setting nor a service state is Info, and "
+              "with the start setting alone it passes")
+        nothing = clock(start=None, ntype=None, state=None)
+        check(nothing["status"] == "Info" and nothing["measured"] is False,
+              "no registry value and no service state is unmeasured  "
+              "<-- pinned defect")
+        check(clock(portal="p", skew=400)["status"] == "Warn"
+              and clock(portal="p", skew=-400)["status"] == "Warn",
+              "a portal clock 400 s apart warns, in either direction  "
+              "<-- pinned defect")
+        check([clock(portal="p", skew=s)["status"]
+               for s in (299, 300, 301)] == ["Pass", "Pass", "Warn"]
+              and clock(portal="p", skew=300.4)["status"] == "Pass",
+              "the allowance is inclusive at 300 s and the figure shown is the "
+              "figure graded  <-- pinned defect")
+        far = clock(portal="gis.example.org", skew=400.2)
+        check("by 400 s" in far["result"] and "domain controller" in far["result"]
+              and "Kerberos" not in far["result"] and "approximate"
+              in far["observed"],
+              "the skew warning says what was compared and that it is approximate, "
+              "without claiming Kerberos failed")
+        check("no usable Date header" in clock(portal="p", skew=None)["observed"]
+              and clock(portal="p", skew=None)["status"] == "Pass",
+              "a portal with no usable Date is shown as such and is never a Warn")
+        check("compared only when --portal" in clock()["observed"],
+              "without --portal the report says the portal clock was not compared")
+        check(clock(policy=True)["observed"].count("(set by policy)") == 1,
+              "a sync Type set by policy is labelled as such")
+
+        clock_env = lambda start=2, ntype="NTP", policy_type=None, state=SERVICE_RUNNING, **kw: Spy(
+            reg={W32TIME_KEY: {"Start": start},
+                 W32TIME_KEY + r"\Parameters": {"Type": ntype,
+                                                "NtpServer": "svc.example"},
+                 W32TIME_POLICY_KEY: dict(
+                     [("Type", policy_type)] if policy_type else [],
+                     NtpServer="policy.example") if policy_type else {},
+                 TCPIP_KEY: {"Domain": ""}},
+            services={"W32Time": state}, **kw)
+        plain = clock_env()
+        found = make_check(**probe_clock(plain, {}, opts_with()))
+        check(found["status"] == "Pass" and plain.http_calls == []
+              and plain.service_calls == ["W32Time"],
+              "without --portal the clock probe makes no HTTP request and no "
+              "other network or process call  <-- pinned defect")
+        check(getattr(plain, "reached", []) == [],
+              "and it never starts w32tm or any other child process  "
+              "<-- pinned defect")
+        check("svc.example" in found["observed"]
+              and "(set by policy)" not in found["observed"],
+              "the service's own settings are used when no policy is set")
+        policy_env = clock_env(ntype="NoSync", policy_type="NTP")
+        pol = make_check(**probe_clock(policy_env, {}, opts_with()))
+        check(pol["status"] == "Pass" and "(set by policy)" in pol["observed"]
+              and "policy.example" in pol["observed"],
+              "a Windows Time policy overrides the service's own Type and server  "
+              "<-- pinned defect")
+        check(probe_clock(clock_env(ntype="NTP", policy_type="NoSync"), {},
+                          opts_with())["status"] == "Warn",
+              "and a policy can turn sync off over a service set to NTP")
+        check(probe_clock(clock_env(start=4), {}, opts_with())["status"] == "Warn"
+              and probe_clock(clock_env(start=3, state=SERVICE_STOPPED), {},
+                              opts_with())["status"] == "Info",
+              "the probe passes the start setting and state through")
+        broken = Spy(reg={W32TIME_KEY: {"Start": 2},
+                          W32TIME_KEY + r"\Parameters": {"Type": "NTP"}},
+                     services={"W32Time": OSError("access denied")})
+        check(probe_clock(broken, {}, opts_with())["status"] == "Pass",
+              "a service query that raises is an unknown state: the start setting "
+              "alone decides, and nothing is called Warn  <-- pinned defect")
+        portal_env = clock_env(http={"gis.example.org": http_date_text(400)},
+                               clock=skew_now)
+        check(probe_clock(portal_env, {}, opts_with(portal="gis.example.org",
+                                                    timeout=1234))["status"]
+              == "Warn" and portal_env.http_calls == [("gis.example.org", 1234)],
+              "with --portal one request is made, bounded by --timeout, and a "
+              "clock 400 s off warns")
+        check(probe_clock(clock_env(http={"gis.example.org": http_date_text(300)},
+                                    clock=skew_now), {},
+                          opts_with(portal="gis.example.org"))["status"] == "Pass",
+              "300 s off passes through the whole probe")
+        check(probe_clock(clock_env(http={"gis.example.org": http_date_text(-301)},
+                                    clock=skew_now), {},
+                          opts_with(portal="gis.example.org"))["status"] == "Warn",
+              "a server clock 301 s ahead of this one warns: the difference is "
+              "an absolute value  <-- pinned defect")
+        for bad in (None, "garbage", "Tue, 14 Nov 2023 23:13:20 +0100",
+                    OSError("timed out")):
+            got = make_check(**probe_clock(
+                clock_env(http={"gis.example.org": bad}, clock=skew_now), {},
+                opts_with(portal="gis.example.org")))
+            check(got["status"] == "Pass"
+                  and "no usable Date header" in got["observed"],
+                  "a portal reply that gives no usable time (%r) is never a Warn  "
+                  "<-- pinned defect" % (bad,))
+
+        class FakeConnection(object):
+            """Stands in for HTTPSConnection: no socket is opened."""
+            status = 200
+            date = "Tue, 14 Nov 2023 22:13:20 GMT"
+            fail = False
+            made = []
+
+            def __init__(self, host, timeout=None):
+                if FakeConnection.fail == "connect":
+                    raise OSError("no route")
+                FakeConnection.made.append((host, timeout))
+                self.closed = False
+                FakeConnection.last = self
+
+            def request(self, method, path):
+                self.sent = (method, path)
+                if FakeConnection.fail == "request":
+                    raise OSError("reset")
+
+            def getresponse(self):
+                return self
+
+            def getheader(self, name):
+                return FakeConnection.date if name == "Date" else None
+
+            def close(self):
+                self.closed = True
+
+        wire = Env()
+        wire.https_connection = FakeConnection
+        check(wire.http_date("gis.example.org", 2500) == FakeConnection.date
+              and FakeConnection.made == [("gis.example.org", 2.5)]
+              and FakeConnection.last.sent == ("HEAD", "/")
+              and FakeConnection.last.closed,
+              "the live probe sends one HEAD / bounded by the timeout in seconds, "
+              "returns the Date text, and closes the connection")
+        FakeConnection.status = 405
+        check(wire.http_date("gis.example.org", 2500) is None,
+              "a 405 reply is unknown, even though it carries a Date")
+        FakeConnection.status = 200
+        FakeConnection.fail = "request"
+        check(wire.http_date("gis.example.org", 2500) is None
+              and FakeConnection.last.closed,
+              "a failed request is unknown, and the connection is still closed")
+        FakeConnection.fail = "connect"
+        check(wire.http_date("gis.example.org", 2500) is None,
+              "a connection that cannot be made is unknown")
+        FakeConnection.fail = False
+        mute = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        mute.bind(("127.0.0.1", 0))
+        mute.listen(1)
+        try:
+            started = time.time()
+            check(live.http_date("127.0.0.1:%d" % mute.getsockname()[1], 300)
+                  is None and time.time() - started < 5,
+                  "a server that never completes the TLS handshake is unknown, "
+                  "and the request returns inside its timeout")
+        finally:
+            mute.close()
+        check(offline.service_state("W32Time") is None,
+              "off Windows a service state is absence, never a guess")
+        state = live.service_state("W32Time")
+        check(state is None or state in (1, 2, 3, 4, 5, 6, 7),
+              "a service state is a winsvc.h number, or None when it could not "
+              "be asked")
+        check(not live.windows or live.service_state("prostall-no-such-service")
+              is None,
+              "a service that does not exist is unknown, not stopped  "
+              "<-- pinned defect")
+        check(not live.windows or live.service_state(7) is None,
+              "a name the service manager call refuses is unknown, not a "
+              "traceback")
+
+        class Call(object):
+            def __init__(self, answer):
+                self.answer, self.calls = answer, 0
+
+            def __call__(self, *args):
+                self.calls += 1
+                return self.answer
+
+        def advapi(manager, service, queried):
+            lib = Call(None)
+            lib.OpenSCManagerW = Call(manager)
+            lib.OpenServiceW = Call(service)
+            lib.QueryServiceStatus = Call(queried)
+            lib.CloseServiceHandle = Call(1)
+            return lib
+
+        import ctypes
+        had_dll = hasattr(ctypes, "WinDLL")
+        real_dll = getattr(ctypes, "WinDLL", None)
+        forced = Env()
+        forced.windows = True
+        try:
+            for answers, closed, step in (((0, 0, 0), 0, "connecting"),
+                                          ((1, 0, 0), 1, "opening the service"),
+                                          ((1, 2, 0), 2, "querying it")):
+                lib = advapi(*answers)
+                ctypes.WinDLL = lambda name, use_last_error=False, lib=lib: lib
+                check(forced.service_state("W32Time") is None
+                      and lib.CloseServiceHandle.calls == closed,
+                      "a service manager that fails at %s is unknown, and "
+                      "every handle opened is closed (%d)" % (step, closed))
+        finally:
+            if had_dll:
+                ctypes.WinDLL = real_dll
+            else:
+                del ctypes.WinDLL
+
+
+    licensing_and_clock_tests()
     check("Nothing needs fixing" in healthy_html,
           "a healthy run says nothing needs fixing")
     check("Almost nothing could be checked"

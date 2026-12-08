@@ -296,7 +296,7 @@ That adds two bounded TCP probes and writes the report as text and as JSON.
 | `--no-open` | off | Write the HTML report but do not open it. |
 | `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. A URL, a path or a space in the value is refused with exit 64. |
 | `--sde-port PORT` | `1433` | Port for that probe. |
-| `--portal HOST` | none | TCP-probe this portal host on 443. Without it the probe is skipped. Refused like `--sde-server`. |
+| `--portal HOST` | none | TCP-probe this portal host on 443, and let PF-41 send it one HTTPS `HEAD /` to read its `Date` header. Without it neither is made. Refused like `--sde-server`. |
 | `--timeout MS` | `4000` | Bound on each network probe. |
 | `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
 
@@ -337,7 +337,7 @@ shipped value.
 
 ## What it checks
 
-Forty checks. The thirteen that bear on lost edits run first and print first, because
+Forty-two checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -389,6 +389,8 @@ silent edit loss outranks every performance finding.
 | PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. |
 | PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
 | PF-59 | The graphics adapters, from the display class key: whether a real card exists, its video memory, whether the displays need more, the driver's age and whether Microsoft supplied it. |
+| PF-36 | How Pro is licensed, read from the `Licensing` key in both the machine and the user hive. Concurrent Use or Float on Pro 3.7 or later is a `Warn`: Esri says Concurrent Use is not valid from 3.7. Leftover Single Use values, an offline license and Concurrent Use on an older Pro are `Info`. No license server is contacted. |
+| PF-41 | Whether Windows Time is set to sync and running, from the registry and the service manager. With `--portal`, also how far this clock is from the portal's `Date` header. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -473,6 +475,19 @@ recovery lead for the lost work into the performance section and out of the act-
   session is `Info` when it has a real graphics adapter and when PF-59 gave no answer, and warns
   when it has none. `SESSIONNAME` only names the protocol. PCoIP and Blast may leave the remote
   metric at 0, which is unconfirmed.
+- **PF-36, licensing.** Both hives are shown side by side, because Esri does not say which one
+  wins. A blank `AUTHORIZATION_TYPE` is read as Named User, which Esri's text does not confirm.
+  Values Esri does not document (`FlexNetService`, `DESKTOP_CONFIG` and others) and values that
+  differ from Esri's list (`ARCPRO_AUTH_TYPE=STANDARD`) are shown as found and never judged. The
+  Pro release is compared as numbers, so 3.10 is later than 3.7. With no release, Concurrent Use
+  is `Info`. An offline license is reported as checked out to this computer for a set time.
+- **PF-41, clock.** Nothing here runs `w32tm` or reads its text, which changes with the display
+  language. A Windows Time policy overrides the service's own settings. A workgroup computer
+  with the domain sync type is `Info`; the domain is told from the primary DNS suffix, which
+  a suffix set by hand can fool. The portal skew is a stand-in for the domain controller
+  difference Kerberos cares about: it is graded at 300 s inclusive, in either direction, and
+  called approximate. A portal that gives no usable `Date` header, or any request error, is
+  shown as unknown and never as a `Warn`.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -734,6 +749,7 @@ so a profile called `o'brien` still gives a line that parses.
 
 - It reads a workstation. It does not read a server. Nothing here opens a geodatabase, runs a
   query, or signs in to a portal, and the two network probes are TCP connects that send nothing.
+  With `--portal`, PF-41 also sends one HTTPS `HEAD /` with no credential, and follows no redirect.
   With `--sde-server`, PF-32 also times the name lookup for that host, which asks the DNS server and
   sends nothing to the host.
 - Off Windows almost every check reports `Info` or `Skipped`, and the run exits 3. That is correct
