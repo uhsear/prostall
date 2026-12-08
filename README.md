@@ -365,9 +365,9 @@ silent edit loss outranks every performance finding.
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
 | PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
-| PF-05 | The display settings, read only. |
+| PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`, which takes precedence. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
-| PF-08 | The catalog search index, and whether it indexes network connections. |
+| PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. |
 | PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (software and virtual display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
