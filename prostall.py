@@ -74,6 +74,8 @@ CHECKS_ENABLED = {
     "DL-11": True,   # Database connection files (.sde)
     "DL-12": True,   # ArcGIS Pro open during the check
     "DL-13": True,   # Crashes and freezes in the Windows event log
+    "DL-15": True,   # OneDrive conflict copies in project folders
+    "DL-16": True,   # OneDrive support for this Pro version and account
     "PF-07": True,   # Leftover ArcGIS Pro session folders
     # Performance
     "PF-02": True,   # Network file-share (SMB) settings
@@ -82,6 +84,7 @@ CHECKS_ENABLED = {
     "PF-05": True,   # Pro display settings
     "PF-06": True,   # Pro local cache
     "PF-08": True,   # Pro search index
+    "PF-43": True,   # Windows Search indexing project folders
     "PF-11": True,   # Graphics card used by Pro
     "PF-12": True,   # Memory (RAM)
     "PF-13": True,   # Free disk space
@@ -105,6 +108,10 @@ CHECKS_ENABLED = {
     "PF-59": True,   # Graphics adapter, video memory and driver
     "PF-36": True,   # Licensing mode
     "PF-41": True,   # Clock synchronization
+    "PF-56": True,   # Project and geodatabase path length
+    "PF-44": True,   # Disk type under Pro's folders
+    "PF-53": True,   # Temporary folder location
+    "PF-58": True,   # BitLocker on Pro's drives
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -141,8 +148,13 @@ PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
 MEMORY_RESERVED_GB = 1.0        # usable memory reads this far under installed
 LOW_FREE_MEMORY_GB = 2.0
-MIN_FREE_DISK_GB = 20.0
+# Esri's minimum free disk for Pro, and the most its temporary visualization
+# cache "can consume ... in the user-selected location" (system requirements
+# page, "latest"; UNCONFIRMED for 3.8 specifically). Whether Esri's GB means
+# GiB is UNCONFIRMED: GiB is this tool's convention, so 32.0 exactly passes.
+MIN_FREE_DISK_GB = 32.0
 MIN_FREE_DISK_PCT = 10.0
+DISK_NETWORK_TIMEOUT = 5.0      # seconds; a dead share must not hang the run
 CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
@@ -155,6 +167,25 @@ INDEX_MANY_CONNECTIONS = 10
 # component files included. One file geodatabase holds hundreds, so the cap is
 # well above the project count. Past it the check reports Info, not Pass.
 PLACEHOLDER_SCAN_LIMIT = 3000
+# Windows Search (PF-43) and Pro's indexing server (PF-08). The row cap is the
+# query's own: it asks for one row more than it reports, so "1000+" is known.
+# Microsoft's figure is an item count for the whole index; this check counts
+# only the project folders, so it never compares against it.
+SEARCH_SERVICE = "WSearch"
+SEARCH_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\WSearch"
+SEARCH_ROW_CAP = 1000
+SEARCH_MAX_ROOTS = 5
+SEARCH_QUERY_SECONDS = 15
+START_DISABLED = 4
+INDEX_TASK_READY = 3
+INDEX_TASK_RUNNING = 4
+# LastTaskResult values that are not a failure: never run yet, running now,
+# terminated by the user. Zero is success.
+INDEX_TASK_NORMAL_RESULTS = (0, 0x41301, 0x41303, 0x41306)
+# This tool's allowance, not an Esri figure (UNCONFIRMED): used only when
+# IndexingConfig.cfg does not state a MemoryLimit.
+INDEX_SERVER_BYTES = 2 * 1024 ** 3
+INDEX_SHOWN_PATHS = 5
 
 # Graphics. Esri recommends 8 GB or more of video memory and sets no minimum.
 # A card sold as 8 GB reports a little under 8 GiB, so the floor sits below
@@ -199,6 +230,39 @@ DNS_WARN_MS = 200
 # same figure and reported as approximate.
 CLOCK_SKEW_WARN_S = 300
 
+# OneDrive. Esri supports projects and data on OneDrive from Pro 3.8, for work
+# or school accounts with protected access. Protected access is an
+# administrator setting, OptInOneDrive in Pro.settingsConfig, and it is read
+# from the folder AdminSettingsPath names.
+ONEDRIVE_PROTECTED_FROM = (3, 8)
+ONEDRIVE_ACCOUNTS_KEY = r"HKCU\Software\Microsoft\OneDrive\Accounts"
+
+# Project-folder scan bounds. A project folder is small; a file geodatabase
+# holds hundreds of files, so each .gdb gets its own, larger, one-level scan,
+# and only the first few .gdb folders of a run are opened.
+PROJECT_SCAN_LIMIT = 800
+GDB_LIST_LIMIT = 2000
+GDB_LIST_MAX = 25
+CONFLICT_PROJECT_EXTENSIONS = (".aprx", ".atbx", ".stylx")
+
+# Storage Sense. The policy key is the administrator's; the user key holds
+# numeric value names whose meaning Microsoft does not document.
+STORAGE_SENSE_POLICY_KEY = r"HKLM\Software\Policies\Microsoft\Windows\StorageSense"
+STORAGE_SENSE_USER_KEY = (r"HKCU\Software\Microsoft\Windows\CurrentVersion"
+                          r"\StorageSense\Parameters\StoragePolicy")
+STORAGE_SENSE_MAX_DAYS = 365
+
+# Path length. 200 is this tool's margin, not an Esri figure: Esri says only
+# that an output path over 260 characters raises error 001409 and recommends
+# staying under 260 even with long paths enabled. 259 is the longest file path
+# (MAX_PATH counts the terminating NUL).
+PATH_WARN_CHARS = 200
+PATH_FILE_MAX = 259
+LONG_PATHS_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem"
+LONG_PATHS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\FileSystem"
+FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
 # =============================================================================
 # THE STATUS CONTRACT. This is the whole point of the tool.
 # =============================================================================
@@ -206,6 +270,9 @@ CLOCK_SKEW_WARN_S = 300
 # Five statuses, and no sixth. A check that wants to say something else is
 # saying one of these badly.
 STATUSES = ("Pass", "Warn", "Fail", "Info", "Skipped")
+# The fix text of a Pass: a healthy result must not send the reader to change
+# anything.
+NO_ACTION = "No action needed."
 
 # A verdict about the machine. Only a check that measured something may carry
 # one of these.
@@ -456,6 +523,38 @@ CA_ENV_VARIABLES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 CONDA_ENV_VARIABLES = ("CONDA_PREFIX", "CONDA_DEFAULT_ENV")
 CONDA_ENVS_DIRS_MAX = 20
 
+# The variables that decide where Pro writes temporary files, in the order Esri
+# documents: ARCTMPDIR (Pro 3.1 and later), then TMP, then TEMP.
+TEMP_VARIABLES = ("ARCTMPDIR", "TMP", "TEMP")
+_FULL_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_UNEXPANDED = re.compile(r"%[^%]+%")
+
+# MSFT_PhysicalDisk integers. The enum names are text a localized Windows might
+# translate, so only the numbers are read. 3 is a hard disk, 4 an SSD and 5
+# storage-class memory; 0 is what a virtual disk or a RAID set reports.
+MEDIA_NAMES = {0: "unspecified", 3: "HDD", 4: "SSD", 5: "SCM"}
+MEDIA_HDD = 3
+MEDIA_FAST = (4, 5)
+BUS_NAMES = {7: "USB", 8: "RAID", 11: "SATA", 17: "NVMe"}
+BUS_USB = 7
+# A hard disk is graded only under these roles. A system drive or a conda
+# folder on a hard disk is listed, not graded.
+STORAGE_GRADED_ROLES = ("cache", "TEMP", "ARCTMPDIR", "project")
+
+# System.Volume.BitLockerProtection, the value File Explorer shows as a
+# padlock. Microsoft does not document this property. 2 reads as off on a
+# volume that is not protected; 1, 3 and 5 are the community mapping for
+# protection on (UNCONFIRMED). It is not the WMI ProtectionStatus scale, where
+# 1 is on and 2 is unknown, and the two must never share a table.
+BITLOCKER_ON = (1, 3, 5)
+BITLOCKER_OFF = (2,)
+# Win32_EncryptableVolume.EncryptionMethod.
+ENCRYPTION_METHODS = {
+    0: "not encrypted", 1: "AES 128 with diffuser",
+    2: "AES 256 with diffuser", 3: "AES 128", 4: "AES 256",
+    5: "hardware encryption, no software cost", 6: "XTS-AES 128",
+    7: "XTS-AES 256"}
+
 
 class UnmeasuredFinding(ValueError):
     """A check tried to pair a verdict with text saying it measured nothing."""
@@ -682,19 +781,53 @@ def is_network_path(path, network_drives=()):
 _ONEDRIVE_SEGMENT = re.compile(r"[\\/]onedrive( -|[\\/])", re.IGNORECASE)
 
 
-def is_onedrive_path(path, onedrive_roots=()):
-    """True when this path sits inside a OneDrive-synced tree."""
+def clean_root(root):
+    """A sync root as a bare backslash path, or "" when it cannot be trusted.
+
+    A drive-only root such as "C:" would otherwise class the whole drive as
+    synced, and a registry value that is not a string is not a path at all.
+    """
+    if not isinstance(root, str):
+        return ""
+    root = root.strip().replace("/", "\\").rstrip("\\")
+    if not root or re.match(r"^[A-Za-z]:$", root):
+        return ""
+    return root
+
+
+def is_onedrive_path(path, onedrive_roots=(), attrs=0):
+    """True when this path sits inside a OneDrive-synced tree.
+
+    attrs is the file attribute bits of the scan entry, when the caller has
+    one. A Files-On-Demand placeholder bit marks a synced item whatever the
+    folder is called or wherever it is mounted, so it backs up the roots.
+    """
     if not path or not path.strip():
         return False
     norm = path.replace("/", "\\")
     low = norm.lower()
     for root in onedrive_roots:
-        if root and low.startswith(root.replace("/", "\\").lower()):
+        root = clean_root(root).lower()
+        # The boundary matters: a bare prefix put OneDrive2 and
+        # "Contoso Archive" inside the roots OneDrive and Contoso.
+        if root and (low == root or low.startswith(root + "\\")):
             return True
-    return bool(_ONEDRIVE_SEGMENT.search("\\" + norm))
+    if _ONEDRIVE_SEGMENT.search("\\" + norm):
+        return True
+    return bool(attrs & PLACEHOLDER_ATTRS)
 
 
-def path_class(path, onedrive_roots=(), network_drives=()):
+def cloud_placeholder_only(path, onedrive_roots, attrs):
+    """True when only the placeholder bits, not a root, class this as synced.
+
+    The bits are generic cloud-file bits that Dropbox, Box and iCloud set as
+    well, so the report says "cloud-synced (placeholder)" for these.
+    """
+    return bool(attrs & PLACEHOLDER_ATTRS) and not is_onedrive_path(
+        path, onedrive_roots)
+
+
+def path_class(path, onedrive_roots=(), network_drives=(), attrs=0):
     """NETWORK, ONEDRIVE or LOCAL.
 
     Network wins over OneDrive: a redirected folder on a share pays SMB latency
@@ -703,7 +836,7 @@ def path_class(path, onedrive_roots=(), network_drives=()):
     """
     if is_network_path(path, network_drives):
         return "NETWORK"
-    if is_onedrive_path(path, onedrive_roots):
+    if is_onedrive_path(path, onedrive_roots, attrs):
         return "ONEDRIVE"
     return "LOCAL"
 
@@ -772,7 +905,9 @@ def parse_recent_projects(text):
 
     Pro stores the list in user.config as an array of "path|" strings. Anything
     after the bar is ignored and anything that is not an .aprx path is dropped.
-    Malformed XML is an empty list, as in parse_user_config.
+    Malformed XML is an empty list, as in parse_user_config. Esri does not
+    document the setting, so it is internal and may change, and older Pro
+    releases never wrote one: absent is an empty list.
     """
     from xml.etree import ElementTree
 
@@ -1000,6 +1135,122 @@ def setting_line(name, settings, admin, config_path, admin_state):
                                else "")
 
 
+def path_within(path, root):
+    """True when path is root or sits under it, compared the Windows way."""
+    low = (path or "").replace("/", "\\").lower().rstrip("\\")
+    base = (root or "").replace("/", "\\").lower().rstrip("\\")
+    return bool(base) and (low == base or low.startswith(base + "\\"))
+
+
+def conflict_copy(name, hosts):
+    """True when a file name is a OneDrive duplicate made on one of these PCs.
+
+    OneDrive adds -<computer name> before the extension, with an optional
+    counter. The match is on the whole stem, so WS01notes.txt and Esri's own
+    P_aprx.status files do not match. The exact suffix OneDrive writes for a
+    long or localized name is UNCONFIRMED, which is why only the names this
+    run can read are tried.
+    """
+    stem = ntpath.splitext(name)[0]
+    for host in hosts:
+        if re.search(r"-%s(-\d+)?$" % re.escape(host), stem, re.IGNORECASE):
+            return True
+    return False
+
+
+def parse_indexing_config(text):
+    """Pro's IndexingConfig.cfg as a dict, or None when it is not readable XML.
+
+    Read-only, and parsed like user.config: ElementTree resolves no external
+    entity, and malformed XML is a missing answer. The <Path> entries under
+    <Paths> include the words LOCAL, UNC and SDE. They are the categories Pro
+    schedules by, not folders, so only a value that looks like a path is kept.
+    The child element names under GlobalFolders, IndexFolders and
+    ExcludedPaths are UNCONFIRMED (they are empty on the machine this was
+    written against), so every leaf element under them counts as one path.
+    """
+    from xml.etree import ElementTree   # imported here so a run with no
+                                        # indexing file never pays for it
+
+    if not text or not text.strip():
+        return None
+    try:
+        root = ElementTree.fromstring(text.lstrip(u"\ufeff"))
+    except ElementTree.ParseError:
+        return None
+
+    def leaf(name):
+        node = root.find(name)
+        if node is None or node.text is None:
+            return None
+        return node.text.strip()
+
+    def real_path(value):
+        return bool(value) and ("\\" in value or "/" in value or ":" in value)
+
+    def folders(container):
+        node = root.find(container)
+        if node is None:
+            return []
+        return [n.text.strip() for n in node.iter()
+                if len(n) == 0 and n.text and real_path(n.text.strip())]
+
+    paths = [n.text.strip() for n in root.findall("Paths/PathInfo/Path")
+             if n.text and real_path(n.text.strip())]
+    paths.extend(folders("GlobalFolders") + folders("IndexFolders"))
+    memory = leaf("MemoryLimit")
+    flag = (leaf("IndexingEnabled") or "").lower()
+    return {"enabled": {"true": True, "false": False}.get(flag),
+            "memory_mb": int(memory) if memory and memory.isdigit() else None,
+            "local_containers": leaf("IndexLocalContainers"),
+            "network": leaf("IndexNetworkConnections"),
+            "paths": paths, "excluded": folders("ExcludedPaths")}
+
+
+def scrub_profile(path):
+    """A path with the account name and the file server's name taken out.
+
+    The report is meant to be sent to someone else, and C:\\Users\\<name> and
+    \\\\<host>\\share carry who the editor is and what the network is called.
+    """
+    path = re.sub(r"(?i)^([a-z]:\\users\\)[^\\]+", r"\1<user>", path)
+    return re.sub(r"^\\\\[^\\]+", r"\\\\<host>", path)
+
+
+def search_index_sql(root):
+    """The Windows Search query for one folder.
+
+    The root is a Windows path, so it can hold an apostrophe (O'Brien). It is
+    doubled for SQL here. It then travels to PowerShell as base64, so there is
+    no PowerShell quoting layer to get wrong. The SCOPE syntax is UNCONFIRMED:
+    the Microsoft sources give the connection string and the SystemIndex table
+    and no worked example of SCOPE on a drive path.
+    """
+    return ("SELECT TOP %d System.ItemUrl FROM SYSTEMINDEX WHERE SCOPE='file:%s'"
+            % (SEARCH_ROW_CAP + 1, root.replace("'", "''")))
+
+
+def search_index_script(roots):
+    """PowerShell that counts the indexed items under each root, as a JSON
+    list of integers in the order of roots. It reads and never writes."""
+    import base64
+    payload = base64.b64encode(json.dumps(
+        [search_index_sql(r) for r in roots]).encode("ascii")).decode("ascii")
+    return (
+        "$q = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString("
+        "[Convert]::FromBase64String('%s'))); "
+        "$c = New-Object -ComObject ADODB.Connection; "
+        "$c.CommandTimeout = %d; "
+        "$c.Open(\"Provider=Search.CollatorDSO;Extended Properties="
+        "'Application=Windows';\"); "
+        "$n = @(); foreach ($sql in $q) { "
+        "$r = New-Object -ComObject ADODB.Recordset; $r.Open($sql, $c); "
+        "$k = 0; while (-not $r.EOF) { $k++; $r.MoveNext() }; $r.Close(); "
+        "$n += $k }; $c.Close(); "
+        "ConvertTo-Json -Compress -InputObject @($n)"
+        % (payload, SEARCH_QUERY_SECONDS))
+
+
 def cache_triggers(total_bytes, files, cache_files, stale_files):
     """Size and staleness are separate triggers. Returns (big, stale, ratio).
 
@@ -1109,14 +1360,21 @@ def decide_session(me, profile, current_has_data, others, unreadable,
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
 
-def decide_backup(config_path, settings, home_class):
+def decide_backup(config_path, settings, home_class, pro_version=None):
     """DL-03. The project backup interval, and what it does not protect.
 
     Editors read "Create backups of project" as an autosave for their edits; it
     backs up the project file and nothing else, so a stranded version state is
-    stranded regardless of this setting. On a network or synced home folder a
-    short interval is also a recurring multi-second stall, which is the pause
-    the editor calls "the refresh".
+    stranded regardless of this setting. On a network home folder a short
+    interval is also a recurring multi-second stall, which is the pause the
+    editor calls "the refresh". That is inferred, not stated by Esri: the
+    .backups folder sits in the project's home folder, so it lands on the
+    share (UNCONFIRMED).
+
+    A OneDrive home folder does not warn. Esri's save-a-project page says the
+    backup of a OneDrive project stays on this computer and is not synced. The
+    page is stamped "latest", which is 3.8, so that is assumed from Pro 3.8 and
+    reported as unconfirmed for an older or unreadable version.
     """
     title = "Project backup setting"
     if not config_path:
@@ -1150,22 +1408,30 @@ def decide_backup(config_path, settings, home_class):
     except (TypeError, ValueError):
         minutes = 0
     status = "Info"
-    # A short interval plus a remote home folder is the combination that
+    # A short interval plus a network home folder is the combination that
     # stalls. Either one alone is a setting, not a finding.
-    if (str(enabled) == "True" and 0 < minutes <= 5
-            and home_class in ("NETWORK", "ONEDRIVE")):
+    if str(enabled) == "True" and 0 < minutes <= 5 and home_class == "NETWORK":
         status = "Warn"
+    mm = major_minor(pro_version)
+    from_3_8 = bool(mm) and tuple(int(n) for n in mm.split(".")) >= (3, 8)
     if status == "Warn":
         result = ("Pro backs up the project every %d minutes to a folder "
-                  "that is not on this computer, which causes a short "
-                  "freeze each time." % minutes)
+                  "on the network share that holds the project, which causes "
+                  "a short freeze each time." % minutes)
         fix = ("In Pro, open Project > Options > General > \"Create "
                "backups of project\". Set the interval to 15 minutes or "
                "more, or turn backups off while the project is on a network "
-               "or OneDrive folder. Tell the editor this setting does not "
+               "folder. Tell the editor this setting does not "
                "save their edits.")
     elif str(enabled) == "True":
         result = "Project backups are on, every %s minutes." % interval
+        if home_class == "ONEDRIVE":
+            result += (" The project is in OneDrive, and on Pro 3.8 or "
+                       "later the backups stay on this computer and are "
+                       "not synced." if from_3_8 else
+                       " The project is in OneDrive. Whether the backups "
+                       "stay on this computer is unconfirmed for this "
+                       "version of Pro.")
         fix = ""
     elif enabled is None:
         result = ("The backup setting is not written in user.config, so Pro "
@@ -1182,11 +1448,14 @@ def decide_backup(config_path, settings, home_class):
                   cfg_line(settings, "SaveProProjectLimit"),
                   "recent project storage: %s" % home_class,
                   "user.config: %s" % config_path],
-        expected="Understood as a project-file backup only. On a network or "
-                 "synced home folder an interval of five minutes or less is a "
-                 "recurring multi-second stall.",
-        impact="This backup copies the project file only. It does not protect "
-               "the edits themselves, so it will not bring back lost edits.",
+        expected="Understood as a project-file backup only. When the home "
+                 "folder is on a network share, the backup folder is on the "
+                 "share too (inferred, UNCONFIRMED by Esri), so an interval "
+                 "of five minutes or less is a recurring multi-second stall.",
+        impact="This backup copies the project file only, with no spatial "
+               "data edits, and none is made for a read-only project. It "
+               "does not protect the edits themselves, so it will not bring "
+               "back lost edits.",
         fix=fix,
         detail="Read-only parse. Hand-editing user.config is unsupported and "
                "is overwritten the next time Pro saves settings.")
@@ -1200,7 +1469,9 @@ def decide_storage(entries, info=None):
     project. "scanned" lists the folders walked, "listed" counts the entries
     that came from Pro's own list or the Windows shortcuts, "sources" names
     where they came from and "online_only" lists the cloud-only files that
-    were not opened.
+    were not opened. "placeholders" lists the paths whose only sign of
+    syncing is a cloud-file placeholder bit, which Dropbox and Box set as
+    well as OneDrive.
 
     One title per check, and the outcome in the result. A title that stated
     the problem made a healthy machine print "[PASS] Active projects live on
@@ -1214,6 +1485,8 @@ def decide_storage(entries, info=None):
     scanned = info.get("scanned") or []
     listed = info.get("listed", len(entries))
     online_only = set(ntpath.normcase(p) for p in info.get("online_only") or [])
+    placeholders = set(ntpath.normcase(p)
+                       for p in info.get("placeholders") or [])
     missing = info.get("missing") or []
     gone = ["Not checked, file not found or drive not connected: %s" % p
             for p in missing]
@@ -1247,6 +1520,8 @@ def decide_storage(entries, info=None):
     for path, when, cls in entries:
         note = ("  [online-only, not opened]"
                 if ntpath.normcase(path) in online_only else "")
+        if ntpath.normcase(path) in placeholders:
+            note += "  [cloud-synced (placeholder)]"
         lines.append("%-8s %s  %s%s" % (cls, when, path, note))
         if cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
@@ -1364,7 +1639,40 @@ def decide_kfm(documents, onedrive_root, account_lines):
             "change this setting.")
 
 
-def decide_placeholders(roots, inspected, placeholders, truncated=False):
+def storage_sense_warns(sense):
+    """True when Storage Sense can make a OneDrive project file online-only.
+
+    Needs all three: a OneDrive project on the system drive (Storage Sense
+    runs on C: only), a policy that does not disable it, and a dehydration
+    threshold above zero. AllowStorageSenseGlobal absent counts as not
+    disabled, because Storage Sense turns itself on when disk space runs low.
+    A user value never decides this: what the numeric names mean is not
+    documented.
+    """
+    return bool(sense and sense["projects"] and sense["allow"] != 0
+                and sense["days"])
+
+
+def storage_sense_lines(sense):
+    """Evidence lines for a OneDrive project on the system drive, or []."""
+    if not sense or not sense["projects"]:
+        return []
+    lines = ["OneDrive project on the system drive: %s" % path
+             for path in sense["projects"][:5]]
+    lines.append("Storage Sense policy: AllowStorageSenseGlobal = %s; "
+                 "cloud content dehydration threshold = %s"
+                 % ("<not set>" if sense["allow"] is None else sense["allow"],
+                    "<not set>" if sense["days"] is None
+                    else "%d day(s)" % sense["days"]))
+    if sense["user"]:
+        lines.append("Storage Sense, this user (raw values; Microsoft does "
+                     "not document most of them): %s"
+                     % ", ".join(["%s=%s" % pair for pair in sense["user"]]))
+    return lines
+
+
+def decide_placeholders(roots, inspected, placeholders, truncated=False,
+                        sense=None):
     """DL-07. Dehydrated Files-On-Demand items under the project tree.
 
     A geodatabase whose component files are split between cloud-only
@@ -1374,9 +1682,38 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False):
     truncated: the scan hit its entry cap, so entries were left unchecked. A
     clean result on a partial scan is not a Pass; a placeholder that was
     found still warns, because it is real.
+
+    sense is the Storage Sense reading, or None. When it says Storage Sense
+    can dehydrate a project on the system drive, that is a finding of its own:
+    the files are local today, and Storage Sense turns them online-only later,
+    so a clean placeholder scan must not read as Pass.
     """
     title = "Online-only OneDrive files in project folders"
+    risk = storage_sense_warns(sense)
+    sense_lines = storage_sense_lines(sense)
+    sense_impact = ("Storage Sense can turn files that have not been opened "
+                    "for %s day(s) back into online-only placeholders%s, and "
+                    "Pro then stalls on every recall."
+                    % (sense["days"] if risk else 0,
+                       " when it runs" if sense and sense["allow"] is None
+                       else ""))
+    sense_fix = ("Right-click the project folder and choose \"Always keep on "
+                 "this device\": that also keeps Storage Sense from "
+                 "dehydrating it. Or ask IT to set the policy value "
+                 "ConfigStorageSenseCloudContentDehydrationThreshold to 0.")
     if not roots:
+        if risk:
+            return dict(
+                cid="DL-07", category="Storage", dataloss=True, status="Warn",
+                title=title,
+                result="Storage Sense can turn files in a OneDrive project "
+                       "online-only. No project folder was found to scan for "
+                       "placeholders today.",
+                observed=["No placeholder scan ran: no project folder was "
+                          "found under Documents."] + sense_lines,
+                expected="No dehydrated item anywhere Pro reads a project or "
+                         "a geodatabase.",
+                impact=sense_impact, fix=sense_fix)
         return dict(
             cid="DL-07", category="Storage", dataloss=True, status="Info",
             measured=False, title=title,
@@ -1398,15 +1735,49 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False):
                        "entries:" % (len(placeholders), inspected)]
                       + list(placeholders[:15])
                       + (["The scan stopped at its %d-entry limit, so more "
-                          "may exist." % inspected] if truncated else [])),
+                          "may exist." % inspected] if truncated else [])
+                      + sense_lines),
             expected="No dehydrated item anywhere Pro reads a project or a "
                      "geodatabase.",
             impact="Pro freezes while each file downloads, and OneDrive can "
-                   "lock a file while Pro is writing to it.",
+                   "lock a file while Pro is writing to it."
+                   + (" " + sense_impact if risk else ""),
             fix="Move the projects out of OneDrive (see DL-05 and DL-06). "
                 "Until then, right-click the project folder and choose "
-                "\"Always keep on this device\".",
+                "\"Always keep on this device\"."
+                + (" That also keeps Storage Sense from dehydrating it."
+                   if risk else ""),
             paths=list(roots))
+    if truncated:
+        # No NOT_MEASURED phrase here: this line also backs the Storage Sense
+        # Warn, which make_check would otherwise refuse.
+        scanned = ("The scan stopped at its %d-entry limit under %s; none of "
+                   "the entries it inspected was online-only, and the rest "
+                   "were not listed." % (inspected, "; ".join(roots)))
+    else:
+        scanned = ("%d entries inspected under %s; no dehydrated item found."
+                   % (inspected, "; ".join(roots)))
+    if risk:
+        # The keep-on-device script pins the folders in paths. These are the
+        # projects Storage Sense can reach, not the Projects root's parent.
+        folders = []
+        for path in sense["projects"]:
+            folder = ntpath.dirname(path.replace("/", "\\"))
+            if folder and folder not in folders:
+                folders.append(folder)
+        return dict(
+            cid="DL-07", category="Storage", dataloss=True, status="Warn",
+            title=title,
+            result=("None of the %d entries this scan inspected is "
+                    "online-only, but Storage Sense can turn files in a "
+                    "OneDrive project online-only." % inspected
+                    if truncated else
+                    "No online-only files today, but Storage Sense can turn "
+                    "files in a OneDrive project online-only."),
+            observed=sense_lines + [scanned],
+            expected="No dehydrated items, and no policy that dehydrates a "
+                     "project on the system drive.",
+            impact=sense_impact, fix=sense_fix, paths=folders or list(roots))
     if truncated:
         return dict(
             cid="DL-07", category="Storage", dataloss=True, status="Info",
@@ -1414,9 +1785,7 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False):
             result="Could not finish checking: the project folders hold more "
                    "files than this scan covers, and none of the %d it "
                    "inspected was online-only." % inspected,
-            observed="The scan stopped at its %d-entry limit under %s, so the "
-                     "remaining files were not measured this run."
-                     % (inspected, "; ".join(roots)),
+            observed=[scanned] + sense_lines,
             expected="Any project folder fully local, with no Files-On-Demand "
                      "placeholders.",
             fix="In File Explorer, look in the project folders for files with "
@@ -1426,64 +1795,355 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False):
         cid="DL-07", category="Storage", dataloss=True, status="Pass",
         title=title,
         result="No online-only files in the project folders.",
-        observed="%d entries inspected under %s; no dehydrated item found."
-                 % (inspected, "; ".join(roots)),
+        observed=[scanned] + sense_lines,
         expected="No dehydrated items.", paths=list(roots))
 
 
-def decide_offline_files(policy_value):
+def decide_conflicts(projects, hosts, hits, inspected, truncated, unreadable,
+                     minor):
+    """DL-15. OneDrive conflict copies in project folders and geodatabases.
+
+    projects: the folders scanned (each the home of a OneDrive-class project),
+    or None when the project list was not available.
+    hosts: this computer's names. hits: (path, inside_gdb) for each file whose
+    name carries -<host>. truncated and unreadable describe the scan itself.
+    minor: (major, minor) of Pro, or None.
+
+    A copy made on another PC carries that PC's name and cannot be matched, so
+    a Pass means only "none from this computer".
+    """
+    title = "OneDrive conflict copies in project folders"
+    expected = ("No file named after a computer, beside a project or inside a "
+                "geodatabase.")
+    if projects is None:
+        return dict(
+            cid="DL-15", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the list of recent projects was not "
+                   "available.",
+            observed="The project list was not available, so no folder was "
+                     "scanned for conflict copies.",
+            expected=expected,
+            fix="See DL-05 for where the recent projects were found.")
+    if not projects:
+        return dict(
+            cid="DL-15", category="Storage", dataloss=True, status="Skipped",
+            measured=False, title=title,
+            result="Not checked: no project in a OneDrive-class folder.",
+            observed="No recent project is in a folder classed as OneDrive, "
+                     "so nothing was scanned. A SharePoint library synced "
+                     "into a folder without OneDrive in its name is not "
+                     "recognised.",
+            expected=expected)
+    if not hosts:
+        return dict(
+            cid="DL-15", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: this computer's name could not be read.",
+            observed="COMPUTERNAME is empty, so the -<computer name> suffix "
+                     "OneDrive adds could not be looked for. prostall does "
+                     "not guess a name.",
+            expected=expected)
+    limits = ["Computer name searched for: %s. A copy made on another PC "
+              "carries that PC's name and cannot be matched." % ", ".join(hosts),
+              "Esri's own status files (_aprx.status, cloudStatus) are not "
+              "counted."]
+    if hits:
+        inside = len([1 for _path, in_gdb in hits if in_gdb])
+        lines = ["%d conflict copy(ies) named after this computer:"
+                 % len(hits)]
+        lines.extend(["%s  [%s]" % (path, "inside a geodatabase" if in_gdb
+                                    else "project file")
+                      for path, in_gdb in hits[:15]])
+        lines.append("%d entries scanned in %d project folder(s)."
+                     % (inspected, len(projects)))
+        if truncated:
+            lines.append("The scan stopped at its limit, so more may exist.")
+        if unreadable:
+            lines.append("%d folder(s) were unreadable." % unreadable)
+        if minor is None:
+            scope = ("Esri's support for projects on OneDrive depends on the "
+                     "Pro version.")
+        elif minor < ONEDRIVE_PROTECTED_FROM:
+            scope = ("Pro %d.%d does not support projects on OneDrive, so "
+                     "this is an unsupported setup." % minor)
+        else:
+            scope = ("Pro %d.%d supports OneDrive only for work or school "
+                     "accounts with protected access (see DL-16). Without it "
+                     "this is a merge-conflict risk. With it conflict copies "
+                     "should be rare, so a hit is more serious. Whether "
+                     "protected access is on is not read here."
+                     % minor)
+        return dict(
+            cid="DL-15", category="Storage", dataloss=True, status="Warn",
+            title=title,
+            result="%d OneDrive conflict copy(ies) in project folders, %d "
+                   "inside a geodatabase." % (len(hits), inside),
+            observed=lines, expected=expected,
+            impact="A conflict copy means two versions of one file were "
+                   "written, here and elsewhere. In a geodatabase one "
+                   "version's edits can be lost or the geodatabase "
+                   "corrupted. " + scope,
+            fix="Close Pro. Compare each copy with the original (date and "
+                "size) before deleting either one. If the same file keeps "
+                "duplicating on this PC, Microsoft ties the computer-name "
+                "suffix to stale credentials: in Credential Manager remove "
+                "the MicrosoftAccount entries, then restart OneDrive. Moving "
+                "the project out of OneDrive (see DL-05) ends the risk.",
+            detail=limits)
+    if truncated or unreadable:
+        return dict(
+            cid="DL-15", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="No conflict copy found, but the scan was incomplete.",
+            observed=["%d entries scanned in %d project folder(s), and no "
+                      "conflict copy was found." % (inspected, len(projects)),
+                      "The scan did not cover everything: %s."
+                      % "; ".join(
+                          (["it stopped at its limit"] if truncated else [])
+                          + (["%d folder(s) were unreadable" % unreadable]
+                             if unreadable else []))],
+            expected=expected, detail=limits)
+    return dict(
+        cid="DL-15", category="Storage", dataloss=True, status="Pass",
+        title=title,
+        result="No OneDrive conflict copy from this computer in the project "
+               "folders.",
+        observed=["%d entries scanned in %d project folder(s); no file "
+                  "carries the suffix -%s." % (inspected, len(projects),
+                                               hosts[0])],
+        expected=expected, detail=limits)
+
+
+def decide_onedrive_support(projects, accounts, minor, admin, wrong_account):
+    """DL-16. Is a OneDrive project in a setup Esri supports for this Pro?
+
+    projects: (path, kind) with kind Personal, Business or None (the account
+    root that holds it could not be found), or None when no project list was
+    available. accounts: how many OneDrive account folders were read.
+    minor: (major, minor) of Pro, or None.
+    admin: {"state": unset | unreadable | read, "path", "value"}, where value
+    is the lowercased OptInOneDrive text or None when the element is absent.
+
+    Protected access is an administrator setting, so an absent OptInOneDrive
+    means it is off, not unknown. HKCU belongs to the user running this, so
+    on the wrong account the whole answer is withheld.
+    """
+    title = "OneDrive support for this Pro version and account"
+    expected = ("Pro 3.8 or later, a work or school account, and protected "
+                "access turned on (OptInOneDrive true) on this computer.")
+    if projects is None:
+        return dict(
+            cid="DL-16", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: no recent project was found.",
+            observed="No recent project was found, so no OneDrive project "
+                     "was looked for.",
+            expected=expected, fix="See DL-05.")
+    if wrong_account:
+        return dict(
+            cid="DL-16", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: prostall ran as the wrong account (see "
+                   "DL-00).",
+            observed="The OneDrive account registry is per user, and this "
+                     "run read another user's, so it was not measured.",
+            expected=expected, fix="Run prostall again as the editor (DL-00).")
+    if not projects:
+        return dict(
+            cid="DL-16", category="Storage", dataloss=True, status="Pass",
+            title=title,
+            result="No recent project is in a OneDrive folder.",
+            observed="No recent project is in a folder classed as OneDrive. "
+                     "Only the recent projects DL-05 found (up to 12) were "
+                     "looked at.",
+            expected=expected)
+    findings = []
+    notes = []
+    lines = ["%-9s %s" % (kind or "unknown", path) for path, kind in projects]
+    personal = [p for p, kind in projects if kind == "Personal"]
+    business = [p for p, kind in projects if kind == "Business"]
+    unknown = [p for p, kind in projects if kind is None]
+    modern = minor is not None and minor >= ONEDRIVE_PROTECTED_FROM
+    if minor is None:
+        lines.append("Pro version: unknown")
+        notes.append("the Pro version could not be read")
+    else:
+        lines.append("Pro version: %d.%d (registry)" % minor)
+    if personal:
+        findings.append("%d project(s) are under a personal OneDrive account, "
+                        "which Esri does not support." % len(personal))
+    if minor is not None and not modern:
+        findings.append("Pro %d.%d does not support projects on OneDrive "
+                        "(3.8 and later do, with protected access)." % minor)
+    if admin["state"] == "unset":
+        lines.append("Protected access: AdminSettingsPath is not set")
+    elif admin["state"] == "unreadable":
+        lines.append("Protected access: %s is unreadable" % admin["path"])
+    elif admin["value"] is None:
+        lines.append("Protected access: OptInOneDrive is not set in %s"
+                     % admin["path"])
+    else:
+        lines.append("Protected access: OptInOneDrive = %s in %s"
+                     % (admin["value"], admin["path"]))
+    # Only a work or school account is known to need the administrator
+    # setting, so a missing setting is a verdict for Business alone. An
+    # explicit false is measured whatever the account.
+    if modern and (business or unknown):
+        if admin["state"] == "unset":
+            if business:
+                findings.append("Protected access is off: no administrator "
+                                "settings file is set up on this computer.")
+        elif admin["state"] == "unreadable":
+            notes.append("the administrator settings file could not be read")
+        elif admin["value"] is None:
+            if business:
+                findings.append("Protected access is off: Pro.settingsConfig "
+                                "does not set OptInOneDrive.")
+        elif admin["value"] == "false":
+            findings.append("Protected access is off: OptInOneDrive is "
+                            "false.")
+        elif admin["value"] != "true":
+            notes.append("OptInOneDrive holds %r, which is neither true nor "
+                         "false" % admin["value"])
+    if not accounts:
+        lines.append("OneDrive accounts: none found under HKCU")
+    if unknown:
+        notes.append("OneDrive path but account type could not be read: %s, "
+                     "so a personal account is not ruled out"
+                     % ("no account folder was found in the registry"
+                        if not accounts else
+                        "no account folder holds %d project(s)"
+                        % len(unknown)))
+    detail = ("Python scripts get no protection: file types Pro protects "
+              "(.aprx, .gdb, .geodatabase, .atbx, .tbx, .shp, rasters except "
+              ".crf, .stylx) are not protected in Python. Protected access "
+              "works only in the Microsoft commercial cloud, and every user "
+              "who shares the content needs Pro 3.8 or later with protected "
+              "access. Only the recent projects DL-05 found (up to 12) were "
+              "looked at.")
+    if findings:
+        return dict(
+            cid="DL-16", category="Storage", dataloss=True, status="Warn",
+            title=title,
+            result="A OneDrive project is not in a setup Esri supports and "
+                   "protects: " + " ".join(findings),
+            observed=lines, expected=expected,
+            impact="Without protected access, edits from two people or two "
+                   "computers can merge badly, with possible file "
+                   "corruption and data loss.",
+            fix="Keep projects off OneDrive (see DL-05). Or use Pro 3.8 or "
+                "later with a work or school account, and ask IT to set "
+                "OptInOneDrive to true in Pro.settingsConfig, in the folder "
+                "AdminSettingsPath names, on every computer that shares the "
+                "content.",
+            detail=detail)
+    if notes:
+        return dict(
+            cid="DL-16", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check fully: %s." % "; ".join(notes),
+            observed=lines + ["Not measured: %s." % "; ".join(notes)],
+            expected=expected, detail=detail)
+    return dict(
+        cid="DL-16", category="Storage", dataloss=True, status="Pass",
+        title=title,
+        result="OneDrive projects are under a work or school account, and "
+               "protected access is on.",
+        observed=lines, expected=expected, detail=detail)
+
+
+def decide_offline_files(policy_value, cim=None, error=None):
     """DL-08. The Offline Files (CSC) client-side cache.
 
     Deliberately not the CSC service start value. That minifilter is
     boot-started on stock Windows whether or not the cache is enabled, so
     reading it as a stand-in reported the cache ENABLED and raised a warning on
     a machine whose cache was off - and it only ever ran on the one path where
-    nobody could cross-check it, on a check that bears on data loss. Only the
-    policy value states intent, so an unset policy is reported as unknown.
+    nobody could cross-check it, on a check that bears on data loss.
+
+    Two things state the truth. The policy value states intent. The
+    Win32_OfflineFilesCache instance states the running cache: Enabled is the
+    configured state, Active the running one, and Enabled without Active means
+    a restart is pending. cim is that instance as {"Enabled": bool, "Active":
+    bool}, or None when it could not be read, with the reason in error. Both
+    unread is unknown, never a pass. Behaviour on a Server SKU without the
+    feature is UNCONFIRMED, and it reads as unread.
     """
     title = "Windows Offline Files"
-    if policy_value is None:
+    measured = (isinstance(cim, dict)
+                and isinstance(cim.get("Enabled"), bool)
+                and isinstance(cim.get("Active"), bool))
+    policy_on = policy_value is not None and bool(policy_value)
+    lines = ["Offline Files policy (NetCache, Enabled): %s"
+             % ("<absent>" if policy_value is None else policy_value)]
+    if measured:
+        lines.append("Win32_OfflineFilesCache: Enabled = %s, Active = %s"
+                     % (cim["Enabled"], cim["Active"]))
+    else:
+        lines.append("Win32_OfflineFilesCache: not read (%s)"
+                     % (error or "no instance was returned"))
+    active = measured and cim["Active"]
+    if policy_on or active:
+        if active:
+            result = ("Offline Files is running. Windows may keep its own "
+                      "copies of files from network drives.")
+        else:
+            result = ("Offline Files is turned on. Windows may keep its own "
+                      "copies of files from network drives.")
+        return dict(
+            cid="DL-08", category="Network", dataloss=True, status="Warn",
+            title=title, result=result, observed=lines,
+            expected="Disabled. A cached copy of a geodatabase component file "
+                     "can be served to Pro while the share holds a newer one.",
+            impact="Pro can be handed an old copy of a geodatabase file, or "
+                   "have its writes held back. Both look exactly like lost "
+                   "edits.",
+            fix="Ask IT to turn off Offline Files for the GIS network shares "
+                "(Control Panel > Sync Center > Manage offline files). It is "
+                "a machine-wide setting that other work may rely on, so "
+                "prostall does not change it.")
+    if measured and cim["Enabled"]:
         return dict(
             cid="DL-08", category="Network", dataloss=True, status="Info",
-            measured=False, title=title,
-            result="Could not check: no Offline Files policy is set, so "
-                   "whether it is on is unknown.",
-            observed="No Offline Files policy value is set, so the cache state "
-                     "could not be determined. The CSC service start value is "
-                     "not used as a stand-in: it is boot-started on stock "
-                     "Windows regardless of the cache, and inferring from it "
-                     "produced a false warning.",
-            expected="Offline Files disabled where geodatabases are accessed.",
-            fix="Open Control Panel > Sync Center > Manage offline files and "
-                "see whether Offline Files is enabled.")
-    enabled = bool(policy_value)
-    if not enabled:
+            title=title,
+            result="Offline Files is turned on but not running yet. A restart "
+                   "is needed before it takes effect.",
+            observed=lines,
+            expected="Disabled.",
+            fix="If Offline Files should be off, ask IT to turn it off before "
+                "the next restart.")
+    if measured or policy_value is not None:
         return dict(
             cid="DL-08", category="Network", dataloss=True, status="Pass",
             title=title,
             result="Offline Files is turned off.",
-            observed="The Offline Files cache is disabled by policy (value "
-                     "%s)." % policy_value,
+            observed=lines,
             expected="Disabled.")
     return dict(
-        cid="DL-08", category="Network", dataloss=True, status="Warn",
-        title=title,
-        result="Offline Files is turned on. Windows may keep its own copies "
-               "of files from network drives.",
-        observed="The Offline Files cache is ENABLED by policy (value %s)."
-                 % policy_value,
-        expected="Disabled. A cached copy of a geodatabase component file can "
-                 "be served to Pro while the share holds a newer one.",
-        impact="Pro can be handed an old copy of a geodatabase file, or have "
-               "its writes held back. Both look exactly like lost edits.",
-        fix="Ask IT to turn off Offline Files for the GIS network shares "
-            "(Control Panel > Sync Center > Manage offline files). It is a "
-            "machine-wide setting that other work may rely on, so prostall "
-            "does not change it.")
+        cid="DL-08", category="Network", dataloss=True, status="Info",
+        measured=False, title=title,
+        result="Could not check: no Offline Files policy is set and Windows "
+               "did not report the cache state, so whether it is on is "
+               "unknown.",
+        observed=lines + [
+            "The CSC service start value is not used as a stand-in: it is "
+            "boot-started on stock Windows regardless of the cache, and "
+            "inferring from it produced a false warning."],
+        expected="Offline Files disabled where geodatabases are accessed.",
+        fix="Open Control Panel > Sync Center > Manage offline files and "
+            "see whether Offline Files is enabled.")
 
 
-def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
+def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
+                 helpers=()):
     """DL-09. Crash artefacts, and the honest reading of finding none.
+
+    helpers: (prefix, count, newest_epoch, total_bytes) for dumps that other
+    Esri processes wrote beside Pro's own. They are listed and never counted:
+    the status comes from dumps and recent alone. That a helper dump is not a
+    Pro crash is UNCONFIRMED, so the line says it is not counted rather than
+    that it is harmless.
 
     No dump is not health. Ending a hang with Task Manager writes no minidump
     at all, and per-process dump collection is off by default, so absence of a
@@ -1498,6 +2158,11 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
     title = "ArcGIS Pro crash files"
     if total is None:
         total = len(dumps)
+    extra = ["%s: %d dump%s (%s), newest %s (Esri documents ErrorReports as "
+             "the dump location; helper dumps are not counted as Pro crashes)"
+             % (prefix, count, "" if count == 1 else "s", format_bytes(size),
+                stamp(newest)[:10])
+             for prefix, count, newest, size in helpers]
     if dumps:
         return dict(
             cid="DL-09", category="ArcGISPro", dataloss=True,
@@ -1508,7 +2173,7 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
             observed=(list(dumps) if total <= len(dumps) else
                       list(dumps) + ["%d more not listed (the newest %d are "
                                      "shown)" % (total - len(dumps),
-                                                 len(dumps))]),
+                                                 len(dumps))]) + extra,
             expected="No recent ArcGIS Pro dump. A dump timestamped inside an "
                      "editing window is the moment the session died.",
             impact="Each crash file marks the moment Pro crashed. Compare the "
@@ -1521,7 +2186,7 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
         title=title,
         result="No crash files found. This does not rule out a crash: "
                "closing a frozen Pro from Task Manager leaves no crash file.",
-        observed=wer_lines,
+        observed=list(wer_lines) + extra,
         expected="Dump collection configured for ArcGISPro.exe before the next "
                  "hang, so there is an artefact to timestamp.",
         impact="Without a crash file there is no record of when Pro died.",
@@ -2044,24 +2709,55 @@ def cache_target_problem(path, shell_folders, names):
 
 
 def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
-                  stale_files, problem=None):
+                  stale_files, problem=None, default=None, newest=None,
+                  location="LOCAL", configured=False):
     """PF-06. The local display and geoprocessing cache.
 
     Not a data-loss cause. It is the one folder that grows unattended and that
     Pro does not reliably purge, so it is the cheapest thing to fix first.
     problem is why cache_target_problem refused the folder: the check still
     reports, but it offers no fix and no script that would rename it.
+
+    default: the default cache folder, when Cache Path points somewhere else,
+    as {"path", "bytes", "files", "newest", "limited"} (newest is an epoch).
+    newest is the newest file in the configured cache, or None when it holds
+    none. A default holding data and older than the configured cache is a
+    folder Pro abandoned. It is reported as Info on a cache that would
+    otherwise pass, and only as a line on a Warn or an absent cache. A scan
+    that hit its limit cannot say which file is newest, so it never reports
+    the folder as abandoned.
+
+    location is the class of the cache path: LOCAL, NETWORK or ONEDRIVE.
+    configured is True when the path came from Pro's own "Cache Path" setting
+    and False when it is the default. A cache on a share or in OneDrive is a
+    Warn and is never offered for the rename fix, which would move it across
+    the network. Esri allows a share, so that Warn is prostall's reading of
+    what a cache on the network costs. The OneDrive reading is prostall's own
+    too: sync and on-demand placeholders, not an Esri statement.
     """
     title = "Pro local cache"
+    off_machine = location in ("NETWORK", "ONEDRIVE")
+    where = "location: %s (%s)" % (location, "set in Pro" if configured
+                                   else "the default")
+    extra = []
+    if default and default["files"]:
+        extra.append("Default cache %s: %s%s in %d files; newest %s"
+                     % (default["path"], "at least " if default["limited"]
+                        else "", format_bytes(default["bytes"]),
+                        default["files"], stamp(default["newest"])))
     if not exists:
         return dict(
             cid="PF-06", category="Cache", status="Info",
             title=title,
-            result="There is no local cache folder yet.",
-            observed="%s  <absent>" % path,
+            result=("The cache folder set in Pro does not exist, so Pro falls "
+                    "back to the default under local app data."
+                    if configured else
+                    "There is no local cache folder yet."),
+            observed=["%s  <absent>" % path, where] + extra,
             expected="Present, modest and self-clearing.", paths=[path])
     big, stale, ratio = cache_triggers(total_bytes, files, cache_files,
                                        stale_files)
+    parts = []
     if big or stale:
         why = []
         if big:
@@ -2072,41 +2768,156 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
                        "%d, %.0f%%, are older than %d days)"
                        % (stale_files, cache_files, ratio * 100.0,
                           CACHE_STALE_DAYS))
-        result = "The local cache %s." % " and ".join(why)
-    else:
-        result = ("The local cache is a normal size (%s)."
-                  % format_bytes(total_bytes))
+        parts.append("The local cache %s." % " and ".join(why))
+    if location == "NETWORK":
+        parts.append("The cache folder is on a network location, so every "
+                     "cache read and write crosses the network.")
+    elif location == "ONEDRIVE":
+        parts.append("The cache folder is inside a OneDrive folder, which "
+                     "syncs it and can turn its files into online-only "
+                     "placeholders. This is prostall's own reasoning, not an "
+                     "Esri statement.")
+    if not parts:
+        parts.append("The local cache is a normal size (%s)."
+                     % format_bytes(total_bytes))
+    result = " ".join(parts)
     observed = [path,
                 "%s in %d files; oldest %s; %d cache file(s) older than %d days"
                 % (format_bytes(total_bytes), files, oldest, stale_files,
                    CACHE_STALE_DAYS),
                 "stale fraction %.0f%%; size trigger %s; staleness trigger %s"
-                % (ratio * 100.0, big, stale)]
+                % (ratio * 100.0, big, stale), where]
     if problem:
         observed.append("not safe to move aside: %s" % problem)
+    status = "Warn" if (big or stale or off_machine) else "Pass"
+    unused = (status == "Pass" and extra and newest is not None
+              and not default["limited"] and default["newest"] < newest)
+    if unused:
+        return dict(
+            cid="PF-06", category="Cache", status="Info", title=title,
+            result="%s The old default cache at %s (%s) is no longer used."
+                   % (result, default["path"], format_bytes(default["bytes"])),
+            observed=observed + extra, paths=[path],
+            expected="One cache folder, the one Pro is set to use.",
+            fix="Pro no longer writes to the old default cache. With Pro "
+                "closed you can delete that folder yourself. prostall does "
+                "not delete it.")
+    if status != "Warn":
+        fix = NO_ACTION
+    elif off_machine and not problem:
+        # The menu path is UNCONFIRMED in the 3.8 interface, so it is labelled.
+        fix = ("In Pro's Display options (Project > Options > Display; that "
+               "path is not confirmed in Pro 3.8), set the cache "
+               "location to a folder on a local drive, ideally an SSD, then "
+               "restart Pro. prostall does not rename a cache that sits on "
+               "the network or in OneDrive, because that moves it across the "
+               "network.")
+    else:
+        # Esri's Display options page names the option; the menu path to it
+        # is UNCONFIRMED in the 3.8 interface, so the text gives no path.
+        fix = (("The cache folder is set to %s, and prostall will not move it "
+                "aside: %s. Point Pro's local cache at a folder of its own%s, "
+                "then run prostall again. "
+                % (path, problem, ", on a local drive" if off_machine else ""))
+               if problem else
+               "With Pro closed, run prostall with --apply to move the cache "
+               "folder aside; Pro builds a fresh one on the next start. "
+               "prostall renames the folder and never deletes it, and prints "
+               "the command to undo. ") + (
+               "To stop it growing, turn on \"Clear Cache each time the "
+               "application closes\" in Pro's Display options.")
     return dict(
-        cid="PF-06", category="Cache", status="Warn" if (big or stale) else "Pass",
+        cid="PF-06", category="Cache", status=status,
         title=title, result=result, paths=[path],
-        observed=observed,
+        observed=observed + extra,
         expected="A display and geoprocessing cache Pro is actually reusing, "
                  "not months of orphaned cache files. Pro does not reliably "
-                 "purge these.",
+                 "purge these. A local folder, ideally on an SSD.",
         impact="A bloated cache slows Pro's start-up and map drawing over "
-               "time. It does not affect saved data.",
-        fix=(("The cache folder is set to %s, and prostall will not move it "
-              "aside: %s. Point Pro's local cache at a folder of its own, "
-              "then run prostall again. " % (path, problem)) if problem else
-             "With Pro closed, run prostall with --apply to move the cache "
-             "folder aside; Pro builds a fresh one on the next start. "
-             "prostall renames the folder and never deletes it, and prints "
-             "the command to undo. ")
-            + "To stop it growing, tick \"Clear cache when the "
-              "application closes\" in Project > Options > Display.",
-        autofixable=not problem)
+               "time. It does not affect saved data."
+               + (" A cache on a network or synced location also pays that "
+                  "location's delay on every read and write."
+                  if off_machine else ""),
+        fix=fix,
+        autofixable=(status == "Warn" and not problem and not off_machine))
+
+
+def index_config_lines(config, network_on):
+    """(lines, notes) about IndexingConfig.cfg. config None means not read."""
+    if config is None:
+        return ["Indexing configuration file: not read"], []
+    lines = ["IndexingEnabled = %s; MemoryLimit = %s; IndexLocalContainers = %s"
+             % ({True: "true", False: "false", None: "<absent>"}[
+                    config["enabled"]],
+                "<absent>" if config["memory_mb"] is None
+                else "%d MB" % config["memory_mb"],
+                config["local_containers"] or "<absent>")]
+    network = [p for p, cls in config["paths"] if cls == "NETWORK"]
+    for path in network[:INDEX_SHOWN_PATHS]:
+        lines.append("Indexed network location: %s" % scrub_profile(path))
+    if len(network) > INDEX_SHOWN_PATHS:
+        lines.append("... and %d more indexed network locations"
+                     % (len(network) - INDEX_SHOWN_PATHS))
+    notes = []
+    if network and not network_on:
+        notes.append("Pro indexes %d network location(s), which is slow."
+                     % len(network))
+    return lines, notes
+
+
+def index_task_lines(tasks, enabled):
+    """(lines, notes) about the scheduled task. tasks None means not read.
+
+    The task's own name and author are never read: the name ends with the
+    account (an email address on a work profile), so it is printed as a label.
+    """
+    label = "ArcGIS Pro Indexing (<account>)"
+    if tasks is None:
+        return ["Indexing task: not read"], []
+    if not tasks:
+        return ["Indexing task: none found"], []
+    lines = []
+    notes = []
+    names = {1: "Disabled", 2: "Queued", 3: "Ready", 4: "Running"}
+    for task in tasks[:INDEX_SHOWN_PATHS]:
+        result = task.get("result")
+        lines.append("Indexing task %s: %s; last result %s; last run %s"
+                     % (label, names.get(task["state"], "state %s"
+                                         % task["state"]),
+                        "<absent>" if result is None
+                        else "0x%08X" % (result & 0xFFFFFFFF),
+                        task.get("last_run") or "<absent>"))
+        if (task["state"] in (INDEX_TASK_READY, INDEX_TASK_RUNNING)
+                and enabled is not False):
+            notes.append("The scheduled indexing task is active.")
+        if (result is not None
+                and (result & 0xFFFFFFFF) not in INDEX_TASK_NORMAL_RESULTS):
+            notes.append("The last indexing run ended with code 0x%08X."
+                         % (result & 0xFFFFFFFF))
+    return lines, notes
+
+
+def index_server_lines(working_set, config):
+    """(lines, notes) about ArcGISIndexingServer.exe. None means not read."""
+    if working_set is None:
+        return ["Indexing server: not read"], []
+    if not working_set:
+        return ["Indexing server: not running"], []
+    total = sum(working_set)
+    limit = INDEX_SERVER_BYTES
+    if config and config["memory_mb"]:
+        limit = min(limit, config["memory_mb"] * 1024 ** 2)
+    line = "Indexing server working set: %s (limit %s)" % (
+        format_bytes(total), format_bytes(limit))
+    if total <= limit:
+        return [line], []
+    return [line], ["The indexing server uses %s, over its %s limit."
+                    % (format_bytes(total), format_bytes(limit))]
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
-                 settings, admin=None, admin_state="absent", config_path=None):
+                 settings, admin=None, admin_state="absent", config_path=None,
+                 extra=None):
     """PF-08. The catalog search index.
 
     Esri says indexing network locations "can be time-consuming" and that it
@@ -2114,7 +2925,14 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
     setting alone is Info. Only a pile of cached connection copies warns.
     Pro 3.8's user.config does not hold the setting, so a missing value is
     "not stored", never "normal".
+
+    extra carries what the indexing server's own files and the scheduled task
+    add: config (parse_indexing_config with each path classified), tasks and
+    working_set. Each is None when it could not be read, which prints "not
+    read" and never reads as healthy. They add notes to the result. They never
+    raise the status: only the connection-copy trigger does.
     """
+    extra = extra or {}
     lines = ["ResourceIndex: %s in %d files" % (format_bytes(res_bytes),
                                                 res_files),
              "Cached connection files indexed: %d" % connection_copies,
@@ -2127,6 +2945,16 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
         lines.append(line)
     network = (values["IndexNetworkConnections"] or "").lower() == "true"
     many = connection_copies >= INDEX_MANY_CONNECTIONS
+    config = extra.get("config")
+    notes = []
+    for more_lines, more_notes in (
+            index_config_lines(config, network),
+            index_task_lines(extra.get("tasks"),
+                             None if config is None else config["enabled"]),
+            index_server_lines(extra.get("working_set"), config)):
+        lines.extend(more_lines)
+        notes.extend(more_notes)
+    notes = [n for i, n in enumerate(notes) if n not in notes[:i]]
     why = []
     if network:
         why.append("is set to index network folders, which Esri says can be "
@@ -2138,8 +2966,10 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
         return dict(
             cid="PF-08", category="ArcGISPro", status="Info", measured=False,
             title="Pro search index",
-            result="Could not check: Pro's settings file (user.config) could "
-                   "not be read or parsed, so the index settings are unknown.",
+            result=" ".join(
+                ["Could not check: Pro's settings file (user.config) could "
+                 "not be read or parsed, so the index settings are unknown."]
+                + notes),
             observed=lines,
             expected="Network-connection indexing off on a machine whose data "
                      "is on a share, and a handful of connection copies, not "
@@ -2158,7 +2988,7 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
     return dict(
         cid="PF-08", category="ArcGISPro", status="Warn" if many else "Info",
         title="Pro search index",
-        result=result,
+        result=" ".join([result] + notes),
         observed=lines,
         expected="Network-connection indexing off on a machine whose data is "
                  "on a share, and a handful of connection copies, not dozens.",
@@ -2170,6 +3000,137 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
              "setting that turns indexing off altogether. To rebuild the "
              "index from scratch, close Pro and empty the ESRI ResourceIndex "
              "folder." if why else ""))
+
+
+def decide_search_index(start, state, local_roots, network_roots, counts,
+                        error, registry_ok=True, unqueried=0):
+    """PF-43. Is the Windows Search indexer crawling the project folders?
+
+    The indexer reads every file it crawls, and a file geodatabase is many
+    small files. This is Windows' own index and is separate from Pro's (PF-08).
+    Whether the indexer ever locks a .gdb file is UNCONFIRMED, so this check
+    is Pass or Info and never Warn.
+
+    start is the service's Start value (None: no such service), state is the
+    service state number (None: unknown), counts maps a local root to the
+    number of indexed items under it (None with error when the query failed).
+    unqueried counts project folders beyond the cap that were left out.
+    """
+    title = "Windows Search indexing project folders"
+    names = {0: "boot", 1: "system", 2: "automatic", 3: "manual",
+             4: "disabled"}
+    if start is None:
+        if not registry_ok:
+            return dict(
+                cid="PF-43", category="System", status="Info", measured=False,
+                title=title,
+                result="The Windows Search service could not be read.",
+                observed="The service list could not be read, so whether "
+                         "Windows Search runs was not measured this run.",
+                expected="The service's Start value is readable.",
+                impact="Whether Windows is reading every file in the project "
+                       "folders is neither confirmed nor ruled out.")
+        return dict(
+            cid="PF-43", category="System", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: Windows Search is not installed here.",
+            observed="There is no WSearch service. This is normal on Windows "
+                     "Server without the Windows Search Service feature.",
+            expected="Windows Search installed, or nothing to crawl.",
+            impact="A missing service cannot slow a project folder down.")
+    mode = "%s (%s)" % (start, names.get(start, "unknown"))
+    base = ["WSearch Start = %s" % mode]
+    if start == START_DISABLED:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Windows Search is disabled, so it reads no project file.",
+            observed=base, expected="Windows Search off, or project folders "
+                                     "excluded from it.",
+            impact="")
+    if not local_roots and not network_roots:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="No project folder was found for Windows Search to crawl.",
+            observed=base + ["No recent project folder was found."],
+            expected="Project folders excluded from Windows Search.",
+            impact="")
+    if state not in (SERVICE_STOPPED, SERVICE_RUNNING):
+        return dict(
+            cid="PF-43", category="System", status="Info", measured=False,
+            title=title,
+            result="Whether Windows Search runs could not be determined.",
+            observed=base + ["The service state could not be read, or it is "
+                             "changing; the state was not measured this "
+                             "run."],
+            expected="A running or stopped service.",
+            impact="Whether Windows is reading every file in the project "
+                   "folders is neither confirmed nor ruled out.")
+    lines = base + ["WSearch state = %s"
+                    % ("running" if state == SERVICE_RUNNING else "stopped")]
+    for root in network_roots:
+        lines.append("%s  network location, not queried; Windows Search "
+                     "does not index it unless Offline Files caches it "
+                     "(UNCONFIRMED)" % root)
+    if state == SERVICE_STOPPED:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Windows Search is stopped, so it reads no project file "
+                   "now. Its Start type is %s, so it may start later." % mode,
+            observed=lines, expected="Project folders excluded from Windows "
+                                     "Search.",
+            impact="")
+    if not local_roots:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Only network project folders were found, and Windows "
+                   "Search does not index those.",
+            observed=lines, expected="Project folders excluded from Windows "
+                                     "Search.",
+            impact="")
+    if error or counts is None or [r for r in local_roots
+                                   if not isinstance(counts.get(r), int)]:
+        return dict(
+            cid="PF-43", category="System", status="Info", measured=False,
+            title=title,
+            result="What Windows Search holds could not be determined.",
+            observed=lines + ["The index query was blocked or timed out, so "
+                              "the items it holds were not measured this "
+                              "run."],
+            expected="The index query answers.",
+            impact="Whether Windows is reading every file in the project "
+                   "folders is neither confirmed nor ruled out.")
+    indexed = []
+    for root in local_roots:
+        found = counts.get(root)
+        shown = ("%d+" % SEARCH_ROW_CAP if found > SEARCH_ROW_CAP
+                 else "%d" % found)
+        lines.append("%s  %s indexed item(s)" % (root, shown))
+        if found:
+            indexed.append(root)
+    if unqueried:
+        lines.append("%d more project folder(s) were not queried" % unqueried)
+    if not indexed:
+        return dict(
+            cid="PF-43", category="System", status="Pass", title=title,
+            result="Windows Search holds no item from the project folders.",
+            observed=lines, expected="Project folders excluded from Windows "
+                                     "Search.",
+            impact="")
+    return dict(
+        cid="PF-43", category="System", status="Info", title=title,
+        result="Windows Search is indexing %d project folder(s)." % len(indexed),
+        observed=lines + ["Microsoft says an index above 400,000 items can "
+                          "slow Windows Search. This check counts only the "
+                          "project folders, up to %d each." % SEARCH_ROW_CAP],
+        expected="Project folders excluded from Windows Search.",
+        impact="The indexer reads every file it crawls, and a file "
+               "geodatabase is many small files, so it can compete with Pro "
+               "for the disk while a project opens or saves (S1, S2). That "
+               "it locks the files is UNCONFIRMED.",
+        fix="Exclude the project folders: Settings > Privacy & security > "
+            "Searching Windows > Exclude folders from enhanced search "
+            "(Windows 11), or Settings > Search > Searching Windows > Add an "
+            "excluded folder (Windows 10).")
 
 
 def gpu_preference_flags(value):
@@ -2273,9 +3234,11 @@ def decide_gpu_preference(exe, value, readable=True, exe_found=True,
                  "integrated adapter, 2 is high performance."
                  % GPU_PREFERENCE_WANTED,
         impact="" if good else "Maps draw more slowly.",
-        fix="Run prostall with --apply to set it, or set it yourself in "
-            "Settings > System > Display > Graphics.",
-        autofixable=True)
+        fix=(NO_ACTION if good else
+             "Run prostall with --apply to set it, or set it yourself in "
+             "Settings > System > Display > Graphics. If the machine has only "
+             "one graphics card, also check the card maker's control panel."),
+        autofixable=not good)
 
 
 def decide_memory(total_gb, free_gb):
@@ -2333,54 +3296,187 @@ def decide_memory(total_gb, free_gb):
         fix=fix)
 
 
-def decide_disk(volumes):
-    """PF-13. Free space on the system volume and on any local project volume.
+def _volume_label(name, roles):
+    """A volume and the reasons Pro writes there, such as "C: (system, TEMP)"."""
+    return "%s (%s)" % (name, ", ".join(roles)) if roles else name
 
-    volumes: (name, total_bytes, free_bytes).
+
+def decide_disk(volumes, unread=()):
+    """PF-13. Free space on every volume Pro writes to.
+
+    volumes: (name, total_bytes, free_bytes, roles), one per volume with its
+    roles merged, such as ["system", "install", "TEMP"]. unread: (name, roles)
+    for a volume that could not be read. It is named and never counted as
+    enough: an unread volume is not a full one, and it is not an empty one.
+
+    The 10% floor is kept on purpose. It catches a large volume that is nearly
+    full while still showing more than the minimum, and the 32 GB floor alone
+    does not.
+
+    The figure is what Windows reports to this user, so on a share it can be
+    a quota and not the disk.
     """
     title = "Free disk space"
+    expected = ("At least %.0f GB and %.0f%% free on every volume Pro writes "
+                "to: the system drive, the install, the cache, TEMP, the "
+                "conda environments and any local project. The figure is "
+                "what Windows reports free for this user, so on a share it "
+                "can be a quota."
+                % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT))
     if not volumes:
         return dict(
             cid="PF-13", category="Hardware", status="Info", measured=False,
             title=title,
             result="Could not check: no drive could be read.",
             observed="No volume could be read, so free space was not measured "
-                     "this run.",
-            expected="At least %.0f GB and %.0f%% free."
-                     % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT),
+                     "this run." + "".join(
+                         ["\n%s  not measured" % _volume_label(n, r)
+                          for n, r in unread]),
+            expected=expected,
             fix="Check free space in File Explorer > This PC.")
     lines = []
     low = []
-    for name, total, free in volumes:
+    low_roles = []
+    for name, total, free, roles in volumes:
         free_gb = free / float(1024 ** 3)
         total_gb = total / float(1024 ** 3)
         pct = (100.0 * free / total) if total else 0.0
+        label = _volume_label(name, roles)
         lines.append("%s %.2f GB free of %.2f GB (%.1f%%)"
-                     % (name, free_gb, total_gb, pct))
-        floors = []
+                     % (label, free_gb, total_gb, pct))
+        why = []
         if free_gb < MIN_FREE_DISK_GB:
-            floors.append("%.0f GB" % MIN_FREE_DISK_GB)
+            why.append("under the %.0f GB minimum" % MIN_FREE_DISK_GB)
         if pct < MIN_FREE_DISK_PCT:
-            floors.append("%.0f%%" % MIN_FREE_DISK_PCT)
-        if floors:
-            low.append("%s has %.1f GB free, %.1f%% of the drive (at least %s "
-                       "is recommended)" % (name.rstrip("\\"), free_gb, pct,
-                                            " and ".join(floors)))
+            why.append("under %.0f%% free" % MIN_FREE_DISK_PCT)
+        if why:
+            low.append("%s has %.1f GB free (%.1f%%), %s"
+                       % (_volume_label(name.rstrip("\\"), roles), free_gb,
+                          pct, " and ".join(why)))
+            low_roles.extend(roles)
+    for name, roles in unread:
+        lines.append("%s  not measured: it could not be read"
+                     % _volume_label(name, roles))
+    if low:
+        hints = []
+        if "cache" in low_roles:
+            hints.append("Pro's local cache (PF-06)")
+        if "TEMP" in low_roles:
+            hints.append("old session folders (PF-07)")
+        status = "Warn"
+        result = ("Low disk space: %s." % "; ".join(low))
+        impact = ("A nearly full volume that Pro writes to makes it slow and "
+                  "can make it freeze."
+                  + (" Pro's display cache is written there."
+                     if "cache" in low_roles else "")
+                  + (" Geoprocessing scratch files are written there."
+                     if "TEMP" in low_roles else ""))
+        fix = ("Free up space on the volume named above."
+               + (" Start with %s, which grow on their own."
+                  % " and ".join(hints) if hints else ""))
+        measured = True
+    elif unread:
+        status = "Info"
+        measured = False
+        result = ("Not every volume Pro writes to could be read: %s. The ones "
+                  "that were read have enough free space."
+                  % "; ".join([_volume_label(n, r) for n, r in unread]))
+        impact = ""
+        fix = "Check free space on the unread volume in File Explorer > This PC."
+    else:
+        status = "Pass"
+        measured = True
+        result = "Enough free disk space on every volume Pro writes to."
+        impact = ""
+        fix = ""
+    check = dict(cid="PF-13", category="Hardware", status=status, title=title,
+                 result=result, observed=lines, expected=expected,
+                 impact=impact, fix=fix)
+    if not measured:
+        check["measured"] = False
+    return check
+
+
+def decide_path_length(projects, rows, long_paths, policy, unreadable,
+                       truncated):
+    """PF-56. Project and geodatabase paths against the Windows path limit.
+
+    projects: the project files covered. rows: (kind, path) with kind
+    project, gdb or file, each a plain path (no \\\\?\\ prefix). long_paths and
+    policy are the LongPathsEnabled values, None when absent. unreadable and
+    truncated describe the listings.
+
+    LongPathsEnabled is reported and changes nothing: Esri recommends staying
+    under 260 characters even with it on. The 200-character margin is this
+    tool's own. Esri error 001409 is about a tool's OUTPUT path, so the
+    margin leaves room for the output a tool adds under the project.
+    """
+    title = "Project and geodatabase path length"
+    expected = ("Every project and geodatabase path %d characters or fewer, "
+                "and every file path %d or fewer." % (PATH_WARN_CHARS,
+                                                      PATH_FILE_MAX))
+    if not projects:
+        return dict(
+            cid="PF-56", category="Storage", status="Info", measured=False,
+            title=title,
+            result="Could not check: no recent project was found.",
+            observed="No recent project was found, so no path length was "
+                     "measured this run.",
+            expected=expected, fix="See DL-05 for where projects were looked "
+                                   "for.")
+    facts = ["LongPathsEnabled = %s%s"
+             % ("<absent>" if long_paths is None else long_paths,
+                " (absent counts as 0)" if long_paths is None else "")]
+    if policy is not None:
+        facts.append("LongPathsEnabled policy = %s" % policy)
+    facts.append("Projects covered: %s" % "; ".join(projects[:5])
+                 + (" and %d more" % (len(projects) - 5)
+                    if len(projects) > 5 else ""))
+    limits = {"project": PATH_WARN_CHARS, "gdb": PATH_WARN_CHARS,
+              "file": PATH_FILE_MAX}
+    over = sorted([(len(path), kind, path) for kind, path in rows
+                   if len(path) > limits[kind]], reverse=True)
+    longest = max([len(path) for _kind, path in rows] or [0])
+    if over:
+        lines = ["%d path(s) over the limit; longest %d characters:"
+                 % (len(over), over[0][0])]
+        lines.extend(["%d  %s  %s" % (n, kind, path)
+                      for n, kind, path in over[:5]])
+        return dict(
+            cid="PF-56", category="Storage", status="Warn", title=title,
+            result="%d project or geodatabase path(s) are longer than "
+                   "prostall allows (%d characters, or %d for a file)."
+                   % (len(over), PATH_WARN_CHARS, PATH_FILE_MAX),
+            observed=lines + facts, expected=expected,
+            impact="Windows stops at 260 characters unless a program opts "
+                   "in to long paths. Esri error 001409 (failed to write to "
+                   "the output location) comes from an output path over 260 "
+                   "characters, and the longer the project folder, the less "
+                   "room a tool's output has.",
+            fix="Move the project and its geodatabases to a shorter folder, "
+                "for example C:\\GIS\\Projects, and keep names short. Esri "
+                "recommends staying under 260 characters even when long "
+                "paths are enabled, so LongPathsEnabled does not remove the "
+                "need. prostall will not move projects for you.")
+    if unreadable or truncated:
+        why = (["%d folder(s) were unreadable" % unreadable]
+               if unreadable else []) + (["a listing stopped at its limit"]
+                                         if truncated else [])
+        return dict(
+            cid="PF-56", category="Storage", status="Info", measured=False,
+            title=title,
+            result="No path over the limit was found, but the listing was "
+                   "incomplete.",
+            observed=["Longest path seen: %d characters." % longest,
+                      "Not everything was covered: %s." % "; ".join(why)]
+                     + facts,
+            expected=expected)
     return dict(
-        cid="PF-13", category="Hardware", status="Warn" if low else "Pass",
-        title=title,
-        result=("Low disk space: %s." % "; ".join(low) if low else
-                "Enough free disk space on every drive checked."),
-        observed=lines,
-        expected="At least %.0f GB and %.0f%% free on the volume holding the "
-                 "caches, the scratch workspace and any local project."
-                 % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT),
-        impact="" if not low else
-               "Pro needs free space for its cache and for geoprocessing. A "
-               "nearly full drive makes it slow and can make it freeze.",
-        fix="" if not low else
-            "Free up space. Start with Pro's local cache (PF-06) and old "
-            "session folders (PF-07), which grow on their own.")
+        cid="PF-56", category="Storage", status="Pass", title=title,
+        result="Project and geodatabase paths are within the length limit.",
+        observed=["Longest path: %d characters, across %d project(s)."
+                  % (longest, len(projects))] + facts,
+        expected=expected)
 
 
 def decide_power_plan(guid, name):
@@ -2505,6 +3601,19 @@ def major_minor(version):
     """"3.4.2" -> "3.4", or None. A release is compared on these two parts."""
     match = re.match(r"\s*(\d+)\.(\d+)", "%s" % (version or ""))
     return "%s.%s" % match.groups() if match else None
+
+
+def pro_minor(env, facts):
+    """(major, minor) of the installed Pro, or None.
+
+    The exe-derived release PF-04 keeps in facts, else RealVersion, then
+    Version, from either hive. The data-loss checks run before PF-04, so they
+    read the registry values.
+    """
+    release = major_minor(facts.get("pro_release")
+                          or pro_reg(env, "RealVersion")
+                          or pro_reg(env, "Version"))
+    return tuple([int(n) for n in release.split(".")]) if release else None
 
 
 _ARCPY_META = re.compile(r"^arcpy(?:-base)?-(\d+\.\d+)[.\-]", re.IGNORECASE)
@@ -2686,12 +3795,13 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         impact="Pro shows \"Creating geoprocessing cache\" at start-up and "
                "geoprocessing tools are slow to open until it finishes. This "
                "is a slow project open, not lost data.",
-        fix="With Pro closed, use the scripts in the HTML report: remove the "
-            "Python variable, switch Pro back to arcgispro-py3 (or re-clone "
-            "it under this release), then move the geoprocessing cache files "
-            "aside so Pro builds them once, cleanly. If the wait comes back at "
-            "the next start, a third-party package or add-in is the usual "
-            "cause: test with add-ins turned off, and see PF-33.",
+        fix=(NO_ACTION if status == "Pass" else
+             "With Pro closed, use the scripts in the HTML report: remove the "
+             "Python variable, switch Pro back to arcgispro-py3 (or re-clone "
+             "it under this release), then move the geoprocessing cache files "
+             "aside so Pro builds them once, cleanly. If the wait comes back "
+             "at the next start, a third-party package or add-in is the usual "
+             "cause: test with add-ins turned off, and see PF-33."),
         autofixable=False)
 
 
@@ -2718,6 +3828,7 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     sql = [d for d in drivers if "sql server" in d.lower()]
     supported = [d for d in sql if d in ODBC_SUPPORTED]
     older = [d for d in sql if d not in ODBC_SUPPORTED and d != ODBC_BUILTIN]
+    missing = not supported and sql_server_named
     problems = []
     if traces:
         problems.append("ODBC tracing is on (%s), so every database call is "
@@ -2726,7 +3837,7 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     if supported and older:
         problems.append("an older SQL Server driver (%s) is installed beside "
                         "the supported one" % ", ".join(older))
-    if not supported and sql_server_named:
+    if missing:
         problems.append("no supported SQL Server driver is installed (Pro "
                         "needs %s)" % " or ".join(ODBC_SUPPORTED))
     observed = ["SQL Server drivers: %s" % (", ".join(sql) or "<none>"),
@@ -2743,6 +3854,18 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
     else:
         status = "Pass"
         result = "%s is installed and ODBC tracing is off." % supported[-1]
+    steps = []
+    if traces:
+        steps.append("Turn ODBC tracing off with the script in the HTML "
+                     "report (or in ODBC Data Sources (64-bit) > Tracing > "
+                     "Stop Tracing Now).")
+    if supported and older:
+        steps.append("Ask IT to remove an older SQL Server driver.")
+    if missing:
+        steps.append("Ask IT to install ODBC Driver 18 for SQL Server.")
+    elif status == "Info":
+        steps.append("If the geodatabase is SQL Server, ask IT to install "
+                     "ODBC Driver 18 for SQL Server.")
     return dict(
         cid="PF-31", category="Geodatabase", status=status, title=title,
         result=result, observed=observed,
@@ -2750,10 +3873,7 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
                  "beside it, and tracing off." % " or ".join(ODBC_SUPPORTED),
         impact="Each connection Pro reopens at start-up waits on the driver, "
                "so a slow driver setup is a slow project open.",
-        fix="Turn ODBC tracing off with the script in the HTML report (or in "
-            "ODBC Data Sources (64-bit) > Tracing > Stop Tracing Now). Ask IT "
-            "to remove an older SQL Server driver, or to install ODBC Driver "
-            "18 for SQL Server.",
+        fix=" ".join(steps) if steps else NO_ACTION,
         autofixable=False)
 
 
@@ -4181,6 +5301,349 @@ def decide_clock(start, ntype, server, state, domain, policy, portal, skew):
         observed=observed, expected=expected)
 
 
+# --------------------------------------- where Pro's files live: PF-44, 53, 58
+
+def _short_alias(short, name):
+    """True when short looks like the 8.3 alias of the longer name."""
+    match = re.match(r"^([^~]{1,6})~\d+(\.[^.]*)?$", short)
+    return bool(match) and name.startswith(match.group(1))
+
+
+def same_folder(first, second):
+    """True when two Windows folder paths name the same place, by text alone.
+
+    Case and a trailing backslash do not matter. A segment such as LONGNA~1 is
+    read as the short alias of a longer name that starts with the same letters,
+    because the registry and a process often spell one profile both ways.
+    ntpath.normcase does not resolve an alias, so the comparison does it. The
+    digit Windows picked is not checked (UNCONFIRMED for two names that share
+    a prefix).
+    """
+    left = ntpath.normcase(first or "").rstrip("\\").split("\\")
+    right = ntpath.normcase(second or "").rstrip("\\").split("\\")
+    if len(left) != len(right):
+        return False
+    for one, other in zip(left, right):
+        if one != other and not (_short_alias(one, other)
+                                 or _short_alias(other, one)):
+            return False
+    return True
+
+
+def folder_problem(path, exists):
+    """Why a configured folder cannot be used as written, or None."""
+    if not path:
+        return "is empty"
+    if _UNEXPANDED.search(path):
+        return "holds a %NAME% that Windows cannot expand"
+    if not _FULL_PATH.match(path):
+        return "is not a full path"
+    if exists is False:
+        return "does not exist"
+    return None
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def normalize_physical_disks(data):
+    """{"C:": [(media, bus), ...]} from the JSON the storage read printed.
+
+    None when the answer is not a map. A letter holds a list, one entry per
+    disk behind the volume. It can hold none (a Storage Spaces volume) or
+    several. An entry that is not two whole numbers is dropped, because a
+    guessed media type is worse than a missing one.
+    """
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for letter, disks in data.items():
+        out[("%s" % letter).upper()] = [
+            (d["media"], d["bus"]) for d in as_list(disks)
+            if isinstance(d, dict) and _is_int(d.get("media"))
+            and _is_int(d.get("bus"))]
+    return out
+
+
+def normalize_bitlocker(data):
+    """{"C:": (shell value, method)} from the JSON the BitLocker read printed.
+
+    Both parts are a whole number or None. The method is None unless the
+    session was elevated and the WMI class exists.
+    """
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for letter, row in data.items():
+        row = row if isinstance(row, dict) else {}
+        out[("%s" % letter).upper()] = tuple(
+            [row.get(k) if _is_int(row.get(k)) else None
+             for k in ("shell", "method")])
+    return out
+
+
+def _media_text(pairs):
+    return "; ".join(["%s on %s" % (MEDIA_NAMES.get(media, "unspecified"),
+                                    BUS_NAMES.get(bus, "bus %d" % bus))
+                      for media, bus in pairs])
+
+
+def decide_media(volumes, disks, reason, network):
+    """PF-44. The kind of disk under the folders Pro reads and writes.
+
+    volumes: [(letter, [role])], one per local drive letter. disks:
+    {letter: [(media, bus)]}, or None with reason when the read failed.
+    network: [(role, path)] for folders on a share, which have no local disk.
+
+    The worst disk under a drive decides. A hard disk is graded only under the
+    cache, TEMP, ARCTMPDIR or an active project. A USB bus is graded under any
+    role, because a USB SSD still reports a USB bus. A drive no disk could be
+    matched to, or one that reports media type 0, is Info and never Pass.
+    """
+    title = "Disk type under Pro's folders"
+    by_hand = ("Open Task Manager > Performance and look at the type shown "
+               "for each disk.")
+    expected = ("The display cache, the TEMP folder and the projects being "
+                "edited on an internal SSD. Esri recommends 32 GB or more "
+                "free on a solid-state drive.")
+    remote = ["%s  %s  on the network, so no local disk applies" % (role, path)
+              for role, path in network]
+    if disks is None or not volumes:
+        return dict(
+            cid="PF-44", category="Hardware", status="Info", measured=False,
+            title=title,
+            result="Could not check: the disk type behind Pro's folders was "
+                   "not read.",
+            observed=["The disk type was not read: %s"
+                      % (reason if disks is None else
+                         "no local drive letter was found for Pro's folders")]
+                     + remote,
+            expected=expected, fix=by_hand)
+    lines = []
+    warn = []
+    info = []
+    read = 0
+    for letter, roles in volumes:
+        pairs = disks.get(letter) or []
+        where = ", ".join(roles)
+        if not pairs:
+            lines.append("%s  %s  no disk reported" % (letter, where))
+            info.append("%s (%s) matched no disk" % (letter, where))
+            continue
+        read += 1
+        lines.append("%s  %s  %s" % (letter, where, _media_text(pairs)))
+        graded = [r for r in roles if r in STORAGE_GRADED_ROLES]
+        hdd = [p for p in pairs if p[0] == MEDIA_HDD]
+        if [p for p in pairs if p[1] == BUS_USB]:
+            warn.append("%s (%s) is on a USB bus" % (letter, where))
+        if hdd and graded:
+            warn.append("%s (%s) is on a hard disk" % (letter, ", ".join(graded)))
+        elif hdd:
+            info.append("%s (%s) is on a hard disk" % (letter, where))
+        if [p for p in pairs
+                if p[0] != MEDIA_HDD and p[0] not in MEDIA_FAST]:
+            info.append("%s reports its disk type as unspecified, as a "
+                        "virtual disk or a RAID set does" % letter)
+    if warn:
+        return dict(
+            cid="PF-44", category="Hardware", status="Warn", title=title,
+            result="Pro's files sit on slow storage: %s." % "; ".join(warn),
+            observed=lines + remote, expected=expected,
+            impact="Pro reads and writes its display cache, scratch files "
+                   "and project data all the time. On a hard disk or over "
+                   "USB every one of those waits longer, which shows as slow "
+                   "drawing and slow geoprocessing.",
+            fix="Move the display cache, the TEMP folder and the projects "
+                "being edited to an internal SSD. The cache folder is set in "
+                "Project > Options > Display. TEMP and ARCTMPDIR are Windows "
+                "environment variables; see PF-53.")
+    if info:
+        return dict(
+            cid="PF-44", category="Hardware", status="Info",
+            measured=read > 0, title=title,
+            result="Could not grade every drive: %s." % "; ".join(info),
+            observed=lines + remote, expected=expected,
+            impact="An unspecified disk type is normal on a virtual machine "
+                   "or a RAID set, so this is a fact for the case and not a "
+                   "fault.",
+            fix=by_hand)
+    return dict(
+        cid="PF-44", category="Hardware", status="Pass", title=title,
+        result="Every drive Pro uses is a solid-state disk.",
+        observed=lines + remote, expected=expected)
+
+
+def decide_temp(rows, default_temp, readable=True):
+    """PF-53. Where TEMP, TMP and ARCTMPDIR send Pro's scratch files.
+
+    rows: (name, source, raw, path, class, exists) for ARCTMPDIR, TMP and TEMP
+    in that order. source is user, machine, process or None when the variable
+    is set nowhere. exists is None when the folder was not tested: only a full
+    local path is tested, because testing a share can hang. default_temp is
+    the profile's own Temp folder, or None.
+
+    Esri's order is ARCTMPDIR, then TMP, then TEMP. A bad ARCTMPDIR is a
+    Warn, because Esri says Pro ignores it. A bad TMP or TEMP is only Info: a
+    missing folder can be a mapped letter this session cannot see. Esri is not
+    cited for any claim that a moved TEMP, or a scratch folder on a share,
+    slows Pro (UNCONFIRMED), so neither is called a fault.
+    """
+    title = "Temporary folder location"
+    expected = ("ARCTMPDIR unset, or an existing folder on a local drive, and "
+                "TEMP on a local drive.")
+    scope = {"user": "user setting", "machine": "system setting",
+             "process": "this process only"}
+    if not [r for r in rows if r[1]]:
+        return dict(
+            cid="PF-53", category="Cache", status="Info",
+            measured=bool(readable), title=title,
+            result="TEMP, TMP and ARCTMPDIR are not set, so Windows uses the "
+                   "profile's own Temp folder.",
+            observed="TEMP, TMP and ARCTMPDIR are set nowhere. Windows then "
+                     "uses %s." % (default_temp or "the profile Temp folder"),
+            expected=expected)
+    lines = []
+    warn = []
+    info = []
+    effective = None
+    for name, source, raw, path, cls, exists in rows:
+        if not source:
+            lines.append("%s = <not set>" % name)
+            continue
+        problem = folder_problem(path, exists)
+        lines.append("%s = %s  (%s; %s%s)"
+                     % (name, raw, scope[source], cls or "no class",
+                        "; " + problem if problem else ""))
+        if effective is None and path:
+            effective = (name, path)
+        if cls in ("NETWORK", "ONEDRIVE"):
+            warn.append("%s is %s" % (name, "on a network location"
+                                      if cls == "NETWORK" else
+                                      "inside a OneDrive folder"))
+        if problem:
+            (warn if name == "ARCTMPDIR" else info).append(
+                "%s %s" % (name, problem))
+        if name == "ARCTMPDIR" and source == "process":
+            info.append("ARCTMPDIR is set in this process only, not in "
+                        "Windows, so Pro started from the Start menu does "
+                        "not see it")
+        if (name != "ARCTMPDIR" and cls == "LOCAL" and not problem
+                and default_temp and not same_folder(path, default_temp)):
+            info.append("%s was moved from the profile default (%s)"
+                        % (name, default_temp))
+    by_name = dict([(r[0], r) for r in rows])
+    tmp, temp = by_name["TMP"], by_name["TEMP"]
+    if tmp[3] and temp[3] and not same_folder(tmp[3], temp[3]):
+        info.append("TMP and TEMP name different folders, and Windows uses "
+                    "TMP first")
+    if not temp[1] and not tmp[1]:
+        info.append("TEMP is not set, so Windows uses the profile default")
+    lines.append("Pro uses: %s" % (
+        "%s, from %s" % (effective[1], effective[0]) if effective else
+        "%s, the profile default" % (default_temp or "<unknown>")))
+    if warn:
+        return dict(
+            cid="PF-53", category="Cache", status="Warn", title=title,
+            result="Pro's temporary files are not on a usable local folder: "
+                   "%s." % "; ".join(warn),
+            observed=lines, expected=expected,
+            impact="Pro writes session and scratch files to this folder "
+                   "while it works. A folder that is missing is a failed "
+                   "write, and a folder on a share or in OneDrive adds that "
+                   "location's delay to every write.",
+            fix="Set ARCTMPDIR, TMP and TEMP to existing folders on a local "
+                "drive, in Windows environment variables (Settings > System "
+                "> About > Advanced system settings). Pro reads them at "
+                "sign-in, so sign out and back in afterwards.")
+    if info:
+        return dict(
+            cid="PF-53", category="Cache", status="Info", title=title,
+            result="Worth knowing about Pro's temporary folders: %s."
+                   % "; ".join(info),
+            observed=lines, expected=expected,
+            impact="Nothing here is a fault on its own. It is what to know "
+                   "when someone asks where Pro's scratch files are.")
+    return dict(
+        cid="PF-53", category="Cache", status="Pass", title=title,
+        result="Pro's temporary files go to an existing local folder.",
+        observed=lines, expected=expected)
+
+
+def decide_bitlocker(volumes, rows, reason):
+    """PF-58. Whether BitLocker protects the drives Pro uses. Never a Warn.
+
+    volumes: [(letter, [role])]. rows: {letter: (shell value, method)}, or
+    None with reason when the read failed. The shell value is File Explorer's
+    padlock; the method is known only to an elevated session.
+
+    BitLocker is a fact for the case, not a fault, so this is Info or Pass and
+    its text never suggests undoing the encryption. A value outside the known
+    set is unknown, and a drive of unknown state never lets a Pass through.
+    """
+    title = "BitLocker on Pro's drives"
+    expected = ("Nothing to change. Software encryption can cost some speed "
+                "on a fast SSD. Hardware encryption costs none.")
+    if rows is None or not volumes:
+        return dict(
+            cid="PF-58", category="Security", status="Info", measured=False,
+            title=title,
+            result="Could not check: BitLocker status was not read.",
+            observed="BitLocker status was not read: %s"
+                     % (reason if rows is None else
+                        "no local drive letter was found for Pro's folders"),
+            expected=expected)
+    lines = []
+    on = []
+    unknown = []
+    hardware = False
+    for letter, roles in volumes:
+        shell, method = rows.get(letter, (None, None))
+        if shell in BITLOCKER_ON:
+            on.append(letter)
+            if method is None:
+                how = "method not read (it needs administrator rights)"
+            elif method in ENCRYPTION_METHODS:
+                how = "method: %s" % ENCRYPTION_METHODS[method]
+                hardware = hardware or method == 5
+            else:
+                how = "method: unknown method"
+            state = "protection on; %s" % how
+        elif shell in BITLOCKER_OFF:
+            state = "protection off"
+        else:
+            unknown.append(letter)
+            state = "state unknown (value %s)" % (
+                "<none>" if shell is None else shell)
+        lines.append("%s  %s  %s" % (letter, ", ".join(roles), state))
+    if not on and unknown:
+        return dict(
+            cid="PF-58", category="Security", status="Info", measured=False,
+            title=title,
+            result="Could not check every drive: BitLocker state is unknown "
+                   "for %s." % ", ".join(unknown),
+            observed=lines, expected=expected,
+            fix="Compare with the padlock shown on each drive in File "
+                "Explorer > This PC.")
+    if on:
+        return dict(
+            cid="PF-58", category="Security", status="Info", title=title,
+            result="BitLocker protects %s.%s"
+                   % (", ".join(on),
+                      " One drive uses hardware encryption, which costs no "
+                      "speed." if hardware else
+                      " Software encryption can cost some speed on a fast "
+                      "SSD; this report does not measure that."),
+            observed=lines, expected=expected,
+            impact="Nothing to fix. It is recorded because it is a known "
+                   "difference between two workstations that otherwise look "
+                   "alike.")
+    return dict(
+        cid="PF-58", category="Security", status="Pass", title=title,
+        result="BitLocker protection is off on every drive Pro uses.",
+        observed=lines, expected=expected)
+
+
 # ------------------------------------------------ the causes added in 1.6
 
 def as_list(value):
@@ -4870,6 +6333,66 @@ def decide_aprx(pro_state, projects, omitted=0):
 # the whole diagnostic can be driven from a stand-in machine in the self-test.
 # =============================================================================
 
+LONG_PATH_PREFIX = "\\\\?\\"
+LONG_UNC_PREFIX = "\\\\?\\UNC\\"
+
+
+def to_long_path(path):
+    """The extended-length form of an absolute Windows path.
+
+    Windows stops at 260 characters unless the path starts with the
+    extended-length prefix, and LongPathsEnabled is off on a default install,
+    so a plain walk silently loses everything deeper than that. The prefix
+    switches path parsing off: only backslashes and absolute paths are legal
+    behind it, so the path is made absolute and normalised first. A path that
+    already starts with that prefix or with the device prefix is returned as
+    it is, never prefixed twice.
+    """
+    if path.startswith(LONG_PATH_PREFIX) or path.startswith("\\\\.\\"):
+        return path
+    full = ntpath.abspath(path)
+    if full.startswith("\\\\"):
+        return LONG_UNC_PREFIX + full[2:]
+    return LONG_PATH_PREFIX + full
+
+
+def from_long_path(path):
+    """Undo to_long_path. The UNC form maps back to a plain UNC path."""
+    if path.startswith(LONG_UNC_PREFIX):
+        return "\\\\" + path[len(LONG_UNC_PREFIX):]
+    if path.startswith(LONG_PATH_PREFIX):
+        return path[len(LONG_PATH_PREFIX):]
+    return path
+
+
+def note_unreadable(record, count, grades_on_walk=True):
+    """Say on a finished record that some entries were skipped.
+
+    A size or a count taken from a walk that skipped entries is a lower
+    bound, and the report has to say so instead of showing it as a total.
+    A Pass that rests on that walk is not a clean result, because the skipped
+    part could hold what the check looks for, so it becomes Info. A probe
+    whose Pass comes from somewhere else (the registry) passes
+    grades_on_walk=False and keeps it.
+
+    The wording must stay outside NOT_MEASURED: make_check refuses a
+    Pass or Warn whose Observed text says it measured nothing, and a note that
+    trips that turns a real finding into Skipped.
+    """
+    if not count:
+        return record
+    text = ("%d entries were skipped because they could not be opened, so "
+            "the sizes and counts are a lower bound." % count)
+    observed = record.get("observed") or []
+    if not isinstance(observed, (list, tuple)):
+        observed = [observed]
+    record["observed"] = list(observed) + [text]
+    record["result"] = "%s %s" % (record.get("result", ""), text)
+    if grades_on_walk and record.get("status") == "Pass":
+        record["status"] = "Info"
+    return record
+
+
 Entry = collections.namedtuple("Entry", "path name size mtime attrs isdir")
 
 # Files-On-Demand marks a dehydrated item with one of these attributes. Pro
@@ -5135,13 +6658,29 @@ class Env(object):
         """
         entries = []
         unreadable = []
-        if not self.isdir(root):
+        # Windows only: past 260 characters a plain path is silently skipped
+        # (LongPathsEnabled is off by default). The prefix is added here and
+        # stripped from every path handed back, so callers never see it.
+        walk_root = to_long_path(root) if os.name == "nt" and root else root
+        added = walk_root != root
+        shown = from_long_path if added else (lambda p: p)
+
+        def said(path, exc):
+            # The OSError text repeats the path, so it loses the prefix too.
+            if added and getattr(exc, "filename", None):
+                args = [exc.errno, exc.strerror, from_long_path(exc.filename)]
+                if getattr(exc, "winerror", None) is not None:
+                    args.append(exc.winerror)
+                exc = OSError(*args)
+            return "%s: %s" % (shown(path), exc)
+
+        if not self.isdir(walk_root):
             return entries, unreadable, False
-        base = root.rstrip("\\/").count(os.sep)
-        for folder, dirs, names in os.walk(root,
-                                           onerror=lambda e: unreadable.append(
-                                               "%s: %s" % (getattr(e, "filename",
-                                                                   root), e))):
+        base = walk_root.rstrip("\\/").count(os.sep)
+        for folder, dirs, names in os.walk(
+                walk_root,
+                onerror=lambda e: unreadable.append(
+                    said(getattr(e, "filename", None) or walk_root, e))):
             children = list(dirs)
             # The names are captured BEFORE the prune. Clearing dirs is what
             # stops os.walk descending, and it also empties the list this loop
@@ -5154,23 +6693,36 @@ class Env(object):
                     return entries, unreadable, True
                 path = os.path.join(folder, name)
                 try:
-                    st = os.stat(path)
+                    # os.stat follows a junction or symlink and reports the
+                    # target, with no reparse bit. The link itself is read
+                    # with lstat and the bit is set here, so a caller that
+                    # must not follow links can tell one from a folder.
+                    # Other reparse points (OneDrive placeholders) are not
+                    # links and keep the attributes stat gives them.
+                    link = os.lstat(path)
+                    is_link = (os.path.islink(path)
+                               or getattr(link, "st_reparse_tag", 0)
+                               == IO_REPARSE_TAG_MOUNT_POINT)
+                    st = link if is_link else os.stat(path)
                 except OSError as exc:
-                    unreadable.append("%s: %s" % (path, exc))
+                    unreadable.append(said(path, exc))
                     continue
-                entries.append(Entry(path, name, st.st_size, st.st_mtime,
-                                     getattr(st, "st_file_attributes", 0),
-                                     os.path.isdir(path)))
+                attrs = getattr(st, "st_file_attributes", 0)
+                if is_link:
+                    attrs |= FILE_ATTRIBUTE_REPARSE_POINT
+                entries.append(Entry(shown(path), name, st.st_size,
+                                     st.st_mtime, attrs, os.path.isdir(path)))
         return entries, unreadable, False
 
     def read_text(self, path, limit=None):
         """File contents, or None. Never called on a connection file.
 
-        limit bounds the bytes read, for a file on a share an administrator
-        controls. A file longer than the limit comes back cut off.
+        limit caps the bytes read, for a file on a share that could be
+        anything. Past the cap the text is cut, and the XML parse that follows
+        fails closed.
         """
         try:
-            handle = open(path, "rb")
+            handle = open(to_long_path(path) if os.name == "nt" else path, "rb")
         except (OSError, IOError):
             return None
         try:
@@ -5188,10 +6740,15 @@ class Env(object):
 
     def stat_file(self, path):
         """(mtime, attributes) of a file, or None. Never reads its contents,
-        so it does not download an online-only file."""
+        so it does not download an online-only file. A folder is None, and so
+        is a path os.stat rejects (an embedded NUL raises ValueError). A dead
+        share can still block the stat: callers cap how many paths they ask
+        about."""
         try:
             st = os.stat(path)
-        except OSError:
+        except (OSError, ValueError):
+            return None
+        if (st.st_mode & 0o170000) == 0o040000:
             return None
         return st.st_mtime, getattr(st, "st_file_attributes", 0)
 
@@ -5210,6 +6767,14 @@ class Env(object):
         finally:
             handle.close()
         return data[:max_bytes].decode("utf-8", "replace"), len(data) > max_bytes
+
+    def hostname(self):
+        """This computer's name from the network stack, or an empty string."""
+        import socket
+        try:
+            return socket.gethostname() or ""
+        except OSError:
+            return ""
 
     def rename(self, src, dst):
         os.rename(src, dst)
@@ -5457,14 +7022,29 @@ class Env(object):
         except Exception:
             return None
 
-    def disk(self, root):
-        """(total_bytes, free_bytes) for a volume, or None."""
-        try:
-            import shutil
-            usage = shutil.disk_usage(root)
-            return usage.total, usage.free
-        except Exception:
-            return None
+    def disk(self, root, timeout=None):
+        """(total_bytes, free_bytes) for a volume, or None.
+
+        With a timeout in seconds the read runs on a thread that is given up
+        on: a mapped drive whose server has gone can otherwise block the whole
+        run for as long as Windows takes to give up, which is not short.
+        """
+        def read():
+            try:
+                import shutil
+                usage = shutil.disk_usage(root)
+                return usage.total, usage.free
+            except Exception:
+                return None
+        if timeout is None:
+            return read()
+        import threading
+        box = []
+        worker = threading.Thread(target=lambda: box.append(read()))
+        worker.daemon = True
+        worker.start()
+        worker.join(timeout)
+        return box[0] if box else None
 
     def power_plan(self):
         """(guid, name) of the active power scheme, or (None, None)."""
@@ -5588,7 +7168,7 @@ class Env(object):
                 try:
                     status = (wintypes.DWORD * 7)()
                     if not advapi.QueryServiceStatus(service,
-                                                     ctypes.byref(status)):
+                                                     ctypes.pointer(status)):
                         return None
                     return int(status[1])   # dwCurrentState
                 finally:
@@ -5688,6 +7268,44 @@ class Env(object):
             "$(if ($pm) { [string]$pm.AllowComputerToTurnOffDevice } else "
             "{ $null })} }); ConvertTo-Json -Compress -InputObject $r")
 
+    def index_task_state(self):
+        """The Pro indexing task and server, or (None, reason).
+
+        {"tasks": [{state, result, last_run}] or None,
+         "working_set": [bytes] or None}. Each half is None when its own read
+        failed, so a missing ScheduledTasks module does not hide the process
+        list. State is the number (1 disabled, 3 ready, 4 running). The task
+        name and author are not read: the name ends with the account.
+        """
+        return self._powershell_json(
+            "$t = $null; try { $t = @(Get-ScheduledTask -TaskName "
+            "'ArcGIS*Indexing*' | ForEach-Object { $i = Get-ScheduledTaskInfo "
+            "-InputObject $_ -ErrorAction SilentlyContinue; "
+            "[pscustomobject]@{state = [int]$_.State; result = $(if ($i) "
+            "{ [int64]$i.LastTaskResult } else { $null }); last_run = "
+            "$(if ($i) { $i.LastRunTime.ToString('yyyy-MM-dd HH:mm', "
+            "[Globalization.CultureInfo]::InvariantCulture) } else "
+            "{ $null })} }) } catch { }; $w = $null; try { $w = @(Get-Process "
+            "-Name ArcGISIndexingServer -ErrorAction SilentlyContinue | "
+            "ForEach-Object { [int64]$_.WorkingSet64 }) } catch { }; "
+            "ConvertTo-Json -Compress -InputObject @{tasks = $t; "
+            "working_set = $w}")
+
+    def search_index_counts(self, roots):
+        """({root: items}, None) or (None, reason): Windows Search items per root.
+
+        Read-only, and the caller asks only while WSearch is running: opening
+        Search.CollatorDSO can start a manual-start service, which would be a
+        state change. The command timeout is per query.
+        """
+        data, reason = self._powershell_json(search_index_script(roots))
+        if data is None:
+            return None, reason
+        if (not isinstance(data, list) or len(data) != len(roots)
+                or not all(isinstance(n, int) for n in data)):
+            return None, "the index answered something other than counts"
+        return dict(zip(roots, data)), None
+
     def smb_client(self):
         """The SMB client settings PF-02 reads, as a dict, or (None, reason)."""
         return self._powershell_json(
@@ -5697,6 +7315,104 @@ class Env(object):
             "DirectoryCacheLifetime = $c.DirectoryCacheLifetime; "
             "FileInfoCacheLifetime = $c.FileInfoCacheLifetime; "
             "SessionTimeout = $c.SessionTimeout}")
+
+    def offline_files(self):
+        """The Offline Files cache state DL-08 reads, or (None, reason).
+
+        A null instance (the feature is not installed) prints null, so it
+        comes back as (None, None) and never as an Enabled = False answer
+        invented from an empty object.
+        """
+        return self._powershell_json(
+            "$c = Get-CimInstance Win32_OfflineFilesCache; if ($null -eq $c) "
+            "{ 'null' } else { ConvertTo-Json -Compress -InputObject "
+            "@{Enabled = [bool]$c.Enabled; Active = [bool]$c.Active} }")
+    def _drives_json(self, script, letters):
+        """_powershell_json with the drive letters in $env:PROSTALL_DRIVES.
+
+        The letters travel in an environment variable, not in the script
+        text, so no value can be read as PowerShell. Only a letter and a
+        colon, such as "C:", gets through.
+        """
+        wanted = [l for l in letters if re.match(r"^[A-Z]:$", l)]
+        previous = os.environ.get("PROSTALL_DRIVES")
+        os.environ["PROSTALL_DRIVES"] = ",".join(wanted)
+        try:
+            return self._powershell_json(script)
+        finally:
+            if previous is None:
+                os.environ.pop("PROSTALL_DRIVES", None)
+            else:
+                os.environ["PROSTALL_DRIVES"] = previous
+
+    def physical_disks(self, letters):
+        """({"C:": [(media, bus), ...]}, None) or (None, reason).
+
+        Reads MSFT_PhysicalDisk through CIM, which answers whole numbers.
+        Get-PhysicalDisk answers enum names, and casting one to int throws.
+        Partitions are listed once, with no letter filter, because Get-Partition
+        throws for a letter that does not exist. A letter with partitions but
+        no disk that matches has an empty list, and a letter with no partition
+        is absent. No administrator rights are needed.
+        """
+        data, error = self._drives_json(
+            "$disks = @{}; "
+            "foreach ($d in Get-CimInstance -Namespace "
+            "root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk) { "
+            "$disks[[string]$d.DeviceId] = [pscustomobject]@{ "
+            "media = [int]$d.MediaType; bus = [int]$d.BusType } }; "
+            "$parts = @(); try { $parts = @(Get-Partition) } catch { }; "
+            "$out = @{}; "
+            "foreach ($l in ($env:PROSTALL_DRIVES -split ',')) { "
+            "$mine = @($parts | Where-Object { "
+            "($_.DriveLetter.ToString() + ':') -eq $l }); "
+            "if ($mine.Count -gt 0) { $list = @(); "
+            "foreach ($p in $mine) { $k = [string]$p.DiskNumber; "
+            "if ($disks.ContainsKey($k)) { $list += $disks[$k] } }; "
+            "$out[$l] = $list } }; "
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out", letters)
+        if error is not None:
+            return None, error
+        disks = normalize_physical_disks(data)
+        if disks is None:
+            return None, "the answer was not a map of drives"
+        return disks, None
+
+    def bitlocker(self, letters):
+        """({"C:": (shell value, method)}, None) or (None, reason).
+
+        The shell value is File Explorer's padlock, read without
+        administrator rights. The method comes from Win32_EncryptableVolume
+        and is read only when elevated: without it the class is refused, and
+        the method stays None. Get-BitLockerVolume is not used, because its
+        module is missing on Home and on a Server without the feature.
+        """
+        method = ""
+        if self.elevated():
+            method = (
+                "$m = @{}; try { foreach ($v in Get-CimInstance -Namespace "
+                "root\\CIMV2\\Security\\MicrosoftVolumeEncryption -ClassName "
+                "Win32_EncryptableVolume) { if ($v.DriveLetter -and "
+                "$null -ne $v.EncryptionMethod) { "
+                "$m[[string]$v.DriveLetter] = [int]$v.EncryptionMethod } } } "
+                "catch { }; foreach ($k in @($out.Keys)) { "
+                "if ($m.ContainsKey($k)) { $out[$k].method = $m[$k] } }; ")
+        data, error = self._drives_json(
+            "$shell = New-Object -ComObject Shell.Application; $out = @{}; "
+            "foreach ($l in ($env:PROSTALL_DRIVES -split ',')) { "
+            "$row = @{ shell = $null; method = $null }; "
+            "try { $ns = $shell.NameSpace($l); if ($ns) { "
+            "$v = $ns.Self.ExtendedProperty("
+            "'System.Volume.BitLockerProtection'); "
+            "if ($v -is [int] -or $v -is [uint32]) { $row.shell = [int]$v } } "
+            "} catch { }; $out[$l] = $row }; " + method +
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out", letters)
+        if error is not None:
+            return None, error
+        rows = normalize_bitlocker(data)
+        if rows is None:
+            return None, "the answer was not a map of drives"
+        return rows, None
 
     def events(self, log, query, count):
         """(XML text, None) or (None, reason) for one bounded event query.
@@ -5884,10 +7600,39 @@ def read_settings(env, path):
     return parse_user_config(env.read_text(path))
 
 
+SYNC_ENGINE_KEY = r"HKCU\Software\SyncEngines\Providers\OneDrive"
+
+
 def onedrive_roots(env):
-    return [r for r in (env.getenv("OneDrive"),
-                        env.getenv("OneDriveCommercial"),
-                        env.getenv("OneDriveConsumer")) if r]
+    """Every local folder OneDrive syncs, as clean paths without duplicates.
+
+    The OneDrive variables name only the personal and the main business
+    folder. A SharePoint library synced to a "<Site> - Documents" folder
+    under the user profile is named by none of them, and its folder name is localised, so the registry
+    is the language-neutral source. The scope cache is documented in a
+    community thread; the Business<N> UserFolder value and the SyncEngines
+    MountPoint are UNCONFIRMED, so every value is tolerated missing. HKCU is
+    the interactive user's hive: an elevated run under another administrator
+    reads the wrong one and finds fewer roots.
+    """
+    raw = [env.getenv("OneDrive"), env.getenv("OneDriveCommercial"),
+           env.getenv("OneDriveConsumer")]
+    for account in env.reg_subkeys(ONEDRIVE_ACCOUNTS_KEY):
+        if not account.lower().startswith("business"):
+            continue
+        key = ONEDRIVE_ACCOUNTS_KEY + "\\" + account
+        raw.append(env.reg(key, "UserFolder"))
+        raw.extend(env.reg_values(key + r"\ScopeIdToMountPointPathCache")
+                   .values())
+    for provider in env.reg_subkeys(SYNC_ENGINE_KEY):
+        raw.append(env.reg(SYNC_ENGINE_KEY + "\\" + provider, "MountPoint"))
+    roots = []
+    for value in raw:
+        root = clean_root(expand_vars(env, value)
+                          if isinstance(value, str) else None)
+        if root and root.lower() not in [r.lower() for r in roots]:
+            roots.append(root)
+    return roots
 
 
 def documents_path(env, name="Personal"):
@@ -5910,6 +7655,11 @@ def cache_problem(env, path, names):
     """cache_target_problem for this machine's shell folders."""
     return cache_target_problem(path, protected_folders(env), names)
 
+
+# The most paths recent_projects will stat. Pro's list held 22 on the machine
+# this was written on. A dead share can stall one stat for many seconds, so the
+# budget bounds the worst case; paths past it are not looked at.
+RECENT_STAT_BUDGET = 24
 
 SOURCE_PRO = "Pro's recent-project list"
 SOURCE_LINKS = "Windows shortcuts"
@@ -5965,14 +7715,16 @@ def recent_projects(env, limit=12):
     recent list, the .aprx shortcuts Windows keeps, and a scan of the default
     Documents\\ArcGIS\\Projects folder. entries are (path, when, class).
     info names what was read, how many entries came from a real recent list,
-    which folders were scanned, which files are online-only and which
-    entries are missing.
+    which folders were scanned, which files are online-only, which are
+    synced only by their placeholder bits, and which entries are missing.
 
     An entry that is not on a share and whose file cannot be stat-ed is
     missing: the project was deleted, or its drive letter is no longer
     mapped. Nothing was measured about it, so it is left out of the entries
     and named in info["missing"]. Otherwise it would count as a local
-    project and take one of the slots PF-22 reads.
+    project and take one of the slots PF-22 reads. Stats stop once limit
+    entries are kept, and after RECENT_STAT_BUDGET stats, so a long list of
+    dead paths cannot stall the run.
 
     Ranked in three tiers. A project with a shortcut comes first, by the
     shortcut's time. A project only in Pro's list follows, in Pro's own order,
@@ -6014,16 +7766,6 @@ def recent_projects(env, limit=12):
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
                 add(e.path, None, e.mtime, e.attrs, SOURCE_FOLDER)
-    missing = []
-    for key, item in list(merged.items()):
-        if (item["attrs"] is None
-                and path_class(item["path"], onedrive, network) != "NETWORK"):
-            seen = env.stat_file(item["path"])
-            if seen:
-                item["mtime"], item["attrs"] = seen
-            else:
-                missing.append(item["path"])
-                del merged[key]
     position = {}
     for index, path in enumerate(pro_list):
         position.setdefault(ntpath.normcase(path), index)
@@ -6035,12 +7777,32 @@ def recent_projects(env, limit=12):
             return (0, -item["opened"])
         return (1, position.get(ntpath.normcase(item["path"]), len(position)))
 
-    ranked = sorted(merged.values(), key=rank)[:limit]
+    # Only a folder-scan entry's rank uses mtime, and it already has one, so
+    # the order is known before any stat. Stats stop at the limit and at
+    # RECENT_STAT_BUDGET; an entry past the budget is not looked at at all.
+    missing = []
+    ranked = []
+    stats = 0
+    for item in sorted(merged.values(), key=rank):
+        if len(ranked) >= limit:
+            break
+        if (item["attrs"] is None
+                and path_class(item["path"], onedrive, network) != "NETWORK"):
+            if stats >= RECENT_STAT_BUDGET:
+                continue
+            stats += 1
+            seen = env.stat_file(item["path"])
+            if not seen:
+                missing.append(item["path"])
+                continue
+            item["mtime"], item["attrs"] = seen
+        ranked.append(item)
     entries = []
     for item in ranked:
         when = item["opened"] or item["mtime"]
         entries.append((item["path"], stamp(when) if when else "unknown",
-                        path_class(item["path"], onedrive, network)))
+                        path_class(item["path"], onedrive, network,
+                                   item["attrs"] or 0)))
     info = {
         "scanned": scanned,
         "missing": missing,
@@ -6049,7 +7811,10 @@ def recent_projects(env, limit=12):
         "sources": [name for name in (SOURCE_PRO, SOURCE_LINKS, SOURCE_FOLDER)
                     if [i for i in ranked if name in i["sources"]]],
         "online_only": [i["path"] for i in ranked
-                        if (i["attrs"] or 0) & PLACEHOLDER_ATTRS]}
+                        if (i["attrs"] or 0) & PLACEHOLDER_ATTRS],
+        "placeholders": [i["path"] for i in ranked
+                         if cloud_placeholder_only(i["path"], onedrive,
+                                                   i["attrs"] or 0)]}
     return entries, info
 
 
@@ -6087,6 +7852,7 @@ def probe_session(env, facts):
             others.append(name)
         elif state == "unreadable":
             unreadable.append(name)
+    facts["wrong_account"] = bool(others)
     return decide_session(me, profile, current, others, unreadable,
                           env.elevated())
 
@@ -6099,7 +7865,8 @@ def probe_backup(env, facts):
     facts["admin"], facts["admin_state"] = admin_settings(env)
     recent = facts.get("recent") or []
     home = recent[0][2] if recent else "unknown"
-    return decide_backup(path, settings, home)
+    return decide_backup(path, settings, home,
+                         env.reg(PRO_REG_KEY, "Version"))
 
 
 def probe_storage(env, facts):
@@ -6122,6 +7889,53 @@ def probe_kfm(env, facts):
                         "<absent>" if now is None else now,
                         "<absent>" if once is None else once))
     return decide_kfm(documents_path(env), env.getenv("OneDrive"), lines)
+
+
+def onedrive_projects(facts):
+    """The recent projects in a OneDrive-class folder, or None.
+
+    None means DL-05 left no list at all (it did not run, or it threw), which
+    is not the same as a list with no OneDrive project in it.
+    """
+    if "recent" not in facts:
+        return None
+    return [path for path, _when, cls in facts["recent"]
+            if cls == "ONEDRIVE"]
+
+
+def _int_value(value, low, high):
+    """An int in [low, high], or None. A registry string or bytes is None."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if low <= value <= high else None
+
+
+def storage_sense_facts(env, facts):
+    """The Storage Sense reading DL-07 needs, or None.
+
+    None when no OneDrive project sits on the system drive: Storage Sense runs
+    on C: only, so there is nothing to say, and an empty answer on a Server
+    SKU without the feature stays silent.
+    """
+    system = (env.getenv("SystemDrive") or "C:").rstrip("\\/").lower()
+    projects = [path for path in (onedrive_projects(facts) or [])
+                if ntpath.splitdrive(path.replace("/", "\\"))[0].lower()
+                == system]
+    if not projects:
+        return None
+    user = []
+    for name, value in env.reg_values(STORAGE_SENSE_USER_KEY).items():
+        if name.isdigit() and _int_value(value, -2 ** 31, 2 ** 32) is not None:
+            user.append((int(name), name, value))
+    user.sort()
+    return {"projects": projects,
+            "allow": _int_value(env.reg(STORAGE_SENSE_POLICY_KEY,
+                                        "AllowStorageSenseGlobal"), 0, 1),
+            "days": _int_value(env.reg(
+                STORAGE_SENSE_POLICY_KEY,
+                "ConfigStorageSenseCloudContentDehydrationThreshold"),
+                0, STORAGE_SENSE_MAX_DAYS),
+            "user": [(name, value) for _n, name, value in user]}
 
 
 def probe_placeholders(env, facts):
@@ -6158,20 +7972,197 @@ def probe_placeholders(env, facts):
         for line in unreadable:
             found.append("%s  [unreadable, so its contents were not measured]"
                          % line)
-    return decide_placeholders(roots, inspected, found, truncated)
+    return decide_placeholders(roots, inspected, found, truncated,
+                               storage_sense_facts(env, facts))
+
+
+def computer_names(env):
+    """The names this computer goes by, COMPUTERNAME first, once each."""
+    names = []
+    for name in (env.getenv("COMPUTERNAME"), env.hostname()):
+        name = (name or "").strip()
+        if name and name.lower() not in [n.lower() for n in names]:
+            names.append(name)
+    return names
+
+
+def probe_conflicts(env, facts):
+    """DL-15. Reads names only: no file is opened, and no placeholder is
+    touched, because a directory listing does not hydrate one.
+
+    Each project folder and each folder directly under it is listed one level
+    deep, and each .gdb found is listed on its own. A single deeper scan would
+    spend the project budget on the hundreds of files inside every
+    geodatabase and report a clean project as incomplete.
+    """
+    projects = onedrive_projects(facts)
+    minor = pro_minor(env, facts)
+    if not projects:
+        return decide_conflicts(projects, [], [], 0, False, 0, minor)
+    hosts = computer_names(env)
+    folders = []
+    for path in projects:
+        folder = ntpath.dirname(path.replace("/", "\\"))
+        if folder.lower() not in [f.lower() for f in folders]:
+            folders.append(folder)
+    hits = []
+    gdbs = []
+    state = {"inspected": 0, "unreadable": 0, "truncated": False}
+
+    def note(path, in_gdb):
+        if path.lower() not in [h[0].lower() for h in hits]:
+            hits.append((path, in_gdb))
+
+    def look(folder, limit, in_gdb=False):
+        """List one folder. Returns the subfolders worth listing next."""
+        entries, bad, cut = env.scan(folder, depth=1, limit=limit)
+        state["inspected"] += len(entries)
+        state["unreadable"] += len(bad)
+        state["truncated"] = state["truncated"] or cut
+        subs = []
+        for e in entries:
+            low = e.name.lower()
+            if e.isdir:
+                if e.attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                if low.endswith(".gdb"):
+                    if e.path not in gdbs:
+                        gdbs.append(e.path)
+                else:
+                    subs.append(e.path)
+            elif conflict_copy(e.name, hosts) and (
+                    in_gdb or low.endswith(CONFLICT_PROJECT_EXTENSIONS)):
+                note(e.path, in_gdb)
+        return subs
+
+    for folder in folders:
+        subs = look(folder, PROJECT_SCAN_LIMIT)
+        state["truncated"] = state["truncated"] or len(subs) > GDB_LIST_MAX
+        for sub in subs[:GDB_LIST_MAX]:
+            look(sub, PROJECT_SCAN_LIMIT)
+    state["truncated"] = state["truncated"] or len(gdbs) > GDB_LIST_MAX
+    for gdb in gdbs[:GDB_LIST_MAX]:
+        look(gdb, GDB_LIST_LIMIT, in_gdb=True)
+    return decide_conflicts(folders, hosts, hits, state["inspected"],
+                            state["truncated"], state["unreadable"], minor)
+
+
+def onedrive_accounts(env):
+    """[(kind, folder)] for each OneDrive account this user has signed in.
+
+    Personal and Business<N> are the subkey names OneDrive writes; UserFolder
+    is the sync root. Locale-neutral: both are registry names.
+    """
+    out = []
+    for sub in env.reg_subkeys(ONEDRIVE_ACCOUNTS_KEY):
+        low = sub.lower()
+        kind = ("Personal" if low == "personal"
+                else "Business" if low.startswith("business") else None)
+        folder = (env.reg("%s\\%s" % (ONEDRIVE_ACCOUNTS_KEY, sub), "UserFolder")
+                  if kind else None)
+        if isinstance(folder, str) and folder.strip():
+            out.append((kind, expand_vars(env, folder.strip())))
+    return out
+
+
+def read_admin_settings(env):
+    """Where OptInOneDrive stands in the administrator settings file.
+
+    AdminSettingsPath names a FOLDER, and may hold %VARIABLES% or be a share.
+    A value that already ends in the file name is tried as it is. The state
+    is unset (no path), unreadable (the file is missing, empty or malformed)
+    or read, with value the lowercased element text or None when absent.
+    """
+    folder = env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
+    if not isinstance(folder, str) or not folder.strip():
+        return {"state": "unset", "path": "", "value": None}
+    folder = expand_vars(env, folder.strip())
+    path = (folder if folder.lower().endswith(SETTINGS_CONFIG_FILE.lower())
+            else ntpath.join(folder, SETTINGS_CONFIG_FILE))
+    settings, unreadable = parse_settings_config(
+        env.read_text(path, SETTINGS_CONFIG_MAX_BYTES))
+    if unreadable:
+        return {"state": "unreadable", "path": path, "value": None}
+    entry = settings.get(("Authentication", "OptInOneDrive"))
+    return {"state": "read", "path": path,
+            "value": None if entry is None else entry[0].strip().lower()}
+
+
+def probe_onedrive_support(env, facts):
+    projects = onedrive_projects(facts)
+    if not facts.get("recent"):
+        projects = None
+    if projects:
+        accounts = onedrive_accounts(env)
+        typed = []
+        for path in projects:
+            roots = [(len(root), kind) for kind, root in accounts
+                     if path_within(path, root)]
+            typed.append((path, max(roots)[1] if roots else None))
+        projects = typed
+    else:
+        accounts = []
+    return decide_onedrive_support(projects, len(accounts),
+                                   pro_minor(env, facts),
+                                   read_admin_settings(env),
+                                   facts.get("wrong_account", False))
+
+
+def probe_path_length(env, facts):
+    """PF-56. Lengths of the project, its .gdb folders and the files directly
+    inside each .gdb. Listed through the \\\\?\\ prefix, because a plain walk
+    cannot see the very paths over 259 characters this check is after."""
+    recent = facts.get("recent") or []
+    projects = [path for path, _when, _cls in recent]
+    rows = []
+    homes = []
+    gdbs = 0
+    unreadable = 0
+    truncated = False
+    for path in projects:
+        rows.append(("project", path))
+        home = ntpath.dirname(path.replace("/", "\\"))
+        if home.lower() in homes:
+            continue
+        homes.append(home.lower())
+        entries, bad, cut = env.scan(to_long_path(home) if home else home,
+                                     depth=1, limit=GDB_LIST_LIMIT)
+        unreadable += len(bad)
+        truncated = truncated or cut
+        for e in entries:
+            if not (e.isdir and e.name.lower().endswith(".gdb")):
+                continue
+            if e.attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            gdb = from_long_path(e.path)
+            rows.append(("gdb", gdb))
+            gdbs += 1
+            if gdbs > GDB_LIST_MAX:
+                truncated = True
+                continue
+            files, bad, cut = env.scan(to_long_path(gdb), depth=1,
+                                       limit=GDB_LIST_LIMIT)
+            unreadable += len(bad)
+            truncated = truncated or cut
+            rows.extend([("file", from_long_path(f.path)) for f in files])
+    return decide_path_length(
+        projects, rows,
+        _int_value(env.reg(LONG_PATHS_KEY, "LongPathsEnabled"), 0, 1),
+        _int_value(env.reg(LONG_PATHS_POLICY_KEY, "LongPathsEnabled"), 0, 1),
+        unreadable, truncated)
 
 
 def probe_offline_files(env, facts):
     value = env.reg(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache",
                     "Enabled")
-    return decide_offline_files(value)
+    cim, error = env.offline_files()
+    return decide_offline_files(value, cim, error)
 
 
 def probe_crash(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     now = env.now()
-    dumps = []
-    recent = 0
+    found = []
     for root in (ntpath.join(local, "ESRI", "ErrorReports"),
                  ntpath.join(local, "CrashDumps")):
         entries, _, _ = env.scan(root, depth=2, limit=500)
@@ -6183,10 +8174,30 @@ def probe_crash(env, facts):
                 continue
             if "arcgis" not in e.name.lower() and "esri" not in root.lower():
                 continue
-            dumps.append("%s  %s  %s" % (stamp(e.mtime), format_bytes(e.size),
-                                         e.path))
-            if (now - e.mtime) / 86400.0 <= CRASH_RECENT_DAYS:
-                recent += 1
+            found.append(e)
+    # A separate pass, never a primary root: Esri's helper processes (the
+    # sharing server, for one) write dumps here too, and counting those as Pro
+    # crashes turned a quiet machine into a Warn. Only ArcGISPro_*.dmp, or a
+    # dump named for Pro alone, is Pro's own.
+    groups = {}
+    entries, _, _ = env.scan(ntpath.join(local, "ESRI", "ArcGISPro"), depth=1,
+                             limit=500)
+    for e in entries:
+        if e.isdir or not e.name.lower().endswith(".dmp"):
+            continue
+        stem = e.name[:-4]
+        if e.name.lower().startswith("arcgispro_") or stem.lower() == "arcgispro":
+            found.append(e)
+            continue
+        prefix = stem.split("_")[0]
+        count, newest, size = groups.get(prefix, (0, 0, 0))
+        groups[prefix] = (count + 1, max(newest, e.mtime), size + e.size)
+    helpers = sorted([(name, count, newest, size)
+                      for name, (count, newest, size) in groups.items()])
+    dumps = ["%s  %s  %s" % (stamp(e.mtime), format_bytes(e.size), e.path)
+             for e in found]
+    recent = len([e for e in found
+                  if (now - e.mtime) / 86400.0 <= CRASH_RECENT_DAYS])
     dumps.sort(reverse=True)
     wer = r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
     glob = env.reg(wer, "DumpFolder")
@@ -6198,7 +8209,7 @@ def probe_crash(env, facts):
              % ("<absent>" if pro is None else pro,
                 "<absent>" if kind is None else kind)]
     return decide_crash(dumps[:20], recent, lines, bool(glob or pro),
-                        len(dumps))
+                        len(dumps), helpers)
 
 
 def probe_sde_reach(env, facts, opts):
@@ -6253,6 +8264,7 @@ def probe_pro_running(env, facts):
 def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
+    unreadable = 0
     for name in env.subdirs(temp):
         low_name = name.lower()
         if not low_name.startswith("arcgisprotemp"):
@@ -6261,7 +8273,8 @@ def probe_protemp(env, facts):
         if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
         root = ntpath.join(temp, name)
-        entries, _, _ = env.scan(root, depth=4, limit=4000)
+        entries, bad, _ = env.scan(root, depth=4, limit=4000)
+        unreadable += len(bad)
         size = 0
         newest = 0.0
         projects = 0
@@ -6280,7 +8293,8 @@ def probe_protemp(env, facts):
         folders.append((name, stamp(newest or env.now()), size, projects,
                         tables))
     folders.sort(key=lambda row: row[1], reverse=True)
-    return decide_protemp(folders, temp or "<TEMP unset>")
+    return note_unreadable(decide_protemp(folders, temp or "<TEMP unset>"),
+                           unreadable)
 
 
 def probe_pro_version(env, facts):
@@ -6306,34 +8320,190 @@ def probe_rendering(env, facts):
                             facts.get("admin_state", "absent"))
 
 
-def probe_caches(env, facts):
-    path = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
-    if not path:
-        path = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
-                           "Local Caches")
-    facts["cache_path"] = path
-    if not env.isdir(path):
-        return decide_caches(path, False, 0, 0, "n/a", None, 0)
-    entries, _, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
+def cache_locations(env):
+    """(the cache folder Pro uses, the default cache folder, configured).
+
+    Reads "Cache Path", the one value Esri documents for it, and expands any
+    %VAR% in it, because Esri says the path may be typed with variables. An
+    unexpanded one reads as a folder that does not exist. configured is True
+    when the folder came from that setting and False for the default.
+    LocalCachePath and DisplayCachePath sit beside it in the registry on a
+    current install, but no Esri page documents them, so they are never read.
+    """
+    default = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
+                          "Local Caches")
+    raw = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
+    path = expand_vars(env, "%s" % raw) if raw else ""
+    return path or default, default, bool(path)
+
+
+def scan_cache(env, path):
+    """(entries, files, total_bytes, newest, oldest, cache_files, stale,
+    hit_limit, unreadable) of a cache. Only .cache files count as stale."""
+    entries, unreadable, truncated = env.scan(path, depth=CACHE_SCAN_DEPTH,
+                                              limit=30000)
     files = [e for e in entries if not e.isdir]
-    total = sum([e.size for e in files])
     now = env.now()
-    oldest = min([e.mtime for e in files]) if files else now
     cache_files = [e for e in files if e.name.lower().endswith(".cache")]
     stale = len([e for e in cache_files
                  if (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
-    return decide_caches(path, True, total, len(files), stamp(oldest),
-                         len(cache_files), stale,
-                         cache_problem(env, path, [x.name for x in entries]))
+    return (entries, files, sum([e.size for e in files]),
+            max([e.mtime for e in files]) if files else None,
+            min([e.mtime for e in files]) if files else now,
+            len(cache_files), stale, truncated or len(entries) >= 30000,
+            len(unreadable))
+
+
+def probe_caches(env, facts):
+    path, default, configured = cache_locations(env)
+    facts["cache_path"] = path
+    location = path_class(path, onedrive_roots(env), env.network_drives())
+    facts["cache_path_class"] = location
+    other = None
+    if (env.getenv("LOCALAPPDATA")
+            and ntpath.normcase(ntpath.normpath(path))
+            != ntpath.normcase(ntpath.normpath(default))):
+        (_e, old, size, newest, _o, _c, _s, limited,
+         _u) = scan_cache(env, default)
+        other = {"path": default, "bytes": size, "files": len(old),
+                 "newest": newest, "limited": limited}
+        facts["default_cache"] = other
+    if not env.isdir(path):
+        return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other,
+                             location=location, configured=configured)
+    (entries, files, total, newest, oldest, cache_files, stale,
+     _limited, unreadable) = scan_cache(env, path)
+    return note_unreadable(
+        decide_caches(path, True, total, len(files), stamp(oldest),
+                      cache_files, stale,
+                      cache_problem(env, path, [x.name for x in entries]),
+                      other, newest, location, configured),
+        unreadable)
+
+
+def temp_variables(env):
+    """(name, source, raw, path) for ARCTMPDIR, TMP and TEMP.
+
+    Read from the user and system environment in the registry, because a
+    newly started Pro inherits those and not this process's variables. A user
+    value replaces the system value of the same name. The process value is
+    the fallback, marked "process", so a variable set only in the shell that
+    started prostall is not taken for one Pro will see. source is None when
+    the variable is set nowhere. path is the raw value with %VAR% expanded.
+    """
+    scopes = [(scope, dict([(k.upper(), v)
+                            for k, v in env.reg_values(key).items()]))
+              for scope, key in ENVIRONMENT_KEYS]
+    rows = []
+    for name in TEMP_VARIABLES:
+        source, raw = None, None
+        for scope, values in scopes:
+            if name in values:
+                source, raw = scope, "%s" % values[name]
+                break
+        if source is None and env.getenv(name) is not None:
+            source, raw = "process", env.getenv(name)
+        rows.append((name, source, raw,
+                     None if raw is None else expand_vars(env, raw).strip()))
+    return rows
+
+
+def temp_report(env, facts):
+    """temp_variables plus each folder's class and whether it exists.
+
+    Computed once per run. Only a full local path is tested with isdir: the
+    class already answers for a share or a OneDrive folder, and testing a
+    disconnected share can hang.
+    """
+    if "temp_rows" not in facts:
+        onedrive = onedrive_roots(env)
+        network = env.network_drives()
+        rows = []
+        for name, source, raw, path in temp_variables(env):
+            cls = path_class(path, onedrive, network) if path else None
+            testable = (cls == "LOCAL" and _FULL_PATH.match(path)
+                        and not _UNEXPANDED.search(path))
+            rows.append((name, source, raw, path, cls,
+                         env.isdir(path) if testable else None))
+        facts["temp_rows"] = rows
+    return facts["temp_rows"]
+
+
+def probe_temp(env, facts):
+    profile = (env.getenv("USERPROFILE") or "").rstrip("\\/")
+    default = (ntpath.join(profile, "AppData", "Local", "Temp")
+               if profile else None)
+    return decide_temp(temp_report(env, facts), default,
+                       env.registry_readable())
+
+
+def storage_roles(env, facts):
+    """([(letter, [role])], [(role, path)]): the drives Pro's folders sit on.
+
+    The roles are the system drive, the Pro install folder, the display cache,
+    the folders TEMP, TMP and ARCTMPDIR name, the conda root, and each recent
+    project on a local drive. Folders on a share have no local disk, so they
+    come back as the second list and are never asked about. A letter that
+    GetDriveTypeW calls a network drive is a share too. Computed once per run
+    and kept in facts, for PF-44 and PF-58.
+    """
+    if "storage_volumes" in facts:
+        return facts["storage_volumes"]
+    paths = []
+    system = env.getenv("SystemDrive")
+    if system:
+        paths.append(("system drive", system))
+    paths.append(("Pro install folder", pro_reg(env, "InstallDir")))
+    paths.append(("cache", facts.get("cache_path") or cache_locations(env)[0]))
+    for name, _source, _raw, path, _cls, _exists in temp_report(env, facts):
+        if path:
+            paths.append(("ARCTMPDIR" if name == "ARCTMPDIR" else "TEMP", path))
+    paths.append(("conda environments", pro_reg(env, "PythonCondaRoot")))
+    for path, _when, cls in (facts.get("recent") or []):
+        if cls == "LOCAL":
+            paths.append(("project", path))
+    network = [d.upper() for d in env.network_drives()]
+    order = []
+    roles = {}
+    remote = []
+    for role, path in paths:
+        root = path_root("%s" % path) if path else ""
+        if root.startswith("\\\\") or root.upper() in network:
+            remote.append((role, path))
+        elif re.match(r"^[A-Za-z]:$", root):
+            letter = root.upper()
+            if letter not in roles:
+                roles[letter] = []
+                order.append(letter)
+            if role not in roles[letter]:
+                roles[letter].append(role)
+    facts["storage_volumes"] = ([(l, roles[l]) for l in order], remote)
+    return facts["storage_volumes"]
+
+
+def probe_media(env, facts):
+    volumes, remote = storage_roles(env, facts)
+    if not volumes:
+        return decide_media(volumes, {}, None, remote)
+    disks, reason = env.physical_disks([letter for letter, _r in volumes])
+    return decide_media(volumes, disks, reason, remote)
+
+
+def probe_bitlocker(env, facts):
+    volumes, _remote = storage_roles(env, facts)
+    if not volumes:
+        return decide_bitlocker(volumes, {}, None)
+    rows, reason = env.bitlocker([letter for letter, _r in volumes])
+    return decide_bitlocker(volumes, rows, reason)
 
 
 def probe_index(env, facts):
     root = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI", "Index")
-    entries, _, _ = env.scan(ntpath.join(root, "ResourceIndex"), depth=4,
-                          limit=30000)
+    entries, unreadable, _ = env.scan(ntpath.join(root, "ResourceIndex"),
+                                      depth=4, limit=30000)
     files = [e for e in entries if not e.isdir]
-    conn_entries, _, _ = env.scan(ntpath.join(root, "Connections"), depth=2,
-                               limit=2000)
+    conn_entries, conn_unreadable, _ = env.scan(
+        ntpath.join(root, "Connections"), depth=2, limit=2000)
     connections = len([e for e in conn_entries
                        if not e.isdir and e.name.lower().endswith(".sde")])
     status_file = ntpath.join(root, "Config", "Status.cfg")
@@ -6343,10 +8513,73 @@ def probe_index(env, facts):
         for e in found:
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
-    return decide_index(sum([e.size for e in files]), len(files), connections,
-                        status_stamp, facts.get("settings"), facts.get("admin"),
-                        facts.get("admin_state", "absent"),
-                        facts.get("user_config"))
+    config = parse_indexing_config(env.read_text(
+        ntpath.join(root, "Config", "IndexingConfig.cfg")))
+    if config is not None:
+        onedrive = onedrive_roots(env)
+        network = env.network_drives()
+        skip = [p.lower() for p in config["excluded"]]
+        config["paths"] = [(p, path_class(p, onedrive, network))
+                           for p in config["paths"] if p.lower() not in skip]
+    task, _reason = env.index_task_state()
+    task = task if isinstance(task, dict) else {}
+    tasks = task.get("tasks")
+    working_set = task.get("working_set")
+    if isinstance(tasks, list):
+        tasks = [t for t in tasks
+                 if isinstance(t, dict) and isinstance(t.get("state"), int)]
+    else:
+        tasks = None
+    if isinstance(working_set, list):
+        working_set = [w for w in working_set if isinstance(w, int)]
+    else:
+        working_set = None
+    return note_unreadable(
+        decide_index(sum([e.size for e in files]), len(files), connections,
+                     status_stamp, facts.get("settings"), facts.get("admin"),
+                     facts.get("admin_state", "absent"),
+                     facts.get("user_config"),
+                     {"config": config, "tasks": tasks,
+                      "working_set": working_set}),
+        len(unreadable) + len(conn_unreadable))
+
+
+def search_roots(recent):
+    """(local folders, network folders, how many local ones were left out).
+
+    The folder of each recent project, nested ones folded into the folder that
+    holds them: the query matches the whole subtree, so one query covers both.
+    """
+    local = []
+    network = []
+    for path, _when, cls in recent:
+        folder = ntpath.dirname(path.replace("/", "\\"))
+        if len(folder) > 3:
+            folder = folder.rstrip("\\")   # a share root keeps no trailing one
+        target = network if cls == "NETWORK" else local
+        if folder and folder.lower() not in [f.lower() for f in target]:
+            target.append(folder)
+    local = [f for f in local
+             if not [o for o in local if o != f
+                     and f.lower().startswith(o.lower().rstrip("\\") + "\\")]]
+    return (local[:SEARCH_MAX_ROOTS], network[:SEARCH_MAX_ROOTS],
+            max(len(local) - SEARCH_MAX_ROOTS, 0))
+
+
+def probe_search_index(env, facts):
+    start = env.reg(SEARCH_KEY, "Start")
+    local, network, unqueried = search_roots(facts.get("recent") or [])
+    state = None
+    counts = None
+    error = None
+    # The service is asked about only once it could be running, and the index
+    # only while it runs: opening the index can start a manual-start service.
+    if start is not None and start != START_DISABLED and (local or network):
+        state = env.service_state(SEARCH_SERVICE)
+        if state == SERVICE_RUNNING and local:
+            counts, error = env.search_index_counts(local)
+    return decide_search_index(start, state, local, network, counts, error,
+                               env.registry_readable(), unqueried)
 
 
 def probe_gpu_preference(env, facts):
@@ -6433,21 +8666,42 @@ def probe_memory(env, facts):
 
 
 def probe_disk(env, facts):
-    roots = []
-    system = env.getenv("SystemDrive") or "C:"
-    roots.append(system if system.endswith("\\") else system + "\\")
-    for path, _when, cls in (facts.get("recent") or []):
-        if cls != "LOCAL":
-            continue
+    # Keyed on the lower-cased root, so C:\ and c:\ are one volume and every
+    # reason Pro writes there is kept on it.
+    roots = collections.OrderedDict()
+
+    def add(path, role):
         root = path_root(path)
-        if root and (root + "\\") not in roots:
-            roots.append(root + "\\")
+        if root:
+            entry = roots.setdefault((root + "\\").lower(), [root + "\\", []])
+            if role not in entry[1]:
+                entry[1].append(role)
+
+    add(env.getenv("SystemDrive") or "C:", "system")
+    exe = facts.get("pro_exe") or pro_exe_path(env)
+    add(exe, "install")
+    # PF-06 may be off, so the cache folder is read again here rather than
+    # dropped: the volume most likely to fill is the one the user chose.
+    add(facts.get("cache_path") or cache_locations(env)[0], "cache")
+    add(env.getenv("TEMP"), "TEMP")
+    local = env.getenv("LOCALAPPDATA") or ""
+    add(ntpath.join(local, "ESRI", "conda", "envs") if local else "", "conda")
+    add(ntpath.join(ntpath.dirname(ntpath.dirname(exe)), "bin", "Python",
+                    "envs", "arcgispro-py3"), "conda")
+    for path, _when, cls in (facts.get("recent") or []):
+        if cls == "LOCAL":
+            add(path, "recent projects")
+    network = env.network_drives()
     volumes = []
-    for root in roots:
-        usage = env.disk(root)
+    unread = []
+    for root, roles in roots.values():
+        usage = env.disk(root, DISK_NETWORK_TIMEOUT
+                         if is_network_path(root, network) else None)
         if usage:
-            volumes.append((root, usage[0], usage[1]))
-    return decide_disk(volumes)
+            volumes.append((root, usage[0], usage[1], roles))
+        else:
+            unread.append((root, roles))
+    return decide_disk(volumes, unread)
 
 
 def probe_power_plan(env, facts):
@@ -6471,7 +8725,8 @@ def probe_portal(env, facts, opts):
 
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
-    entries, _, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
+    entries, unreadable, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4,
+                                      limit=20000)
     files = [e for e in entries if not e.isdir]
     roaming = None
     profile = (env.getenv("USERPROFILE") or "").rstrip("\\/").lower()
@@ -6481,7 +8736,10 @@ def probe_roaming(env, facts):
         if image and expand_vars(env, image).rstrip("\\/").lower() == profile:
             roaming = bool(env.reg("%s\\%s" % (root, sid), "CentralProfile"))
             break
-    return decide_roaming(roaming, sum([e.size for e in files]), len(files))
+    # The roaming Pass comes from the registry, not from the walk.
+    return note_unreadable(
+        decide_roaming(roaming, sum([e.size for e in files]), len(files)),
+        len(unreadable), grades_on_walk=False)
 
 
 def probe_symbology(env, facts):
@@ -6626,17 +8884,20 @@ def probe_geoprocessing(env, facts):
     clones, archives, listed = conda_environments(env, roots)
     extra_rows = [(root, listed[root]) for root in extra]
     history = None
+    history_bad = []
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
     if appdata and env.isdir(folder):
-        entries, _, _ = env.scan(folder, depth=1, limit=100000)
+        entries, history_bad, _ = env.scan(folder, depth=1, limit=100000)
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
     release = facts.get("pro_release") or pro_reg(env, "Version")
-    return decide_geoprocessing(
-        release, cache, gp_files, python_vars, active, clones, history,
-        cache_source, active_env_missing(env, active, roots), archives,
-        extra_rows, notes)
+    return note_unreadable(
+        decide_geoprocessing(
+            release, cache, gp_files, python_vars, active, clones, history,
+            cache_source, active_env_missing(env, active, roots), archives,
+            extra_rows, notes),
+        len(history_bad))
 
 
 def probe_odbc(env, facts, opts):
@@ -7088,6 +9349,10 @@ def registrations(env, facts, opts):
          lambda: probe_pro_running(env, facts)),
         ("DL-13", "System", "Crashes and freezes in the Windows event log", True,
          lambda: probe_events(env, facts)),
+        ("DL-15", "Storage", "OneDrive conflict copies in project folders", True,
+         lambda: probe_conflicts(env, facts)),
+        ("DL-16", "Storage", "OneDrive support for this Pro version and account",
+         True, lambda: probe_onedrive_support(env, facts)),
         ("PF-07", "Cache", "Leftover ArcGIS Pro session folders", True,
          lambda: probe_protemp(env, facts)),
 
@@ -7103,6 +9368,8 @@ def registrations(env, facts, opts):
          lambda: probe_caches(env, facts)),
         ("PF-08", "ArcGISPro", "Pro search index", False,
          lambda: probe_index(env, facts)),
+        ("PF-43", "System", "Windows Search indexing project folders", False,
+         lambda: probe_search_index(env, facts)),
         ("PF-11", "Hardware", "Graphics card used by Pro", False,
          lambda: probe_gpu_preference(env, facts)),
         ("PF-12", "Hardware", "Memory (RAM)", False,
@@ -7149,6 +9416,14 @@ def registrations(env, facts, opts):
          lambda: probe_licensing(env, facts)),
         ("PF-41", "System", "Clock synchronization", False,
          lambda: probe_clock(env, facts, opts)),
+        ("PF-56", "Storage", "Project and geodatabase path length", False,
+         lambda: probe_path_length(env, facts)),
+        ("PF-44", "Hardware", "Disk type under Pro's folders", False,
+         lambda: probe_media(env, facts)),
+        ("PF-53", "Cache", "Temporary folder location", False,
+         lambda: probe_temp(env, facts)),
+        ("PF-58", "Security", "BitLocker on Pro's drives", False,
+         lambda: probe_bitlocker(env, facts)),
     ]
 
 
@@ -7260,6 +9535,8 @@ class FixRefused(Exception):
 def fix_cache_aside(env, checks, facts):
     """Rename the ESRI local cache folder aside so Pro rebuilds it."""
     path = facts.get("cache_path")
+    if facts.get("cache_path_class") in ("NETWORK", "ONEDRIVE"):
+        return None   # a rename would move the cache across the network
     if not path or not env.isdir(path):
         return None
     entries, _, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
@@ -7795,7 +10072,18 @@ _CACHE_PATH = (
     "    if (-not $cache) { $cache = Join-Path $env:LOCALAPPDATA "
     "'ESRI\\Local Caches' }\n"
     # a trailing backslash would put the dated folder inside the cache
-    "    $cache = $cache.TrimEnd('\\')\n")
+    "    $cache = $cache.TrimEnd('\\')\n"
+    # A rename or move across a share, or out of OneDrive, is not offered:
+    # $cache becomes $null and each script below skips it.
+    "    if ($cache -like '\\\\*' -or $cache -match '\\\\OneDrive( -|\\\\|$)' "
+    "-or\n"
+    "        ($cache -match '^[A-Za-z]:' -and (New-Object IO.DriveInfo "
+    "($cache.Substring(0, 1))).DriveType -eq 'Network')) {\n"
+    "        Write-Warning \"The cache is on the network or in OneDrive "
+    "($cache), so this script leaves it alone. Set a local cache folder in "
+    "Project > Options > Display.\"\n"
+    "        $cache = $null\n"
+    "    }\n")
 
 # Pro's cache folder is whatever the Cache Path setting names, so the same
 # refusal as cache_target_problem runs here, at the time the script runs. It
@@ -7823,7 +10111,8 @@ _CACHE_GUARD = (
     "'\\.(aprx|gdb|gdbtable|atbx)$' } | Select-Object -First 1\n"
     "        if ($held) { return \"it holds $($held.FullName)\" }\n"
     "    }\n"
-    "    $why = & $cacheUnsafe $cache\n" % (CACHE_SCAN_DEPTH - 1))
+    "    $why = if ($cache) { & $cacheUnsafe $cache }\n"
+    % (CACHE_SCAN_DEPTH - 1))
 
 # Each file moves on its own, so one that is locked is reported and left
 # where it was while the rest still go, and the count is of files moved.
@@ -7884,12 +10173,14 @@ _CACHE_REFUSED = ("    if ($why) { Write-Warning \"Not touching $cache because "
 
 def _gp_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _QUOTE + _CACHE_PATH
-            + _CACHE_GUARD + _CACHE_REFUSED + _GP_FILES + "}")
+            + "    if (-not $cache) { return }\n" + _CACHE_GUARD
+            + _CACHE_REFUSED + _GP_FILES + "}")
 
 
 def _whole_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + _CACHE_GUARD + _CACHE_REFUSED + "    $null = & $aside $cache\n}")
+            + _CACHE_GUARD + _CACHE_REFUSED
+            + "    if ($cache) { $null = & $aside $cache }\n}")
 
 
 def _everything_script():
@@ -7899,7 +10190,7 @@ def _everything_script():
             + "    $failed = 0\n"
             + "    if ($why) { Write-Warning \"Not touching $cache because "
               "$why.\"; $failed++ }\n"
-              "    elseif (-not (& $aside $cache)) { $failed++ }\n"
+              "    elseif ($cache -and -not (& $aside $cache)) { $failed++ }\n"
             + "".join(["    if (-not (& $aside (%s))) { $failed++ }\n"
                        % exprs[f] for f in ("index", "addins", "history")])
             + "    if ($failed) {\n"
@@ -8256,6 +10547,9 @@ def cleanup_scripts(check):
             "    $dumps = @(Get-ChildItem -LiteralPath (Join-Path "
             "$env:LOCALAPPDATA 'ESRI\\ErrorReports') -Recurse -File -Filter "
             "'*.dmp' -ErrorAction SilentlyContinue) +\n"
+            "             @(Get-ChildItem -LiteralPath (Join-Path "
+            "$env:LOCALAPPDATA 'ESRI\\ArcGISPro') -File -Filter "
+            "'ArcGISPro_*.dmp' -ErrorAction SilentlyContinue) +\n"
             "             @(Get-ChildItem -LiteralPath (Join-Path "
             "$env:LOCALAPPDATA 'CrashDumps') -File -Filter '*ArcGIS*.dmp' "
             "-ErrorAction SilentlyContinue)\n"
@@ -8832,7 +11126,7 @@ class FakeEnv(Env):
                  events=None, listing=None, zips=None, netdrives=(),
                  dns=None, blobs=None, fileversions=None,
                  metrics=None, sessions=None, modes=None, services=None,
-                 http=None):
+                 http=None, hostname=""):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -8864,8 +11158,14 @@ class FakeEnv(Env):
         self._http = dict(http or {})
         self.service_calls = []
         self.http_calls = []
+        self._hostname = hostname
+        self.text_reads = []
+        self.search_queries = []
         self.zip_reads = []
+        self.stat_calls = []
         self.written = []
+        self.disk_timeouts = {}
+        self.asked = []
 
     def now(self):
         return self._clock
@@ -8921,7 +11221,8 @@ class FakeEnv(Env):
     def scan(self, root, depth=3, limit=5000):
         entries = []
         unreadable = []
-        key = _norm(root)
+        key = _norm(from_long_path(root))
+        prefixed = root.startswith(LONG_PATH_PREFIX)
         if key not in self._tree:
             return entries, unreadable, False
         queue = [(key, 0)]
@@ -8938,7 +11239,9 @@ class FakeEnv(Env):
                 if len(entries) >= limit:
                     return entries, unreadable, True
                 path = ntpath.join(shown, name)
-                entries.append(Entry(path, name, size,
+                # the real walk returns the prefix it was given
+                entries.append(Entry(to_long_path(path) if prefixed else path,
+                                     name, size,
                                      self._clock - age_days * 86400.0, attrs,
                                      is_dir))
                 if is_dir and level + 1 < depth:
@@ -8946,6 +11249,7 @@ class FakeEnv(Env):
         return entries, unreadable, False
 
     def read_text(self, path, limit=None):
+        self.text_reads.append(path)
         text = self._text.get(_norm(path))
         return text if text is None or limit is None else text[:limit]
 
@@ -8956,6 +11260,7 @@ class FakeEnv(Env):
     def stat_file(self, path):
         parent = _norm(ntpath.dirname(path.replace("/", "\\")))
         leaf = ntpath.basename(path.replace("/", "\\")).lower()
+        self.stat_calls.append(path)
         for name, _size, age_days, attrs, is_dir in self._tree.get(
                 parent, ("", []))[1]:
             if name.lower() == leaf and not is_dir:
@@ -8968,6 +11273,9 @@ class FakeEnv(Env):
             return None
         data = text.encode("utf-8")
         return data[:max_bytes].decode("utf-8", "replace"), len(data) > max_bytes
+
+    def hostname(self):
+        return self._hostname
 
     def rename(self, src, dst):
         key = _norm(src)
@@ -9001,7 +11309,8 @@ class FakeEnv(Env):
     def memory(self):
         return self._mem
 
-    def disk(self, root):
+    def disk(self, root, timeout=None):
+        self.disk_timeouts[_norm(root)] = timeout
         return self._disks.get(_norm(root))
 
     def power_plan(self):
@@ -9055,6 +11364,24 @@ class FakeEnv(Env):
 
     def smb_client(self):
         return self._answer("smb")
+
+    def offline_files(self):
+        return self._answer("offline_files")
+
+    def physical_disks(self, letters):
+        self.asked.append(("physical_disks", list(letters)))
+        return self._answer("physical_disks")
+
+    def bitlocker(self, letters):
+        self.asked.append(("bitlocker", list(letters)))
+        return self._answer("bitlocker")
+
+    def index_task_state(self):
+        return self._answer("index_task")
+
+    def search_index_counts(self, roots):
+        self.search_queries.append(list(roots))
+        return self._answer("search_index")
 
     def events(self, log, query, count):
         return self._events.get(log, (None, "no such log on the stand-in "
@@ -9343,6 +11670,7 @@ def _healthy_machine():
              W32TIME_KEY: {"Start": 2},
              W32TIME_KEY + r"\Parameters": {"Type": "NTP",
                                             "NtpServer": "time.windows.com,0x9"},
+             SEARCH_KEY: {"Start": 4},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
              ENVIRONMENT_KEYS[1][1]: {"Path": r"C:\Windows\system32"},
@@ -9385,7 +11713,10 @@ def _healthy_machine():
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
         power=(HIGH_PERFORMANCE_PLAN, "High performance"),
-        ps={"defender": ({"DisableRealtimeMonitoring": False,
+        ps={"index_task": ({"tasks": [{"state": 3, "result": 0,
+                                       "last_run": "2026-09-02 08:00"}],
+                            "working_set": []}, None),
+            "defender": ({"DisableRealtimeMonitoring": False,
                           "HideExclusionsFromLocalAdmins": False,
                           "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
                                             r"C:\Users\*\AppData\Local\ESRI",
@@ -9396,7 +11727,9 @@ def _healthy_machine():
             "smb": ({"EnableMultiChannel": True,
                      "RequireSecuritySignature": False,
                      "DirectoryCacheLifetime": 10,
-                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None)},
+                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None),
+            "physical_disks": ({"C:": [(4, 17)]}, None),
+            "bitlocker": ({"C:": (2, None)}, None)},
         events=QUIET_LOGS,
         fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "3.4.0.55405"},
@@ -9421,6 +11754,7 @@ def _sick_machine():
                  "LOCALAPPDATA": home + r"\AppData\Local",
                  "TEMP": temp, "SystemDrive": "C:", "SystemRoot": r"C:\Windows",
                  "ProgramFiles": r"C:\Program Files",
+                 "COMPUTERNAME": "WS01",
                  "OneDrive": home + r"\OneDrive - Example"},
         reg={r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders":
                  {"Personal": docs},
@@ -9431,7 +11765,8 @@ def _sick_machine():
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro"},
              # an ArcMap-era variable, and Pro pointed at a clone made under
              # 3.2: the two named causes of a cache rebuilt at every start
-             r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27\ArcGIS10.8\Lib"},
+             r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27\ArcGIS10.8\Lib",
+                                  "ARCTMPDIR": r"\\files\scratch"},
              PRO_USER_KEY: {"PythonCondaEnv": conda + r"\arcgispro-py3-clone"},
              # a compatibility setting nobody remembers, and a database
              # installer's PROJ_LIB left set for the whole computer
@@ -9451,6 +11786,7 @@ def _sick_machine():
                                            "LICENSE_SERVER": "@lic01"},
              W32TIME_KEY: {"Start": 4},
              W32TIME_KEY + r"\Parameters": {"Type": "NTP"},
+             SEARCH_KEY: {"Start": 2},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"}},
@@ -9468,6 +11804,10 @@ def _sick_machine():
               projects: [("Addresses.aprx", 240000, 1, 0, False),
                          ("Addresses.gdb", 0,
                           1, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, True)],
+              # the copy OneDrive made when a second PC wrote the same table
+              projects + r"\Addresses.gdb":
+                  [("a00000001.gdbtable", 90000, 1, 0, False),
+                   ("a00000001-WS01.gdbtable", 90000, 1, 0, False)],
               cache: [("g%d.5D0326377D0E08B5.cache" % n, 4096, 700, 0, False)
                       for n in range(14)],
               index: [("ResourceIndex", 0, 0, 0, True),
@@ -9504,18 +11844,27 @@ def _sick_machine():
               r"C:\Program Files\ArcGIS\Pro\bin":
                   [("ArcGISPro.exe", 900000, 30, 0, False)]},
         text={home + r"\user.config": USER_CONFIG_XML % ("True", "3", "FULL",
-                                                         "True")},
+                                                         "True"),
+              index + r"\Config\IndexingConfig.cfg":
+                  "<IndexingConfiguration><MemoryLimit>500</MemoryLimit>"
+                  "<Paths><PathInfo><Path>UNC</Path></PathInfo><PathInfo><Path>"
+                  r"\\files\gis</Path></PathInfo></Paths>"
+                  "</IndexingConfiguration>"},
         procs=["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
         fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "3.4.0.55405"},
         mem=(8.0, 1.0),
+        services={SEARCH_SERVICE: SERVICE_RUNNING, "W32Time": SERVICE_STOPPED},
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
-        services={"W32Time": SERVICE_STOPPED},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
-        ps={"defender": ({"DisableRealtimeMonitoring": False,
+        ps={"search_index": ({projects: SEARCH_ROW_CAP + 1}, None),
+            "index_task": ({"tasks": [{"state": 3, "result": 0x8004131F,
+                                       "last_run": "2026-09-02 08:00"}],
+                            "working_set": [900 * 1024 ** 2]}, None),
+            "defender": ({"DisableRealtimeMonitoring": False,
                           "ExclusionPath": [r"%APPDATA%\ESRI",
                                             r"%ProgramFiles%\ArcGIS\Pro"],
                           "ExclusionProcess": []}, None),
@@ -9526,7 +11875,9 @@ def _sick_machine():
             "smb": ({"EnableMultiChannel": False,
                      "RequireSecuritySignature": True,
                      "DirectoryCacheLifetime": 10,
-                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None)},
+                     "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None),
+            "physical_disks": ({"C:": [(3, 11)]}, None),
+            "bitlocker": ({"C:": (1, None)}, None)},
         events={"Application": (event_xml(
                     ("Application Hang", 1002, "2026-09-02T14:31:07",
                      ["ArcGISPro.exe", "3.4.0.55405"], 2),
@@ -9883,6 +12234,123 @@ def _self_test_body():
           "forward slashes are normalised, because a shell folder value can "
           "carry either separator")
 
+    check(not is_onedrive_path(r"C:\Users\ed\OneDrive2\a.aprx",
+                               [r"C:\Users\ed\OneDrive"]),
+          "a root does not match a sibling folder that merely starts with its "
+          "name: the bare prefix put OneDrive2 inside OneDrive  <-- pinned "
+          "defect")
+    check(not is_onedrive_path(r"C:\Users\ed\Contoso Archive\a.aprx",
+                               [r"C:\Users\ed\Contoso"]),
+          "the same boundary holds for a library folder  <-- pinned defect")
+    check(is_onedrive_path(r"C:\Users\ed\Contoso", [r"C:\Users\ed\Contoso"])
+          and is_onedrive_path(r"c:\users\ED\contoso\x\a.aprx",
+                               [r"C:\Users\ed\Contoso" + "\\"]),
+          "the root itself matches, case is ignored and a trailing "
+          "backslash on the root is stripped")
+    check(not is_onedrive_path(r"C:\GIS\a.aprx", ["C:\\", "C:", "", "\\"])
+          and clean_root("C:\\") == "" and clean_root(None) == ""
+          and clean_root(7) == "" and clean_root(r"C:/a/b/") == r"C:\a\b",
+          "a drive-only root is ignored, because it would class the whole "
+          "drive as synced, and a value that is not a path is dropped  "
+          "<-- pinned defect")
+    check(is_onedrive_path(r"C:\GIS\a.aprx", (), 0x400000)
+          and is_onedrive_path(r"C:\GIS\a.aprx", (), 0x40000)
+          and path_class(r"C:\GIS\a.aprx", (), (), 0x400000) == "ONEDRIVE",
+          "a path with a recall bit is synced, whatever its folder is "
+          "called, because the folder name is localised")
+    check(not is_onedrive_path(r"C:\GIS\a.aprx", (), 0x80000)
+          and not is_onedrive_path(r"C:\GIS\a.aprx", (), 0x100000)
+          and path_class(r"C:\GIS\a.aprx", (), (), 0x80000 | 0x20) == "LOCAL",
+          "the pinned and unpinned bits alone leave a path LOCAL, because "
+          "attrib +p sets them on a plain local folder  <-- pinned defect")
+    check(cloud_placeholder_only(r"C:\GIS\a.aprx", [r"D:\x"], 0x400000)
+          and not cloud_placeholder_only(r"D:\x\a.aprx", [r"D:\x"], 0x400000)
+          and not cloud_placeholder_only(r"C:\GIS\a.aprx", [], 0),
+          "the placeholder label applies only when no root already matched")
+
+    od_key = r"HKCU\Software\Microsoft\OneDrive\Accounts"
+    sync_key = r"HKCU\Software\SyncEngines\Providers\OneDrive"
+    shell_key = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
+                 r"\User Shell Folders")
+    library = r"C:\Users\editor\Contoso\GIS Site - Documents"
+    check(onedrive_roots(FakeEnv()) == [],
+          "no OneDrive variable and no registry key gives no roots, without "
+          "an error")
+    check(onedrive_roots(FakeEnv(
+              envvars={"OneDrive": r"C:\Users\editor\OneDrive\\",
+                       "OneDriveCommercial": r"C:\Users\editor\OneDrive",
+                       "OneDriveConsumer": ""}))
+          == [r"C:\Users\editor\OneDrive"],
+          "the variables still give roots, cleaned and without duplicates")
+    mount_env = FakeEnv(
+        subkeys={sync_key: ["abc123"]},
+        reg={sync_key + r"\abc123": {"MountPoint": library}})
+    check(onedrive_roots(mount_env) == [library],
+          "a SyncEngines MountPoint is a root")
+    check(onedrive_roots(FakeEnv(
+              subkeys={od_key: ["Business1", "Personal", "Business2"]},
+              reg={od_key + r"\Business1": {"UserFolder": library},
+                   od_key + r"\Personal": {"UserFolder": r"C:\P"},
+                   od_key + r"\Business2": {"UserFolder": 5}}))
+          == [library],
+          "a Business account UserFolder is a root, a Personal account is "
+          "left to its variable and a non-string value is ignored")
+    scope_env = FakeEnv(
+        envvars={"USERPROFILE": r"C:\Users\editor"},
+        subkeys={od_key: ["Business1"]},
+        reg={od_key + r"\Business1\ScopeIdToMountPointPathCache": {
+                 "a1": r"%USERPROFILE%\Contoso\Team Site - Dokumente",
+                 "a2": "", "a3": b"\x00", "a4": "C:\\", "a5": "   ",
+                 "a6": r"%USERPROFILE%\Contoso\Team Site - Dokumente"}})
+    check(onedrive_roots(scope_env)
+          == [r"C:\Users\editor\Contoso\Team Site - Dokumente"],
+          "scope cache values are expanded, deduplicated, and the empty, "
+          "binary, drive-only and blank ones are ignored")
+    check(onedrive_roots(FakeEnv(
+              subkeys={od_key: ["Business1"]},
+              reg={od_key + r"\Business1": {"UserFolder": library}},
+              envvars={"OneDriveCommercial": library.lower()}))
+          == [library.lower()],
+          "a root already known from a variable is not added twice, whatever "
+          "its case")
+    docs = library + r"\Documents"
+    projects = docs + r"\ArcGIS\Projects"
+
+    def storage_env(extra_reg, attrs=0, subkeys=None):
+        reg = {shell_key: {"Personal": docs}}
+        reg.update(extra_reg)
+        return FakeEnv(
+            reg=reg, subkeys=subkeys,
+            tree={projects: [("Roads", 0, 1, 0, True)],
+                  projects + r"\Roads": [("Roads.aprx", 240000, 1, attrs,
+                                          False)]})
+    synced = probe_storage(
+        storage_env({sync_key + r"\abc123": {"MountPoint": library}},
+                    subkeys={sync_key: ["abc123"]}), {})
+    check(synced["status"] == "Fail"
+          and any(line.startswith("ONEDRIVE") for line in synced["observed"])
+          and not any("placeholder" in line for line in synced["observed"]),
+          "a project under a synced SharePoint library is stored in OneDrive "
+          "by the registry root, so DL-05 fails instead of passing  "
+          "<-- pinned defect")
+    unsynced = probe_storage(storage_env({}), {})
+    check(unsynced["status"] == "Info"
+          and any(line.startswith("LOCAL") for line in unsynced["observed"]),
+          "the same project with no registry root and no placeholder bit "
+          "is LOCAL, so the library is the only reason for the Fail; a "
+          "folder-scan-only result is Info, not Pass")
+    placeholder = probe_storage(storage_env({}, attrs=0x400000), {})
+    check(placeholder["status"] == "Fail"
+          and any("[cloud-synced (placeholder)]" in line
+                  for line in placeholder["observed"]),
+          "a LOCAL-looking project with a recall bit is ONEDRIVE and the "
+          "line says it is cloud-synced by placeholder, not by OneDrive")
+    pinned_only = probe_storage(storage_env({}, attrs=0x80000), {})
+    check(pinned_only["status"] == "Info"
+          and any(line.startswith("LOCAL")
+                  for line in pinned_only["observed"]),
+          "a project with only the pinned bit stays LOCAL")
+
     check(format_bytes(0) == "0 B", "zero bytes prints as bytes")
     check(format_bytes(2048) == "2.00 KB", "kilobytes")
     check(format_bytes(5 * 1024 ** 2) == "5.00 MB", "megabytes")
@@ -10014,6 +12482,460 @@ def _self_test_body():
           "window is thirty days, and the forty-day log sitting beside them "
           "is not counted because it is not a cache file  <-- pinned defect")
 
+    # ---------- PF-06: the default cache Pro no longer uses, and PF-13: every
+    # volume Pro writes to
+    local = r"C:\Users\editor\AppData\Local"
+    default_cache = local + r"\ESRI\Local Caches"
+    set_cache = r"HKCU\Software\ESRI\ArcGISPro\Settings"
+
+    class Recording(FakeEnv):
+        def __init__(self, *args, **kwargs):
+            FakeEnv.__init__(self, *args, **kwargs)
+            self.scanned = []
+
+        def scan(self, root, depth=3, limit=5000):
+            self.scanned.append(_norm(root))
+            return FakeEnv.scan(self, root, depth, limit)
+
+    def cache_env(path, configured, old_default=500, **extra):
+        tree = {default_cache: [("g0.AAAA.cache", 1024 ** 2, old_default, 0,
+                                 False)]}
+        tree.update(configured)
+        values = {"Cache Path": path} if path else {}
+        return Recording(envvars=dict({"LOCALAPPDATA": local,
+                                       "CACHEDRIVE": "D:"}, **extra),
+                         reg={set_cache: values}, tree=tree)
+
+    fresh = [("g0.BBBB.cache", 1024, 2, 0, False)]
+    facts = {}
+    unused = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                    {r"D:\ArcGISProCache": fresh}), facts)
+    check(unused["status"] == "Info"
+          and "no longer used" in unused["result"]
+          and "delete that folder yourself" in unused["fix"]
+          and "Clear Cache" not in unused["fix"],
+          "a default cache holding data, older than the cache Pro is set to "
+          "use, is Info that says it is no longer used and that you can "
+          "delete it yourself, and does not offer Clear Cache, which clears "
+          "only the current path  <-- pinned defect")
+    check(facts["cache_path"] == r"D:\ArcGISProCache"
+          and facts["default_cache"]["files"] == 1
+          and facts["default_cache"]["limited"] is False
+          and not unused.get("autofixable"),
+          "the default cache is recorded under its own fact, the configured "
+          "path stays what AP-01 acts on, and the Info offers no fix")
+    check("Default cache %s: 1.00 MB in 1 files" % default_cache
+          in _join(unused["observed"]),
+          "and its path and size are in the evidence")
+    renamed = cache_env(r"D:\ArcGISProCache", {r"D:\ArcGISProCache": fresh})
+    fix_cache_aside(renamed, [], facts)
+    check([w[1] for w in renamed.written] == [r"D:\ArcGISProCache"],
+          "AP-01 renames the configured cache and never the old default")
+
+    same = cache_env(default_cache.replace("\\", "/") + "/",
+                     {default_cache: fresh})
+    same_record = probe_caches(same, {})
+    check(same.scanned == [_norm(default_cache)]
+          and same_record["status"] == "Pass",
+          "a Cache Path equal to the default, written with forward slashes "
+          "and a trailing separator, is the same folder: scanned once, and "
+          "no old-default finding  <-- pinned defect")
+    unset = cache_env(None, {default_cache: fresh})
+    check(probe_caches(unset, {})["status"] == "Pass"
+          and unset.scanned == [_norm(default_cache)],
+          "with no Cache Path the default is the cache and is scanned once")
+
+    expanded = {}
+    probe_caches(cache_env(r"%CACHEDRIVE%\ArcGISProCache",
+                           {r"D:\ArcGISProCache": fresh}), expanded)
+    check(expanded["cache_path"] == r"D:\ArcGISProCache",
+          "a %VAR% in Cache Path is expanded before it is read, because "
+          "Pro lets the user type one  <-- pinned defect")
+
+    newer = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                   {r"D:\ArcGISProCache": fresh},
+                                   old_default=1), {})
+    check(newer["status"] == "Pass",
+          "a default cache newer than the configured one is not called "
+          "unused")
+    stale = [("g%d.cache" % n, 4096, 700, 0, False) for n in range(14)]
+    warned = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                    {r"D:\ArcGISProCache": stale}), {})
+    check(warned["status"] == "Warn"
+          and "Default cache" in _join(warned["observed"]),
+          "a Warn on the configured cache stays a Warn and carries the "
+          "default-cache line")
+    absent = probe_caches(cache_env(r"D:\ArcGISProCache", {}), {})
+    check(absent["status"] == "Info"
+          and "no longer used" not in absent["result"]
+          and "Default cache" in _join(absent["observed"]),
+          "with the configured cache absent the sizes are recorded and the "
+          "default is not called unused")
+    empty_cfg = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                       {r"D:\ArcGISProCache": []}), {})
+    check(empty_cfg["status"] == "Pass",
+          "an empty configured cache has no newest file to compare, so the "
+          "default is not called unused")
+    huge = cache_env(r"D:\ArcGISProCache", {r"D:\ArcGISProCache": fresh})
+    huge._tree[_norm(default_cache)] = (default_cache, [
+        ("g%d.cache" % n, 1024, 500, 0, False) for n in range(30000)])
+    huge_record = probe_caches(huge, {})
+    check(huge_record["status"] == "Pass"
+          and "at least" in _join(huge_record["observed"]),
+          "a default cache scan that hit its limit labels its size at "
+          "least, and cannot say which file is newest, so it is never "
+          "called unused")
+
+    def disk_env(cache, disks, installdir=r"C:\Program Files\ArcGIS\Pro",
+                 **kwargs):
+        return Recording(
+            envvars=dict({"SystemDrive": "C:", "LOCALAPPDATA": local,
+                          "TEMP": local + r"\Temp", "CD": "D:"}, **kwargs),
+            reg={set_cache: {"Cache Path": cache} if cache else {},
+                 PRO_REG_KEY: {"InstallDir": installdir}},
+            disks=disks)
+
+    gib = 1024 ** 3
+    two = {"c:\\": (500 * gib, 195 * gib), "d:\\": (100 * gib, 25 * gib)}
+    cache_low = probe_disk(disk_env(r"D:\ArcGISProCache", two), {})
+    check(cache_low["status"] == "Warn"
+          and "D: (cache) has 25.0 GB free" in cache_low["result"]
+          and "C:" not in cache_low["result"],
+          "25 GB free on the cache volume warns and names it, while C: has "
+          "195 GB: a probe that reads only the system drive never sees it  "
+          "<-- pinned defect")
+    check("C:\\ (system, install, TEMP, conda) 195.00 GB free"
+          in _join(cache_low["observed"])
+          and len(cache_low["observed"]) == 2,
+          "and the roles that share C: are one line, the system drive, the "
+          "install, TEMP and the conda environments")
+    check(probe_disk(disk_env(r"D:\ArcGISProCache",
+                              {"c:\\": (500 * gib, 195 * gib),
+                               "d:\\": (100 * gib, 32 * gib)}),
+                     {})["status"] == "Pass",
+          "exactly 32 GB free on the cache volume passes")
+    check("D:\\ (cache)" in _join(probe_disk(
+        disk_env("%CD%\\ArcGISProCache\\", two), {})["observed"]),
+          "a %VAR% and a trailing separator in Cache Path still name the "
+          "volume")
+    check("D:\\ (cache)" in _join(probe_disk(
+        disk_env(r"D:\ArcGISProCache", two), {"cache_path": ""})["observed"]),
+          "with PF-06 off the cache path is read again, not dropped  "
+          "<-- pinned defect")
+    elsewhere = probe_disk(
+        disk_env(None, {"c:\\": (500 * gib, 195 * gib),
+                        "e:\\": (500 * gib, 300 * gib)},
+                 installdir="E:\\Pro"), {})
+    check("E:\\ (install" in _join(elsewhere["observed"]),
+          "the install volume comes from the registry install folder when "
+          "PF-11 has not recorded the executable")
+    blind = probe_disk(disk_env(r"D:\ArcGISProCache",
+                                {"c:\\": (500 * gib, 195 * gib)}), {})
+    check(blind["status"] == "Info" and blind["measured"] is False
+          and "D:\\ (cache)" in blind["result"],
+          "a cache volume that could not be read is named and the check is "
+          "not measured, never a pass  <-- pinned defect")
+    share = disk_env(r"\\files\gis\cache", {"c:\\": (500 * gib, 195 * gib),
+                                            "\\\\files\\gis\\":
+                                            (500 * gib, 10 * gib)})
+    share_record = probe_disk(share, {})
+    check(share_record["status"] == "Warn"
+          and "\\\\files\\gis (cache)" in share_record["result"]
+          and share.disk_timeouts[_norm("\\\\files\\gis\\")]
+          == DISK_NETWORK_TIMEOUT
+          and share.disk_timeouts[_norm("c:\\")] is None,
+          "a share cache is read with a timeout and a local volume is not")
+    mapped = disk_env(r"Z:\cache", {"c:\\": (500 * gib, 195 * gib)})
+    mapped._netdrives = ["Z:"]
+    probe_disk(mapped, {})
+    check(mapped.disk_timeouts[_norm("z:\\")] == DISK_NETWORK_TIMEOUT,
+          "and so is a mapped drive")
+    check(probe_disk(disk_env(r"D:\ArcGISProCache", two),
+                     {"recent": [(r"E:\Work\a.aprx", 0, "LOCAL"),
+                                 (r"F:\Work\b.aprx", 0, "NETWORK")]})
+          ["observed"][-1].startswith("E:\\ (recent projects)  not measured"),
+          "a local recent project adds its volume and a share one does not")
+
+    off_cim = {"Enabled": False, "Active": False}
+    check(decide_offline_files(None, off_cim)["status"] == "Pass",
+          "no policy, and Windows reports the cache neither enabled nor "
+          "active: Pass, where it used to be an unknown Info  "
+          "<-- pinned defect")
+    check(decide_offline_files(None, {"Enabled": True,
+                                      "Active": True})["status"] == "Warn",
+          "the cache running warns without any policy")
+    check(decide_offline_files(0, {"Enabled": False,
+                                   "Active": True})["status"] == "Warn",
+          "and running warns whatever the policy says, because a restart "
+          "may not have applied it yet")
+    restart = decide_offline_files(None, {"Enabled": True, "Active": False})
+    check(restart["status"] == "Info" and "restart" in restart["result"]
+          and restart.get("measured") is not False,
+          "enabled but not yet running is Info that says a restart is "
+          "needed, and it is a measured answer")
+    check(decide_offline_files(1, off_cim)["status"] == "Warn",
+          "a policy that turns it on warns even when Windows says it is off")
+    unread = decide_offline_files(None, None, "access is denied")
+    check(unread["status"] == "Info" and unread["measured"] is False
+          and "access is denied" in _join(unread["observed"]),
+          "an unreadable cache state with no policy is not measured, and the "
+          "reason is shown")
+    check(decide_offline_files(None, None)["measured"] is False
+          and decide_offline_files(None, {"Enabled": None,
+                                          "Active": None})["measured"]
+          is False,
+          "a null instance, or one with no answer in it, is not measured: "
+          "it is never read as Enabled = False  <-- pinned defect")
+    check(decide_offline_files(0, None, "denied")["status"] == "Pass",
+          "a policy that says off still passes when the state is unreadable")
+    check(probe_offline_files(
+        FakeEnv(ps={"offline_files": (off_cim, None)}), {})["status"]
+          == "Pass"
+          and probe_offline_files(
+              FakeEnv(ps={"offline_files": (None, None)}),
+              {})["measured"] is False,
+          "the probe passes the instance on, and a null one is unmeasured")
+
+    helper_tree = local + r"\ESRI\ArcGISPro"
+
+    def crash_env(files, sub=None):
+        tree = {helper_tree: files}
+        if sub:
+            tree[helper_tree + "\\Sub"] = sub
+        return FakeEnv(envvars={"LOCALAPPDATA": local}, tree=tree)
+
+    sharing = [("ArcGISSharingServer_13.5.0.57366_%d.dmp" % n, 1024 ** 2, 3,
+                0, False) for n in range(8)]
+    quiet = probe_crash(crash_env(sharing), {})
+    check(quiet["status"] == "Info"
+          and "No crash files found" in quiet["result"]
+          and "ArcGISSharingServer: 8 dumps (8.00 MB), newest"
+          in _join(quiet["observed"])
+          and "helper dumps are not counted as Pro crashes"
+          in _join(quiet["observed"]),
+          "eight recent helper dumps are one line and no Warn, and the "
+          "empty-primary text and the Windows Error Reporting lines stay  "
+          "<-- pinned defect")
+    check("Windows Error Reporting" in _join(quiet["observed"]),
+          "the Windows Error Reporting lines are kept beside the helper line")
+    own = probe_crash(crash_env(sharing + [("ArcGISPro_1.dmp", 2048, 2, 0,
+                                            False)]), {})
+    check(own["status"] == "Warn" and "Found 1 crash file(s)" in own["result"]
+          and "ArcGISSharingServer: 8 dumps" in _join(own["observed"]),
+          "ArcGISPro_1.dmp is Pro's own and warns, and the helper line "
+          "still follows the dump list without being counted")
+    bare = probe_crash(crash_env([("ArcGISPro.dmp", 2048, 2, 0, False),
+                                  ("ARCGISPRO_2.DMP", 2048, 2, 0, False)]), {})
+    check("Found 2 crash file(s)" in bare["result"],
+          "a dump named for Pro alone counts, whatever its case")
+    check("helper dumps" not in _join(probe_crash(crash_env([]), {})
+                                      ["observed"]),
+          "no files in the folder is no helper line")
+    sloppy = probe_crash(crash_env(
+        [("ArcGISSharingServer_1.dmpold", 10, 3, 0, False),
+         ("Other.dmp", 10, 3, 0, False), ("a_b_c.dmp", 10, 3, 0, False),
+         ("a_d.dmp", 30, 9, 0, False), ("notes.txt", 10, 3, 0, False),
+         ("Sub", 0, 3, 0, True)],
+        sub=[("ArcGISPro_9.dmp", 10, 1, 0, False)]), {})
+    lines = [l for l in sloppy["observed"] if "dump" in l and ": " in l
+             and "Windows" not in l and "LocalDumps" not in l]
+    check(sloppy["status"] == "Info"
+          and not [l for l in lines if "Sharing" in l]
+          and any(l.startswith("Other: 1 dump (10 B)") for l in lines)
+          and any(l.startswith("a: 2 dumps (40 B), newest") for l in lines),
+          ".dmpold is ignored, a subfolder is not read, and the prefix is "
+          "the text before the first underscore, or the whole stem")
+    check(decide_crash(["a dump"], 0, [], True,
+                       helpers=[("X", 1, 0, 5)])["observed"][-1].startswith(
+                           "X: 1 dump (5 B), newest 1970-01-01"),
+          "helper lines follow the dump list when there are Pro dumps")
+
+    # P11: a walk that skipped entries says so instead of showing a total.
+    local_root = r"C:\Users\editor\AppData\Local"
+    cache_dirs = [("a", 0, 0, 0, True), ("b", 0, 0, 0, True)]
+    blind_cache = probe_caches(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={cache_root: cache_dirs, cache_root + "\\a": [],
+                      cache_root + "\\b": []},
+                unreadable=[cache_root + "\\a", cache_root + "\\b"]), {})
+    check("2 entries were skipped" in blind_cache["result"]
+          and "2 entries were skipped" in _join(blind_cache["observed"]),
+          "a cache walk that could not open two folders says so in both the "
+          "result and the evidence  <-- pinned defect")
+    check(blind_cache["status"] == "Info",
+          "and its size is a lower bound, so a normal-size Pass becomes Info "
+          "instead of a verdict on a folder that was not fully measured  "
+          "<-- pinned defect")
+    stale_blind = probe_caches(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree=dict([(cache_root, [("s%d.cache" % n, 1024, 700, 0, False)
+                                         for n in range(14)] + cache_dirs),
+                           (cache_root + "\\a", []), (cache_root + "\\b", [])]),
+                unreadable=[cache_root + "\\a"]), {})
+    check(stale_blind["status"] == "Warn"
+          and "1 entries were skipped" in stale_blind["result"],
+          "a Warn found in what could be read stays a Warn, and still says "
+          "that part of the folder was not read")
+    check(probe_caches(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={cache_root: [("new.cache", 1024, 1, 0, False)]}),
+        {})["status"] == "Pass",
+          "a fully read, normal-size cache is still a Pass")
+    plain = {"result": "r", "observed": "line", "status": "Pass"}
+    check(note_unreadable(plain, 0) is plain and plain["result"] == "r",
+          "no unreadable entries leaves the record untouched")
+    check(note_unreadable({"result": "r", "observed": "line"}, 3)["observed"]
+          == ["line", "3 entries were skipped because they could not be opened, "
+                      "so the sizes and counts are a lower bound."],
+          "a text observed line is kept and the note is added after it")
+    check(note_unreadable({"result": "r"}, 1)["observed"][-1].startswith(
+        "1 entries"), "a record with no observed lines still gets the note")
+    temp_root = r"C:\Users\editor\AppData\Local\Temp"
+    scratch = temp_root + "\\ArcGISProTemp1"
+    blind_temp = probe_protemp(
+        FakeEnv(envvars={"TEMP": temp_root},
+                tree={temp_root: [("ArcGISProTemp1", 0, 0, 0, True)],
+                      scratch: [("sub", 0, 0, 0, True)], scratch + "\\sub": []},
+                unreadable=[scratch + "\\sub"]), {})
+    check("1 entries were skipped" in blind_temp["result"],
+          "a leftover session folder with an unreadable part says so, because "
+          "a project file inside it could be the unsaved work  "
+          "<-- pinned defect")
+    index_root = local_root + "\\ESRI\\Index"
+    blind_index = probe_index(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={index_root + "\\ResourceIndex": [("x", 0, 0, 0, True)],
+                      index_root + "\\ResourceIndex\\x": [],
+                      index_root + "\\Connections": [("y", 0, 0, 0, True)],
+                      index_root + "\\Connections\\y": []},
+                unreadable=[index_root + "\\ResourceIndex\\x",
+                            index_root + "\\Connections\\y"]), {})
+    check("2 entries were skipped" in blind_index["result"],
+          "the index sizes count unreadable entries from both folders it "
+          "walks")
+    roaming_root = r"C:\Users\editor\AppData\Roaming\ESRI"
+    blind_roaming = probe_roaming(
+        FakeEnv(envvars={"APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                tree={roaming_root: [("x", 0, 0, 0, True)], roaming_root
+                      + "\\x": []}, unreadable=[roaming_root + "\\x"]), {})
+    check("1 entries were skipped" in blind_roaming["result"],
+          "the roaming folder size says when part of it was not read")
+    history_dir = (r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro"
+                   r"\ArcToolbox\History")
+    blind_history = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check("1 entries were skipped" in blind_history["result"],
+          "the geoprocessing history count says when its folder was not read")
+
+    # The note goes through add_check in a real run, and the probe tests above
+    # never did: a note that says "could not be read" turned every one of
+    # these into a Skipped check, because make_check refuses that phrase.
+    def recorded(record):
+        return add_check([], **record)
+
+    check(not says_unmeasured(note_unreadable({"observed": "x"}, 1)
+                              ["observed"][-1]),
+          "the note about skipped entries is not worded as an unmeasured "
+          "check, so it cannot trip the gate  <-- pinned defect")
+    check(recorded(stale_blind)["status"] == "Warn"
+          and recorded(stale_blind)["id"] == "PF-06",
+          "a stale-cache Warn on a partly read folder survives add_check "
+          "instead of becoming Skipped  <-- pinned defect")
+    work_temp = probe_protemp(
+        FakeEnv(envvars={"TEMP": temp_root},
+                tree={temp_root: [("ArcGISProTemp1", 0, 0, 0, True)],
+                      scratch: [("a.aprx", 10, 0, 0, False),
+                                ("sub", 0, 0, 0, True)],
+                      scratch + "\\sub": []},
+                unreadable=[scratch + "\\sub"]), {})
+    check(recorded(work_temp)["status"] == "Warn"
+          and recorded(work_temp)["dataloss"] is True
+          and "1 entries were skipped" in recorded(work_temp)["result"],
+          "a leftover project file plus one unreadable subfolder stays a "
+          "data-loss Warn, because the recovery lead must not vanish when a "
+          "walk was partial  <-- pinned defect")
+    net_index = probe_index(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root},
+                tree={index_root + "\\ResourceIndex": [("x", 0, 0, 0, True)],
+                      index_root + "\\ResourceIndex\\x": [],
+                      index_root + "\\Connections":
+                          [("c%d.sde" % n, 800, 30, 0, False)
+                           for n in range(INDEX_MANY_CONNECTIONS)]},
+                unreadable=[index_root + "\\ResourceIndex\\x"]),
+        {"settings": {"IndexNetworkConnections": "True"}})
+    check(recorded(net_index)["status"] == "Warn"
+          and recorded(blind_index)["status"] == "Info",
+          "the search index Warn survives add_check, and an Info stays Info")
+    profile_list = (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                    r"\ProfileList")
+    home_dir = r"C:\Users\editor"
+    for central, want in ((None, "Pass"), (1, "Warn")):
+        roamed = probe_roaming(
+            FakeEnv(envvars={"APPDATA": r"C:\Users\editor\AppData\Roaming",
+                             "USERPROFILE": home_dir},
+                    reg={profile_list + "\\S-1": dict(
+                        [("ProfileImagePath", home_dir)]
+                        + ([("CentralProfile", central)] if central else []))},
+                    subkeys={profile_list: ["S-1"]},
+                    tree={roaming_root: [("x", 0, 0, 0, True)],
+                          roaming_root + "\\x": []},
+                    unreadable=[roaming_root + "\\x"]), {})
+        check(recorded(roamed)["status"] == want
+              and "1 entries were skipped" in roamed["result"],
+              "the roaming %s survives add_check and keeps its status when "
+              "a subfolder was skipped, because the registry decides it, not "
+              "the size  <-- pinned defect" % want)
+    gp_probe = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                reg={PRO_REG_KEY: {"Version": "3.4"}},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check(recorded(gp_probe)["status"] == "Info",
+          "a geoprocessing Pass whose history count came from a skipped "
+          "folder is Info, not a clean result  <-- pinned defect")
+    gp_warn = probe_geoprocessing(
+        FakeEnv(envvars={"LOCALAPPDATA": local_root,
+                         "APPDATA": r"C:\Users\editor\AppData\Roaming"},
+                reg={PRO_REG_KEY: {"Version": "3.4"},
+                     r"HKCU\Environment": {"PYTHONHOME": r"C:\py"}},
+                tree={history_dir: [("h.xml", 10, 1, 0, False)]},
+                unreadable=[history_dir]), {})
+    check(recorded(gp_warn)["status"] == "Warn"
+          and recorded(gp_warn)["id"] == "PF-30",
+          "a geoprocessing Warn found elsewhere survives add_check when the "
+          "history folder was skipped  <-- pinned defect")
+    check(note_unreadable({"result": "r", "status": "Pass"}, 2)["status"]
+          == "Info"
+          and note_unreadable({"result": "r", "status": "Warn"}, 2)["status"]
+          == "Warn"
+          and note_unreadable({"result": "r", "status": "Pass"}, 2,
+                              grades_on_walk=False)["status"] == "Pass",
+          "a Pass on a skipped walk becomes Info, a Warn stays, and a Pass "
+          "that does not rest on the walk is kept")
+
+    # P11: the extended-length path form, as strings, so it runs anywhere.
+    check(to_long_path(r"C:\Users\editor\x") == "\\\\?\\C:\\Users\\editor\\x",
+          "a drive path gets the extended-length prefix  <-- pinned defect")
+    check(to_long_path("C:/Users/editor/x") == "\\\\?\\C:\\Users\\editor\\x",
+          "forward slashes are made backslashes first, because nothing "
+          "behind the prefix is normalised")
+    check(to_long_path("\\\\srv\\share\\a") == "\\\\?\\UNC\\srv\\share\\a",
+          "a UNC root becomes the UNC form of the prefix and not a "
+          "prefixed double-backslash path  <-- pinned defect")
+    for done in ("\\\\?\\C:\\x", "\\\\?\\UNC\\srv\\share\\a", "\\\\.\\C:\\x"):
+        check(to_long_path(done) == done,
+              "a path that already carries a prefix is not prefixed twice")
+    check(from_long_path("\\\\?\\UNC\\srv\\share\\a") == "\\\\srv\\share\\a",
+          "the UNC form maps back to a plain UNC path")
+    check(from_long_path("\\\\?\\C:\\x") == "C:\\x",
+          "the drive form loses only the prefix")
+    check(from_long_path("C:\\x") == "C:\\x",
+          "a path with no prefix is returned as it was")
+
     # ------------------------------------------------------- the decisions
     print("-" * 70)
     print("every decision, on both sides of its branch")
@@ -10064,9 +12986,58 @@ def _self_test_body():
           "no settings file: the backup interval is undetermined, not healthy")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
-                        "ONEDRIVE")["status"] == "Warn",
-          "a three-minute backup onto synced storage is the stall the editor "
+                        "NETWORK")["status"] == "Warn",
+          "a three-minute backup onto a share is the stall the editor "
           "calls a refresh")
+    five_minutes = {"CreateProjectBackups": "True",
+                    "CreateProjectBackupsIntervalMinutes": "5"}
+    onedrive_38 = decide_backup("c", five_minutes, "ONEDRIVE", "3.8")
+    check(onedrive_38["status"] == "Info"
+          and "stay on this computer and are not synced"
+          in onedrive_38["result"],
+          "a five-minute backup of a OneDrive project on Pro 3.8 does not "
+          "warn, because Esri says that backup stays local  "
+          "<-- pinned defect")
+    check(all(decide_backup("c", five_minutes, "ONEDRIVE", v)["status"]
+              == "Info" and "stay on this computer and are not synced"
+              in decide_backup("c", five_minutes, "ONEDRIVE", v)["result"]
+              for v in ("3.8.0.4371", "3.10", "4.0")),
+          "and a later release, and a full version string, count as 3.8")
+    for version in ("3.6", None, "not a version"):
+        onedrive_old = decide_backup("c", five_minutes, "ONEDRIVE", version)
+        check(onedrive_old["status"] == "Info"
+              and "unconfirmed for this version" in onedrive_old["result"]
+              and "not synced" not in onedrive_old["result"],
+              "OneDrive with Pro %r is Info and says the location is "
+              "unconfirmed for this version, not a claim either way"
+              % (version,))
+    check(decide_backup("c", five_minutes, "NETWORK", "3.8")["status"]
+          == "Warn"
+          and decide_backup("c", five_minutes, "NETWORK", "3.6")["status"]
+          == "Warn"
+          and decide_backup("c", five_minutes, "NETWORK")["status"] == "Warn",
+          "a share home folder still warns on every version, including an "
+          "unknown one")
+    check(decide_backup("c", five_minutes, "LOCAL", "3.8")["status"] == "Info"
+          and decide_backup("c", five_minutes, "LOCAL")["status"] == "Info"
+          and "unconfirmed" not in decide_backup("c", five_minutes, "LOCAL",
+                                                 "3.8")["result"],
+          "a local home folder is Info, as before, and carries no OneDrive "
+          "note")
+    off_in_onedrive = decide_backup("c", {"CreateProjectBackups": "False"},
+                                    "ONEDRIVE", "3.8")
+    check(off_in_onedrive["result"] == "Project backups are off.",
+          "backups off in a OneDrive project say only that they are off")
+    check("read-only" in onedrive_38["impact"]
+          and "spatial data edits" in onedrive_38["impact"],
+          "the impact line carries Esri's two limits: no spatial data edits, "
+          "and none for a read-only project")
+    check("network or" not in decide_backup("c", five_minutes,
+                                            "NETWORK")["fix"]
+          and "OneDrive" not in decide_backup("c", five_minutes,
+                                              "NETWORK")["fix"],
+          "and the fix no longer tells the editor to leave OneDrive for a "
+          "backup that stays local")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
                         "LOCAL")["status"] == "Info",
@@ -10084,8 +13055,8 @@ def _self_test_body():
                                    "CreateProjectBackupsIntervalMinutes":
                                    minutes}, home)
 
-    check(backup("True", "5", "ONEDRIVE")["status"] == "Warn"
-          and "every 5 minutes" in backup("True", "5", "ONEDRIVE")["result"],
+    check(backup("True", "5", "NETWORK")["status"] == "Warn"
+          and "every 5 minutes" in backup("True", "5", "NETWORK")["result"],
           "five minutes is still the stall: the interval is inclusive  "
           "<-- pinned defect")
     check(backup("True", "6", "ONEDRIVE")["status"] == "Info"
@@ -10119,6 +13090,191 @@ def _self_test_body():
                              (r"C:\GIS\b.aprx", "2026-01-01 00:00", "LOCAL")])
     check(remote["status"] == "Fail", "one project on a share fails the check")
     check("remote=1 of 2" in remote["detail"], "and the detail counts them")
+
+    # DL-05: Pro's own RecentProjects list, merged with the Documents scan.
+    config_xml = (
+        '<?xml version="1.0" encoding="utf-8"?><configuration><userSettings>'
+        '<ArcGIS.Desktop.Settings>'
+        '<setting name="RecentProjects" serializeAs="Xml"><value>'
+        '<ArrayOfString xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+        ' xmlns:xsd="http://www.w3.org/2001/XMLSchema">%s</ArrayOfString>'
+        '</value></setting></ArcGIS.Desktop.Settings></userSettings>'
+        '</configuration>')
+
+    def recent_env(strings, extra=()):
+        stand_in = fake_healthy()
+        stand_in._text[_norm(r"C:\Users\editor\user.config")] = (
+            config_xml % "".join("<string>%s</string>" % s for s in strings))
+        for folder, children in extra:
+            stand_in._tree[_norm(folder)] = (folder, children)
+        return stand_in
+
+    a_path = r"C:\GIS_Work\a.aprx"
+    b_path = r"C:\Users\editor\OneDrive - Contoso\P\b.aprx"
+    c_path = r"\\fs01\gis\c.aprx"
+    roads = r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx"
+    disk = [(r"C:\Users\editor\OneDrive - Contoso\P",
+             [("b.aprx", 1000, 5, 0, False)]),
+            (r"\\fs01\gis", [("c.aprx", 1000, 1, 0, False)])]
+    pro_env = recent_env([a_path + "|", b_path + "|", c_path + "|"], disk)
+    found, found_info = recent_projects(pro_env)
+    missing = found_info["missing"]
+    check([p for p, _w, _c in found] == [b_path, c_path, roads]
+          and [c for _p, _w, c in found] == ["ONEDRIVE", "NETWORK", "LOCAL"],
+          "Pro's list comes first and in its own order, then the Documents "
+          "project it does not list, whatever the file times say  "
+          "<-- pinned defect")
+    check(missing == [a_path],
+          "a listed project that is not a file is returned as missing, "
+          "not dropped and not counted")
+    facts = {}
+    storage = probe_storage(pro_env, facts)
+    check(facts["recent"] == found
+          and a_path not in [p for p, _w, _c in facts["recent"]],
+          "the probe keeps on-disk entries as three-part tuples, which the "
+          "other checks unpack, and the missing ones apart from them")
+    check(storage["status"] == "Fail" and "remote=2 of 3" in storage["detail"]
+          and storage["result"].startswith("2 of 3 recent project(s)")
+          and "file not found or drive not connected" in _join(
+              storage["observed"])
+          and a_path in _join(storage["observed"]),
+          "DL-05 judges the share and the OneDrive project the Documents "
+          "scan never saw, counts only what is on disk, and lists the "
+          "missing one  <-- pinned defect")
+    pro_env.zip_reads[:] = []
+    probe_aprx(pro_env, {"recent": found, "pro_running": False})
+    check(a_path not in pro_env.zip_reads and len(pro_env.zip_reads) == 3,
+          "the project file of a missing entry is never opened")
+
+    dup_env = recent_env([roads.upper() + "|",
+                          roads.replace("\\", "/") + "|", roads + "|"])
+    dup_found, dup_info = recent_projects(dup_env)
+    check(len(dup_found) == 1 and dup_info["missing"] == []
+          and dup_env.stat_calls == [],
+          "a project listed three times, in other case and with forward "
+          "slashes, and also found by the Documents scan, is counted once "
+          "and not stat'ed, because the scan already measured it  "
+          "<-- pinned defect")
+    bare_env = recent_env([c_path], disk)
+    check([p for p, _w, _c in recent_projects(bare_env)[0]][:1] == [c_path],
+          "a string with no '|' is still a project")
+    check(parse_recent_projects(config_xml % (
+              "<string>%s|2026</string><string>%s</string>"
+              "<string>C:\\notes.txt|</string><string></string>"
+              % (a_path, b_path))) == [a_path, b_path],
+          "the suffix after '|' is dropped, and an entry that is not an "
+          ".aprx or is empty is left out")
+    check(parse_recent_projects(None) == [] and parse_recent_projects("") == []
+          and parse_recent_projects(USER_CONFIG_XML % ("a", "b", "c", "d"))
+          == [],
+          "no text, or a user.config with no RecentProjects (an older Pro), "
+          "is an empty list")
+    check(parse_recent_projects(config_xml % "") == []
+          and parse_recent_projects(config_xml % "<string/>") == [],
+          "an empty array, or a string with no text, is an empty list")
+    check(parse_recent_projects('<?xml version="1.0"?><configuration>'
+                                '&undefined;</configuration>') == []
+          and parse_recent_projects("<configuration><setting") == [],
+          "an undefined entity or truncated XML is an empty list, not a "
+          "traceback  <-- pinned defect")
+    twice = (config_xml % ("<string>%s|</string>" % a_path)).replace(
+        "</ArcGIS.Desktop.Settings>",
+        '<setting name="RecentProjects"><value><ArrayOfString><string>%s|'
+        '</string></ArrayOfString></value></setting>'
+        '</ArcGIS.Desktop.Settings>' % b_path)
+    check(parse_recent_projects(twice) == [a_path],
+          "when the setting appears twice the first one wins")
+    entity_env = recent_env([a_path])
+    entity_env._text[_norm(r"C:\Users\editor\user.config")] = (
+        '<?xml version="1.0"?><configuration>&undefined;</configuration>')
+    check(recent_projects(entity_env)[1]["missing"] == []
+          and [p for p, _w, _c in recent_projects(entity_env)[0]] == [roads],
+          "a user.config that does not parse leaves the Documents scan "
+          "alone")
+    older = fake_healthy()
+    check(recent_projects(older)[0] == recent_projects(fake_healthy())[0]
+          and recent_projects(older)[1]["missing"] == []
+          and [p for p, _w, _c in recent_projects(older)[0]] == [roads],
+          "a Pro with no RecentProjects setting behaves as before")
+    no_config = fake_healthy()
+    no_config._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")].pop(
+        "UserConfigLocationRoaming")
+    no_config._env.pop("APPDATA")
+    check([p for p, _w, _c in recent_projects(no_config)[0]] == [roads],
+          "with no user.config at all the Documents scan still answers")
+
+    only_missing_env = recent_env([a_path + "|"],
+                                  [(r"C:\Users\editor\Documents\ArcGIS"
+                                    r"\Projects", [])])
+    om_found, om_info = recent_projects(only_missing_env)
+    only_missing = decide_storage(om_found, om_info)
+    check(om_found == [] and om_info["missing"] == [a_path]
+          and only_missing["status"] == "Info"
+          and only_missing["measured"] is False
+          and "file not found or drive not connected" in _join(
+              only_missing["observed"])
+          and "no recently opened project" not in only_missing["result"],
+          "when everything Pro lists is gone the check is Info and "
+          "unmeasured, and says so instead of 'none found'")
+    nothing = decide_storage([], {"missing": []})
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "no recently opened project was found" in nothing["result"],
+          "'none found' only when both lists are empty")
+    mixed = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")],
+                           {"missing": [a_path]})
+    check(mixed["status"] == "Pass" and "could not be found" in mixed["result"]
+          and "file not found or drive not connected" in _join(
+              mixed["observed"]),
+          "a local project plus a missing one is a Pass that mentions the "
+          "missing one")
+
+    many = ["C:\\GIS\\p%d.aprx|" % n for n in range(15)]
+    capped = recent_env(many, [("C:\\GIS", [("p%d.aprx" % n, 10, n, 0, False)
+                                            for n in range(15)])])
+    check(len(recent_projects(capped)[0]) == 12 and len(capped.stat_calls)
+          == 12,
+          "the list is cut at the limit of 12, and no path past it is "
+          "stat'ed")
+    ghosts = recent_env(["C:\\gone\\g%d.aprx|" % n for n in range(40)])
+    ghost_missing = recent_projects(ghosts)[1]["missing"]
+    check(len(ghosts.stat_calls) == RECENT_STAT_BUDGET
+          and len(ghost_missing) == RECENT_STAT_BUDGET,
+          "a long list of dead paths costs at most RECENT_STAT_BUDGET stats, "
+          "because one dead share can stall a stat for many seconds")
+    folder_env = recent_env([r"C:\GIS\sub.aprx|"],
+                            [(r"C:\GIS", [("sub.aprx", 0, 1, 0, True)])])
+    check(recent_projects(folder_env)[1]["missing"] == [r"C:\GIS\sub.aprx"],
+          "a listed path that is a folder is not a project on disk")
+
+    real = Env()
+    here = os.path.abspath(__file__)
+    check(isinstance(real.stat_file(here)[0], float)
+          and real.stat_file(os.path.dirname(here)) is None
+          and real.stat_file(here + ".nowhere") is None
+          and real.stat_file("bad\0name") is None,
+          "the real stat answers a time for a file, and None for a folder, "
+          "a missing path and a path the OS refuses")
+
+    # DL-03 reads the Pro version for itself, from the registry.
+    backup_env = fake_sick()
+    backup_facts = {"recent": [(b_path, "2026-01-01 00:00", "ONEDRIVE")]}
+    backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.8"
+    in_38 = probe_backup(backup_env, backup_facts)
+    check(in_38["status"] == "Info"
+          and "stay on this computer and are not synced" in in_38["result"],
+          "probe_backup hands the registry's Pro version to the decision: "
+          "3.8 and OneDrive is no warning  <-- pinned defect")
+    backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.4"
+    check("unconfirmed for this version"
+          in probe_backup(backup_env, backup_facts)["result"],
+          "and 3.4 is unconfirmed")
+    backup_env._reg[_norm(PRO_REG_KEY)].pop("Version")
+    check("unconfirmed for this version"
+          in probe_backup(backup_env, backup_facts)["result"],
+          "and an unreadable version is unconfirmed, not a claim")
+    check(probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
+          ["status"] == "Warn",
+          "while a share home folder still warns")
 
     check(decide_kfm(None, None, [])["status"] == "Info",
           "an unreadable Documents path leaves redirection undetermined")
@@ -10536,6 +13692,17 @@ def _self_test_body():
     check("never deletes" in stale_cache["fix"],
           "which renames the folder aside and prints the undo, because a "
           "diagnostic that deletes is how the last copy of something goes")
+    fresh_cache = decide_caches("p", True, 1024, 3, "s", 2.0, 0)
+    check(fresh_cache["fix"] == NO_ACTION
+          and fresh_cache["autofixable"] is False,
+          "a healthy cache gets no fix advice and no apply offer: it used to "
+          "say run with --apply while Pass  <-- pinned defect")
+    check('"Clear Cache each time the application closes"' in stale_cache["fix"]
+          and "Project > Options" not in stale_cache["fix"],
+          "and a warned cache names Esri's option label, not a menu path "
+          "nobody confirmed in the 3.8 interface  <-- pinned defect")
+    check(make_check(**decide_caches("p", False, 0, 0, "n/a", None, 0))
+          ["autofixable"] is False, "an absent cache folder offers no fix")
 
     check(decide_index(0, 0, 0, "<absent>", {})["status"] == "Info",
           "an empty index is not a finding")
@@ -10547,6 +13714,382 @@ def _self_test_body():
           "time-consuming and does not call it harmful, and the old Warn "
           "claimed a start-up scan Esri does not state")
 
+    # ------------------------------------------- PF-08, the indexing server
+    def idx_cfg(paths=("LOCAL", "UNC", "SDE"), enabled="true", memory="500",
+                excluded=""):
+        return ("<IndexingConfiguration><Version>5</Version>"
+                "<IndexingEnabled>%s</IndexingEnabled>"
+                "<IndexLocalContainers>true</IndexLocalContainers>"
+                "<MemoryLimit>%s</MemoryLimit><GlobalFolders></GlobalFolders>"
+                "<IndexFolders><Folder>%s</Folder></IndexFolders>"
+                "<ExcludedPaths>%s</ExcludedPaths><Paths>%s</Paths>"
+                "</IndexingConfiguration>"
+                % (enabled, memory, r"D:\Extra", excluded,
+                   "".join(["<PathInfo><Path>%s</Path><IndexPath>"
+                            r"C:\Users\bob\AppData\Local\ESRI\Index"
+                            "</IndexPath></PathInfo>" % p for p in paths])))
+
+    parsed_cfg = parse_indexing_config(
+        u"\ufeff" + idx_cfg(("LOCAL", "UNC", "SDE", r"\\fs01\gis",
+                             r"C:\Program Files\ArcGIS\Pro\Gallery")))
+    check(parsed_cfg["paths"] == [r"\\fs01\gis",
+                                  r"C:\Program Files\ArcGIS\Pro\Gallery",
+                                  r"D:\Extra"],
+          "the words LOCAL, UNC and SDE in IndexingConfig.cfg are Pro's "
+          "categories, not folders, so they are not read as paths  "
+          "<-- pinned defect")
+    check(parsed_cfg["enabled"] is True and parsed_cfg["memory_mb"] == 500
+          and parsed_cfg["local_containers"] == "true",
+          "the enabled flag, the memory limit and the local-containers flag "
+          "are read, through a byte-order mark")
+    check(parse_indexing_config(idx_cfg(enabled="false"))["enabled"] is False
+          and parse_indexing_config(idx_cfg(enabled="maybe"))["enabled"]
+          is None, "an enabled flag that is neither word is unknown, not off")
+    check(parse_indexing_config(idx_cfg(memory="lots"))["memory_mb"] is None,
+          "and a memory limit that is not a number is unknown")
+    check(parse_indexing_config(idx_cfg(excluded="<Path>D:\\Skip</Path>"))[
+              "excluded"] == ["D:\\Skip"],
+          "excluded folders are read apart from the indexed ones")
+    check(parse_indexing_config("<IndexingConfiguration/>")["paths"] == []
+          and parse_indexing_config("not xml") is None
+          and parse_indexing_config("") is None
+          and parse_indexing_config(None) is None,
+          "a file that is empty, absent or not XML is None, not a traceback")
+
+    check(scrub_profile(r"C:\Users\John Smith\GIS") == r"C:\Users\<user>\GIS"
+          and scrub_profile(r"H:\Users\bob\GIS") == r"H:\Users\<user>\GIS"
+          and scrub_profile(r"\\fs01\gis\bob") == r"\\<host>\gis\bob"
+          and scrub_profile(r"D:\GIS\Users\bob") == r"D:\GIS\Users\bob",
+          "the account name and the file server's name are taken out of a "
+          "path, and a folder that only happens to be called Users is kept  "
+          "<-- pinned defect")
+
+    def task_row(state=3, result=0, last_run="2026-12-07 08:00"):
+        # carries a name and an author, as the machine's own listing would
+        return {"state": state, "result": result, "last_run": last_run,
+                "name": "ArcGIS Pro Indexing user@contoso.com",
+                "author": "CONTOSO\\bob"}
+
+    def idx_extra(tasks=(), working_set=(), config=None):
+        parsed = parse_indexing_config(config) if config else None
+        if parsed is not None:
+            parsed["paths"] = [(p, path_class(p, (), ("H:",)))
+                               for p in parsed["paths"]]
+        return {"config": parsed, "tasks": list(tasks),
+                "working_set": list(working_set)}
+
+    def idx_rec(res_bytes, res_files, copies, stamp, settings, extra):
+        return make_check(**decide_index(res_bytes, res_files, copies, stamp,
+                                         settings, extra=extra))
+
+    def idx_text(rec):
+        return rec["result"] + "\n" + rec["observed"]
+
+    ready = idx_rec(0, 0, 0, "s", {}, idx_extra([task_row()],
+                                                     config=idx_cfg()))
+    check(ready["status"] == "Info"
+          and "scheduled indexing task is active" in ready["result"],
+          "a Ready indexing task is an Info note and never a verdict")
+    check("Ready; last result 0x00000000" in ready["observed"],
+          "with the state and the last result shown")
+    check("scheduled indexing task is active" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(state=4)],
+                                          config=idx_cfg()))["result"],
+          "a Running task is noted too")
+    check("is active" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(state=1)],
+                                          config=idx_cfg()))["result"],
+          "a Disabled task adds no note")
+    check("is active" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row()],
+                                          config=idx_cfg(enabled="false"))
+              )["result"],
+          "and neither does a Ready task whose indexing is switched off in "
+          "the configuration, because it then indexes nothing")
+    check("0x8004131F" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(result=0x8004131F)],
+                                          config=idx_cfg()))["result"],
+          "a last result that is a failure is noted with its hex code")
+    for quiet in (0, 0x41301, 0x41303, 0x41306):
+        check("ended with code" not in idx_rec(
+                  0, 0, 0, "s", {}, idx_extra([task_row(result=quiet)],
+                                              config=idx_cfg()))["result"],
+              "last result 0x%X is not a failure and is not noted" % quiet)
+    check("0x00041303" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([task_row(result=0x41303)],
+                                          config=idx_cfg()))["observed"],
+          "though it is still printed in the Found lines")
+    leak = idx_rec(0, 0, 0, "s", {},
+                        idx_extra([task_row(result=0x8004131F)],
+                                  config=idx_cfg()))
+    check("contoso" not in idx_text(leak).lower()
+          and "bob" not in idx_text(leak).lower()
+          and "(<account>)" in leak["observed"],
+          "the task's own name and author never reach the report, only the "
+          "label ArcGIS Pro Indexing (<account>)  <-- pinned defect")
+    unread = idx_rec(0, 0, 0, "s", {"IndexNetworkConnections": "False"},
+                     {"config": None, "tasks": None, "working_set": None})
+    check(unread["status"] == "Info"
+          and "Indexing task: not read" in unread["observed"]
+          and "Indexing server: not read" in unread["observed"]
+          and "Indexing configuration file: not read" in unread["observed"]
+          and "look normal" in unread["result"],
+          "a task, a process list and a configuration that could not be read "
+          "say \"not read\" and add nothing to the verdict")
+    check("Indexing task: none found" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra([], config=idx_cfg()))["observed"],
+          "an empty task list says none was found")
+
+    unc_cfg = idx_cfg(("LOCAL", r"\\fs01\gis", r"H:\Users\bob\GIS",
+                       r"C:\Users\bob\GIS"))
+    netted = idx_rec(0, 0, 0, "s", {}, idx_extra(config=unc_cfg))
+    check(netted["status"] == "Info"
+          and "indexes 2 network location(s)" in netted["result"]
+          and r"\\<host>\gis" in netted["observed"],
+          "an indexed network path is an Info note when Pro's setting does "
+          "not already warn about it")
+    check("bob" not in idx_text(netted)
+          and r"H:\Users\<user>\GIS" in netted["observed"],
+          "and no account name or server name renders  <-- pinned defect")
+    doubled = idx_rec(0, 0, 0, "s", {"IndexNetworkConnections": "True"},
+                           idx_extra(config=unc_cfg))
+    check(doubled["status"] == "Info"
+          and "is set to index network folders" in doubled["result"]
+          and "indexes 2 network" not in doubled["result"]
+          and r"\\<host>\gis" in doubled["observed"],
+          "with IndexNetworkConnections already True its finding is not "
+          "repeated as a second note, and the paths join its Found lines  "
+          "<-- pinned defect")
+    many_unc = idx_cfg(["\\\\fs%02d\\gis" % n for n in range(7)])
+    check("and 2 more indexed network locations" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(config=many_unc))["observed"],
+          "a long list of network paths is capped and says how many more")
+
+    mb = 1024 ** 2
+    check("over its 500.00 MB limit" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[300 * mb, 300 * mb],
+                                          config=idx_cfg()))["result"],
+          "an indexing server above the configured memory limit is noted")
+    check("over its" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[400 * mb],
+                                          config=idx_cfg()))["result"],
+          "and one below it is not")
+    check("over its 2.00 GB limit" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[3 * 1024 * mb]))[
+              "result"],
+          "with no configured limit the proposed 2 GB applies")
+    check("over its" not in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[1024 * mb]))["result"],
+          "and 1 GB does not")
+    check("over its 2.00 GB limit" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[3 * 1024 * mb],
+                                          config=idx_cfg(memory="9999")))[
+              "result"],
+          "a configured limit above 2 GB never loosens the 2 GB allowance")
+    check("Indexing server: not running" in idx_rec(
+              0, 0, 0, "s", {}, idx_extra(working_set=[]))["observed"],
+          "an indexing server that is not running is reported as that, not "
+          "as an error")
+
+    # the same, through the probe, which reads the cfg file and the task
+    idx_home = r"C:\Users\editor"
+    idx_root = idx_home + r"\AppData\Local\ESRI\Index"
+    idx_env = FakeEnv(
+        envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+        tree={idx_root + r"\Config": [("IndexingConfig.cfg", 900, 1, 0,
+                                       False)]},
+        text={idx_root + r"\Config\IndexingConfig.cfg": idx_cfg(
+            ("LOCAL", r"\\fs01\gis", r"\\fs01\skip", r"H:\Maps"),
+            excluded="<Path>\\\\fs01\\skip</Path>")},
+        netdrives=["H:"],
+        ps={"index_task": ({"tasks": [task_row(result=0x8004131F)],
+                            "working_set": [700 * mb]}, None)})
+    probed = make_check(**probe_index(idx_env, {}))
+    check(probed["status"] == "Info"
+          and "0x8004131F" in probed["result"]
+          and "indexes 2 network location(s)" in probed["result"]
+          and r"\\<host>\skip" not in probed["observed"]
+          and "over its 500.00 MB limit" in probed["result"]
+          and "contoso" not in idx_text(probed).lower(),
+          "the probe reads the configuration, drops an excluded path, "
+          "classes a mapped drive as network, and reads the task and the "
+          "indexing server's memory")
+    idx_blind = FakeEnv(envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+                        ps={"index_task": (None, "no ScheduledTasks module")})
+    blind = make_check(**probe_index(idx_blind, {}))
+    check(blind["status"] == "Info"
+          and "Indexing task: not read" in blind["observed"]
+          and "Indexing server: not read" in blind["observed"]
+          and "Indexing configuration file: not read" in blind["observed"],
+          "a PowerShell read that fails is \"not read\" for the task and the "
+          "process, and a missing configuration file is \"not read\" too")
+    idx_half = FakeEnv(
+        envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+        ps={"index_task": ({"tasks": None, "working_set": [1, "x"]}, None)})
+    half = make_check(**probe_index(idx_half, {}))
+    check("Indexing task: not read" in half["observed"]
+          and "Indexing server working set" in half["observed"],
+          "a task list that failed does not hide the process list")
+    idx_odd = FakeEnv(
+        envvars={"LOCALAPPDATA": idx_home + r"\AppData\Local"},
+        ps={"index_task": ({"tasks": [{"state": "x"}, "y", task_row()],
+                            "working_set": "z"}, None)})
+    odd = make_check(**probe_index(idx_odd, {}))
+    check("Indexing task ArcGIS Pro Indexing (<account>): Ready" in
+          odd["observed"] and "Indexing server: not read" in odd["observed"],
+          "rows of the wrong shape are dropped, not trusted")
+
+    # ------------------------------------------- PF-43, Windows Search
+    def pf43(**kw):
+        args = dict(start=2, state=SERVICE_RUNNING, local_roots=[r"C:\GIS"],
+                    network_roots=[], counts={r"C:\GIS": 0}, error=None)
+        args.update(kw)
+        return make_check(**decide_search_index(**args))
+
+    check(pf43(start=None)["status"] == "Skipped"
+          and pf43(start=None)["measured"] is False,
+          "no WSearch service, as on a server without the feature, is "
+          "Skipped and not a verdict")
+    check(pf43(start=None, registry_ok=False)["status"] == "Info"
+          and pf43(start=None, registry_ok=False)["measured"] is False,
+          "and a service list that cannot be read is Info, not \"not "
+          "installed\"")
+    check(pf43(start=4, state=None)["status"] == "Pass"
+          and "disabled" in pf43(start=4)["result"],
+          "a disabled service is a Pass without asking for its state")
+    check(pf43(local_roots=[], counts=None)["status"] == "Pass"
+          and "No project folder" in pf43(local_roots=[])["result"],
+          "no project folder to crawl is a Pass")
+    stopped = pf43(state=SERVICE_STOPPED, counts=None)
+    check(stopped["status"] == "Pass" and "may start later" in stopped["result"]
+          and "2 (automatic)" in stopped["result"],
+          "a stopped service that is not disabled is a Pass with the note "
+          "that it may start later  <-- pinned defect")
+    for weird in (None, 2, 3, 7):
+        check(pf43(state=weird)["status"] == "Info"
+              and pf43(state=weird)["measured"] is False,
+              "a service state of %r is Info and not measured, never a "
+              "Pass" % weird)
+    check(pf43()["status"] == "Pass"
+          and "holds no item" in pf43()["result"],
+          "a running service with no item under the project folders is Pass")
+    over = pf43(counts={r"C:\GIS": SEARCH_ROW_CAP + 1})
+    check(over["status"] == "Info" and "1000+ indexed item(s)" in
+          over["observed"] and "400,000" in over["observed"]
+          and "Settings > Privacy & security" in over["fix"],
+          "1001 rows is Info reading 1000+, with Microsoft's threshold and "
+          "the exclusion path in Settings")
+    check("C:\\GIS  1000 indexed item(s)" in pf43(
+              counts={r"C:\GIS": SEARCH_ROW_CAP})["observed"],
+          "and exactly 1000 rows is shown as 1000, not 1000+")
+    check(pf43(counts={r"C:\GIS": 3, r"D:\X": 0},
+               local_roots=[r"C:\GIS", r"D:\X"])["result"]
+          == "Windows Search is indexing 1 project folder(s).",
+          "only the folders with items are counted in the result")
+    check(pf43(counts=None, error="timed out")["status"] == "Info"
+          and pf43(counts=None, error="timed out")["measured"] is False,
+          "a blocked or timed-out query is Info and not measured")
+    check(pf43(counts={})["measured"] is False,
+          "a count that does not cover every folder is not a measurement")
+    netonly = pf43(local_roots=[], network_roots=[r"\\fs01\gis"], counts=None)
+    check(netonly["status"] == "Pass" and "network location" in
+          netonly["observed"] and "UNCONFIRMED" in netonly["observed"],
+          "a network project folder is reported as not queried, never "
+          "indexed and never a bare Pass")
+    check("2 more project folder(s) were not queried" in
+          pf43(unqueried=2)["observed"],
+          "folders beyond the cap say how many were left out")
+
+    # the probe: what it asks, and what it must not ask
+    class Spy(FakeEnv):
+        asked = []
+
+        def service_state(self, name):
+            Spy.asked.append(name)
+            return FakeEnv.service_state(self, name)
+
+    def pf43_env(start, state, recent, counts=None, cls=Spy):
+        reg = {} if start is None else {SEARCH_KEY: {"Start": start}}
+        spy = cls(reg=reg, services={} if state is None
+                  else {SEARCH_SERVICE: state},
+                  ps={} if counts is None else {"search_index": counts})
+        Spy.asked = []
+        facts = {"recent": recent}
+        return spy, make_check(**probe_search_index(spy, facts))
+
+    recent_rows = [(r"C:\GIS\Roads\Roads.aprx", "t", "LOCAL"),
+                   (r"C:\GIS\Roads\Sub\Sub.aprx", "t", "LOCAL"),
+                   (r"C:\GIS\Roads\Sub\Sub2.aprx", "t", "LOCAL"),
+                   (r"D:\O'Brien\a.aprx", "t", "ONEDRIVE"),
+                   (r"\\fs01\gis\n.aprx", "t", "NETWORK")]
+    spy, rec = pf43_env(2, SERVICE_STOPPED, recent_rows)
+    check(spy.search_queries == [] and rec["status"] == "Pass",
+          "a stopped service is never sent an index query, which could start "
+          "it  <-- pinned defect")
+    spy, rec = pf43_env(4, SERVICE_RUNNING, recent_rows)
+    check(spy.search_queries == [] and Spy.asked == []
+          and rec["status"] == "Pass",
+          "a disabled service is not even asked for its state")
+    spy, rec = pf43_env(None, None, recent_rows)
+    check(spy.search_queries == [] and Spy.asked == []
+          and rec["status"] == "Skipped",
+          "a missing service is not asked either")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, recent_rows,
+                        ({r"C:\GIS\Roads": 5, r"D:\O'Brien": 0}, None))
+    check(spy.search_queries == [[r"C:\GIS\Roads", r"D:\O'Brien"]]
+          and rec["status"] == "Info" and "C:\\GIS\\Roads  5 indexed" in
+          rec["observed"] and "\\\\fs01\\gis  network location" in
+          rec["observed"],
+          "a running service is asked once, for the local folders only, with "
+          "a nested folder folded into its parent and the share left out")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, recent_rows,
+                        (None, "TimeoutExpired"))
+    check(spy.search_queries and rec["status"] == "Info"
+          and rec["measured"] is False,
+          "a query that fails is Info and not measured")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, [(r"\\fs01\gis\n.aprx", "t",
+                                              "NETWORK")])
+    check(spy.search_queries == [] and rec["status"] == "Pass",
+          "with only a share to look at, no query is sent")
+    spy, rec = pf43_env(2, SERVICE_RUNNING, [])
+    check(Spy.asked == [] and rec["status"] == "Pass",
+          "with no project folder at all, the service is not asked")
+    spy, rec = pf43_env(2, None, recent_rows)
+    check(spy.search_queries == [] and rec["measured"] is False,
+          "a service whose state cannot be read is not queried")
+    check(search_roots([]) == ([], [], 0), "no recent project, no folders")
+    check(search_roots([("C:\\a.aprx", "t", "LOCAL"),
+                        ("\\\\fs01\\gis\\b.aprx", "t", "NETWORK")])
+          == (["C:\\"], ["\\\\fs01\\gis"], 0),
+          "a project at the top of a drive keeps its drive root, and a share "
+          "folder loses the trailing backslash  <-- pinned defect")
+    wide = [(r"C:\P\p%d\a.aprx" % n, "t", "LOCAL")
+            for n in range(SEARCH_MAX_ROOTS + 3)]
+    check(search_roots(wide)[2] == 3
+          and len(search_roots(wide)[0]) == SEARCH_MAX_ROOTS,
+          "more folders than the cap are cut and counted")
+    check(search_roots([(r"C:\P\a.aprx", "t", "LOCAL"),
+                        (r"c:\p\b.aprx", "t", "LOCAL")])[0] == [r"C:\P"],
+          "a folder named twice, in two cases, is one folder")
+
+    sql = search_index_sql(r"C:\GIS\O'Brien")
+    check(sql == "SELECT TOP 1001 System.ItemUrl FROM SYSTEMINDEX WHERE "
+                 "SCOPE='file:C:\\GIS\\O''Brien'",
+          "an apostrophe in a project folder is doubled for SQL  "
+          "<-- pinned defect")
+    import base64
+    script = search_index_script([r"C:\GIS\O'Brien", r"D:\Maps"])
+    payload = re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", script)
+    check(payload is not None
+          and json.loads(base64.b64decode(payload.group(1)).decode("ascii"))
+          == [sql, search_index_sql(r"D:\Maps")]
+          and "Brien" not in script,
+          "the queries reach PowerShell as base64, so the apostrophe meets "
+          "no PowerShell quoting at all  <-- pinned defect")
+    check("CommandTimeout = %d" % SEARCH_QUERY_SECONDS in script
+          and "Search.CollatorDSO" in script,
+          "the query has a timeout and the Windows Search provider")
+
     nogpu = decide_gpu_preference("e", None)
     check(nogpu["status"] == "Warn",
           "no per-app GPU preference warns: Windows then picks, and on a "
@@ -10554,8 +14097,16 @@ def _self_test_body():
     check(nogpu["autofixable"] is True, "and that one has a fix here")
     check(decide_gpu_preference("e", "GpuPreference=2;")["status"] == "Pass",
           "high performance already pinned: Pass")
+    gpu_good = decide_gpu_preference("e", "GpuPreference=2;")
+    check(gpu_good["fix"] == NO_ACTION and gpu_good["autofixable"] is False,
+          "and it gets no fix advice and no apply offer, where it used to "
+          "say run with --apply  <-- pinned defect")
     check(decide_gpu_preference("e", "GpuPreference=1;")["status"] == "Warn",
           "power saving pinned warns")
+    gpu_low = decide_gpu_preference("e", "GpuPreference=1;")
+    check(gpu_low["autofixable"] is True and "--apply" in gpu_low["fix"]
+          and "--apply" in nogpu["fix"],
+          "and both Warn cases still offer --apply")
     check(decide_gpu_preference("e", None, readable=False)["status"] == "Info",
           "but a registry that could not be read at all is Info: unreadable "
           "and absent are different answers, and only one of them is a "
@@ -10592,39 +14143,108 @@ def _self_test_body():
           "the free-memory warning prints the total with one decimal too")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
-    check(decide_disk([("C:\\", 500 * 1024 ** 3,
-                        300 * 1024 ** 3)])["status"] == "Pass",
+    check(decide_disk([("C:\\", 500 * 1024 ** 3, 300 * 1024 ** 3,
+                        ["system"])])["status"] == "Pass",
           "plenty of free space passes")
-    check(decide_disk([("C:\\", 500 * 1024 ** 3,
-                        5 * 1024 ** 3)])["status"] == "Warn",
+    check(decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3,
+                        ["system"])])["status"] == "Warn",
           "five gigabytes free of five hundred warns on both triggers")
-    check(decide_disk([("C:\\", 0, 0)])["status"] == "Warn",
+    check(decide_disk([("C:\\", 0, 0, ["system"])])["status"] == "Warn",
           "a volume reporting zero size divides by nothing and still warns")
-    check(decide_disk([("C:\\", 40 * 1024 ** 3,
-                        10 * 1024 ** 3)])["status"] == "Warn",
+    check(decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3,
+                        ["system"])])["status"] == "Warn",
           "ten gigabytes free of forty is twenty-five percent, well clear of "
-          "the percentage floor, and still warns: the twenty gigabyte floor "
-          "fires on its own  <-- pinned defect")
-    check(decide_disk([("C:\\", 1000 * 1024 ** 3,
-                        50 * 1024 ** 3)])["status"] == "Warn",
-          "fifty gigabytes free of a thousand clears the twenty gigabyte "
-          "floor and warns on five percent: the ten percent floor fires on "
-          "its own too  <-- pinned defect")
-    check(decide_disk([("C:\\", 200 * 1024 ** 3,
-                        40 * 1024 ** 3)])["status"] == "Pass",
+          "the percentage floor, and still warns: the gigabyte floor fires "
+          "on its own  <-- pinned defect")
+    check(decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3,
+                        ["system"])])["status"] == "Warn",
+          "fifty gigabytes free of a thousand clears the gigabyte floor and "
+          "warns on five percent: the ten percent floor fires on its own too  "
+          "<-- pinned defect")
+    check(decide_disk([("C:\\", 200 * 1024 ** 3, 40 * 1024 ** 3,
+                        ["system"])])["status"] == "Pass",
           "forty gigabytes and twenty percent clears both and passes")
-    pct_only = decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3)])
-    check("10%" in pct_only["result"] and "20 GB" not in pct_only["result"],
+    pct_only = decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3,
+                             ["system"])])
+    check("10%" in pct_only["result"] and "32 GB" not in pct_only["result"],
           "fifty of a thousand gigabytes names the ten percent floor that "
-          "fired and not the twenty gigabyte floor it cleared: the result "
+          "fired and not the gigabyte floor it cleared: the result "
           "read '50.0 GB free (at least 20 GB is recommended)'  "
           "<-- pinned defect")
-    gb_only = decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3)])
-    check("20 GB" in gb_only["result"] and "10%" not in gb_only["result"],
-          "ten of forty names the twenty gigabyte floor alone")
-    both_floors = decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3)])
-    check("20 GB and 10%" in both_floors["result"],
+    gb_only = decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3,
+                            ["system"])])
+    check("32 GB" in gb_only["result"] and "10%" not in gb_only["result"],
+          "ten of forty names the thirty-two gigabyte floor alone")
+    both_floors = decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3,
+                                ["system"])])
+    check("32 GB minimum and under 10%" in both_floors["result"],
           "and five of five hundred names both floors")
+
+    gib = 1024 ** 3
+    check(MIN_FREE_DISK_GB == 32.0,
+          "the free-space floor is Esri's 32 GB minimum, not the old 20 GB  "
+          "<-- pinned defect")
+    low_gb = decide_disk([("C:\\", 500 * gib, 195 * gib, ["system"]),
+                          ("D:\\", 100 * gib, 25 * gib, ["cache"])])
+    check(low_gb["status"] == "Warn" and "D: (cache) has 25.0 GB free"
+          in low_gb["result"] and "C:" not in low_gb["result"],
+          "twenty-five gigabytes free on the cache volume warns and names that "
+          "volume and its role, and not the system drive that is fine: a probe "
+          "that reads only C: never sees it  <-- pinned defect")
+    check("under the 32 GB minimum" in low_gb["result"]
+          and "% free" not in low_gb["result"],
+          "and it names the trigger that fired, the gigabyte floor and not "
+          "the percentage, because twenty-five percent is well clear of ten")
+    check(decide_disk([("C:\\", 200 * gib, 32 * gib,
+                        ["system"])])["status"] == "Pass"
+          and decide_disk([("C:\\", 200 * gib, 32 * gib - 1,
+                            ["system"])])["status"] == "Warn",
+          "exactly thirty-two gibibytes free passes and one byte less warns")
+    percent = decide_disk([("C:\\", 2000 * gib, 100 * gib, ["system"])])
+    check(percent["status"] == "Warn" and "under 10% free" in percent["result"]
+          and "minimum" not in percent["result"],
+          "a hundred gigabytes free of two thousand names the percentage and "
+          "not the gigabyte floor it clears")
+    merged = decide_disk([("C:\\", 500 * gib, 300 * gib,
+                           ["system", "install", "TEMP", "conda"])])
+    check(merged["result"].startswith("Enough free disk space on every "
+                                      "volume Pro writes to")
+          and merged["observed"][0].startswith(
+              "C:\\ (system, install, TEMP, conda) 300.00 GB free"),
+          "roles that share one volume are one line carrying all of them, and "
+          "a pass says every volume Pro writes to, not every drive checked")
+    fix_system = decide_disk([("C:\\", 500 * gib, 5 * gib, ["system"])])["fix"]
+    check("PF-06" not in fix_system and "PF-07" not in fix_system,
+          "the fix does not point at the cache when the low volume is not the "
+          "cache volume  <-- pinned defect")
+    low_cache = decide_disk([("D:\\", 500 * gib, 5 * gib,
+                              ["cache", "TEMP"])])
+    check("PF-06" in low_cache["fix"] and "PF-07" in low_cache["fix"]
+          and "display cache" in low_cache["impact"]
+          and "scratch" in low_cache["impact"],
+          "and it does when the cache or TEMP volume is the low one")
+    unread_ok = decide_disk([("C:\\", 500 * gib, 300 * gib, ["system"])],
+                            [("\\\\files\\gis\\", ["cache"])])
+    check(unread_ok["status"] == "Info" and unread_ok["measured"] is False
+          and "\\\\files\\gis\\ (cache)" in unread_ok["result"],
+          "a volume that could not be read is named and never passed: the "
+          "rest being fine makes the check not measured, not OK  "
+          "<-- pinned defect")
+    unread_low = decide_disk([("C:\\", 500 * gib, 5 * gib, ["system"])],
+                             [("E:\\", ["recent projects"])])
+    check(unread_low["status"] == "Warn"
+          and "E:\\ (recent projects)  not measured"
+          in _join(unread_low["observed"]),
+          "a low volume still warns when another could not be read, and the "
+          "unread one is listed")
+    only_unread = decide_disk([], [("E:\\", ["cache"])])
+    check(only_unread["measured"] is False
+          and "E:\\ (cache)  not measured" in only_unread["observed"],
+          "with nothing readable the unread volumes are named too")
+    check("for this user" in merged["expected"]
+          and "quota" in merged["expected"],
+          "free space is described as free for this user, and a share's figure "
+          "as possibly a quota")
 
     check(decide_power_plan(None, None)["status"] == "Info",
           "an unparsable power scheme is undetermined")
@@ -11422,6 +15042,704 @@ def _self_test_body():
     check(apply_gate(gated, "PF-06", True)[0] is True,
           "and runs when the account check passed")
 
+    # ---------------------------------- OneDrive conflict copies and support
+    print("-" * 70)
+    print("OneDrive conflict copies, OneDrive support, Storage Sense and path "
+          "length")
+    ox_home = r"C:\Users\editor"
+    ox_proj = (ox_home + r"\OneDrive - Contoso GmbH\Dokumente\ArcGIS\Projects"
+               r"\Roads")
+    ox_aprx = ox_proj + r"\Roads.aprx"
+    ox_facts = {"recent": [(ox_aprx, "2026-12-01 10:00", "ONEDRIVE")]}
+
+    def ox_env(extra=(), gdb=(), host="WS01", gdb_attrs=0, unreadable=(),
+               hostname="", **kw):
+        tree = {ox_proj: [("Roads.aprx", 240000, 1, 0, False),
+                          ("Roads.gdb", 0, 1, gdb_attrs, True)] + list(extra),
+                ox_proj + r"\Roads.gdb": [("a00000001.gdbtable", 9000, 1, 0,
+                                           False)] + list(gdb)}
+        tree.update(kw.pop("tree", {}))
+        return FakeEnv(envvars={"COMPUTERNAME": host, "SystemDrive": "C:",
+                                "USERPROFILE": ox_home},
+                       reg=kw.pop("reg", {PRO_REG_KEY: {"RealVersion":
+                                                        "3.8.0"}}),
+                       tree=tree, hostname=hostname, unreadable=unreadable,
+                       **kw)
+
+    def ox_file(name):
+        return (name, 1000, 1, 0, False)
+
+    def conflicts(env, facts=None):
+        return make_check(**probe_conflicts(
+            env, ox_facts if facts is None else facts))
+
+    clean = conflicts(ox_env())
+    check(clean["status"] == "Pass" and clean["dataloss"] is True,
+          "a OneDrive project with no copy beside it or inside its "
+          "geodatabase passes DL-15, and DL-15 bears on data loss")
+    hit = conflicts(ox_env(gdb=[ox_file("a00000009-WS01.gdbtable")]))
+    check(hit["status"] == "Warn" and "inside a geodatabase" in hit["observed"]
+          and "a00000009-WS01.gdbtable" in hit["observed"],
+          "a table file with the computer name inside a .gdb is a data-loss "
+          "warning  <-- pinned defect")
+    check(act_first([hit]) == [hit],
+          "and it reaches the act-first list")
+    for name in ("P-WS01.aprx", "P-ws01-2.aprx", "P-WS01.stylx",
+                 "P-WS01.atbx"):
+        got_copy = conflicts(ox_env(extra=[ox_file(name)]))
+        check(got_copy["status"] == "Warn" and name in got_copy["observed"],
+              "the project-level copy %s warns, case and counter included"
+              % name)
+    for name in ("P-WS01.txt", "P-WS02.aprx", "WS01notes.txt", "P-WS01x.aprx",
+                 "Roads_aprx.status", "P-WS01.aprx.status"):
+        check(conflicts(ox_env(extra=[ox_file(name)]))["status"] == "Pass",
+              "%s is not a conflict copy of this computer" % name)
+    check(conflicts(ox_env(gdb=[ox_file("cloudStatus"),
+                                ox_file("Roads_aprx.status")]))["status"]
+          == "Pass",
+          "Esri's own status files inside the geodatabase do not match")
+    check(conflict_copy("a-WSx01.gdbtable", ["WS.01"]) is False
+          and conflict_copy("a-WS.01.gdbtable", ["WS.01"]) is True,
+          "the computer name is matched literally, never as a pattern  "
+          "<-- pinned defect")
+    nested = ox_env(tree={
+        r"C:\Users\editor\Projects": [("Roads.aprx", 1, 1, 0, False),
+                                      ("Sub", 0, 1, 0, True)],
+        r"C:\Users\editor\Projects\Sub": [("Roads.gdb", 0, 1, 0, True)],
+        r"C:\Users\editor\Projects\Sub\Roads.gdb":
+            [ox_file("a00000009-WS01.gdbtable")]})
+    flat = {"recent": [(r"C:\Users\editor\Projects\Roads.aprx", "x",
+                        "ONEDRIVE")]}
+    check(conflicts(nested, flat)["status"] == "Warn",
+          "a geodatabase two levels under a project folder is still found, "
+          "because each .gdb is listed on its own  <-- pinned defect")
+    linked = ox_env(gdb=[ox_file("a00000009-WS01.gdbtable")],
+                    gdb_attrs=FILE_ATTRIBUTE_REPARSE_POINT)
+    check(conflicts(linked)["status"] == "Pass",
+          "a geodatabase that is a junction is not followed")
+    unread = conflicts(ox_env(unreadable=[ox_proj + r"\Roads.gdb"]))
+    check(unread["status"] == "Info" and unread["measured"] is False,
+          "an unreadable geodatabase folder with no match is Info, not Pass  "
+          "<-- pinned defect")
+    big = conflicts(ox_env(extra=[ox_file("f%d.txt" % n)
+                                  for n in range(PROJECT_SCAN_LIMIT)]))
+    check(big["status"] == "Info" and "limit" in big["observed"],
+          "a project folder scan that reaches its limit is Info, not Pass  "
+          "<-- pinned defect")
+    full = conflicts(ox_env(gdb=[ox_file("a%d.gdbtable" % n)
+                                 for n in range(GDB_LIST_LIMIT)]))
+    check(full["status"] == "Info",
+          "and so does a geodatabase listing that reaches its limit")
+    many = conflicts(ox_env(tree=dict([(ox_proj + r"\G%d.gdb" % n, [])
+                                       for n in range(GDB_LIST_MAX + 1)]),
+                            extra=[("G%d.gdb" % n, 0, 1, 0, True)
+                                   for n in range(GDB_LIST_MAX + 1)]))
+    check(many["status"] == "Info",
+          "more .gdb folders than the run opens is Info, not Pass")
+    check(conflicts(ox_env(host=""))["status"] == "Info"
+          and conflicts(ox_env(host=""))["measured"] is False,
+          "an empty COMPUTERNAME is Info: no name is guessed")
+    second = conflicts(ox_env(host="WS01", hostname="NETBIOS9",
+                              gdb=[ox_file("a1-NETBIOS9.gdbtable")]))
+    check(second["status"] == "Warn" and "WS01, NETBIOS9" in second["detail"].replace("\n", " "),
+          "a network host name that differs from COMPUTERNAME is tried too")
+    same = ox_env(host="WS01", hostname="ws01")
+    check(computer_names(same) == ["WS01"],
+          "and the same name in another case is tried once")
+    local = {"recent": [(r"C:\GIS\P\P.aprx", "x", "LOCAL")]}
+    check(conflicts(ox_env(), local)["status"] == "Skipped",
+          "a project outside OneDrive skips DL-15")
+    check(conflicts(ox_env(), {"recent": []})["status"] == "Skipped",
+          "no project at all skips DL-15 too")
+    check(conflicts(ox_env(), {})["status"] == "Info",
+          "a run with no project list at all is Info, not Skipped")
+    for ver, word in (("3.7.1", "unsupported setup"),
+                      ("3.8.0", "merge-conflict risk")):
+        got_ver = conflicts(ox_env(gdb=[ox_file("a1-WS01.gdbtable")],
+                                   reg={PRO_REG_KEY: {"RealVersion": ver}}))
+        check(word in got_ver["impact"],
+              "Pro %s: the conflict-copy text says %r" % (ver, word))
+    check("not read here" in hit["impact"],
+          "and it never claims protected access is on")
+    check("MicrosoftAccount" in hit["fix"],
+          "the fix names the credential refresh Microsoft documents")
+    spied = ox_env(gdb=[ox_file("a1-WS01.gdbtable")])
+    opened_before = len(FakeEnv.opened)
+    conflicts(spied)
+    check(spied.text_reads == [] and spied.zip_reads == []
+          and len(FakeEnv.opened) == opened_before,
+          "DL-15 never opens a file: no text read, no zip read, no program "
+          "launched")
+
+    # ------------------------------------------------ the settings file
+    def su_xml(inner):
+        return ('<?xml version="1.0" encoding="utf-8"?>'
+                '<ArcGISProSettings xmlns="http://schemas.esri.com/'
+                'ProSettings">%s</ArcGISProSettings>' % inner)
+
+    def su_opt(value):
+        return su_xml('<Authentication><OptInOneDrive isLocked="true">%s'
+                      '</OptInOneDrive></Authentication>' % value)
+
+    parsed, bad = parse_settings_config(su_opt("True"))
+    check(parsed == {("Authentication", "OptInOneDrive"): ("True", True)}
+          and bad is False,
+          "the settings file parses to (section, name) with the lock flag")
+    check(parse_settings_config(su_xml(
+        '<!-- <Authentication><OptInOneDrive isLocked="true">true'
+        '</OptInOneDrive></Authentication> -->')) == ({}, False),
+          "a commented-out OptInOneDrive is absent, as in Esri's sample")
+    check(parse_settings_config("<ArcGISProSettings><Authentication>"
+                                "<OptInOneDrive>true</OptInOneDrive>"
+                                "</Authentication></ArcGISProSettings>")
+          == ({}, True),
+          "an element outside the ProSettings namespace is not a setting, and "
+          "a document whose root is outside it is unreadable")
+    check(parse_settings_config(su_xml(
+        '<Authentication><OptInOneDrive xmlns="">true</OptInOneDrive>'
+        '</Authentication>')) == ({}, False),
+          "and neither is a setting that leaves the namespace inside a "
+          "section that has it")
+    check(parse_settings_config("<ArcGISProSettings>")[1] is True
+          and parse_settings_config("")[1] is True
+          and parse_settings_config(None) == ({}, True),
+          "malformed or empty XML is unreadable, never an empty answer")
+    first, _bad = parse_settings_config(su_xml(
+        '<Authentication><OptInOneDrive>true</OptInOneDrive>'
+        '<OptInOneDrive>false</OptInOneDrive></Authentication>'))
+    check(first[("Authentication", "OptInOneDrive")][0] == "true",
+          "the first value of a repeated setting wins")
+    canary_dir = tempfile.mkdtemp()
+    try:
+        canary = os.path.join(canary_dir, "secret.txt")
+        handle = open(canary, "w")
+        handle.write("SECRET-CANARY")
+        handle.close()
+        hostile = ('<?xml version="1.0"?><!DOCTYPE x [<!ENTITY e SYSTEM '
+                   '"file:///%s">]><ArcGISProSettings xmlns="http://schemas.'
+                   'esri.com/ProSettings"><Authentication><OptInOneDrive>'
+                   '&e;</OptInOneDrive></Authentication></ArcGISProSettings>'
+                   % canary.replace("\\", "/"))
+        check("SECRET-CANARY" not in repr(parse_settings_config(hostile)),
+              "an external entity in the settings file is not resolved  "
+              "<-- pinned defect")
+    finally:
+        shutil.rmtree(canary_dir)
+
+    # ---------------------------------------------------- DL-16, by account
+    ox_root = ox_home + r"\OneDrive - Contoso GmbH"
+    admin_dir = r"\\files\proadmin"
+
+    def support(version="3.8.0", kind="Business1", opt=None, admin=admin_dir,
+                folder=ox_root, facts=None, **kw):
+        reg = {PRO_REG_KEY: {"RealVersion": version}}
+        text = {}
+        subkeys = {}
+        real = (admin or "").replace("%PROADMIN%", admin_dir)
+        if kind:
+            reg[ONEDRIVE_ACCOUNTS_KEY + "\\" + kind] = {"UserFolder": folder}
+            subkeys[ONEDRIVE_ACCOUNTS_KEY] = [kind]
+        if admin:
+            reg[PRO_REG_KEY + r"\Settings"] = {"AdminSettingsPath": admin}
+        if admin and opt is not None:
+            named = real.lower().endswith("pro.settingsconfig")
+            text[real if named else ntpath.join(real, "Pro.settingsConfig")] = opt
+        env = FakeEnv(envvars={"SystemDrive": "C:", "PROADMIN": admin_dir},
+                      reg=reg, subkeys=subkeys, text=text, tree={}, **kw)
+        return make_check(**probe_onedrive_support(
+            env, ox_facts if facts is None else facts)), env
+
+    got16, _env = support(opt=su_opt("true"))
+    check(got16["status"] == "Pass" and got16["dataloss"] is True,
+          "Pro 3.8, a work account and OptInOneDrive true is a pass")
+    check(support(opt=su_opt("True"))[0]["status"] == "Pass",
+          "and the spelling True passes too")
+    check(support(opt=su_opt("  TRUE "))[0]["status"] == "Pass",
+          "as does TRUE with white space")
+    off = support(opt=su_opt("false"))[0]
+    check(off["status"] == "Warn" and "OptInOneDrive is false" in off["result"],
+          "OptInOneDrive false is a warning")
+    check(support(opt=su_xml("<Authentication/>"))[0]["status"] == "Warn",
+          "an absent OptInOneDrive is a warning: protected access is an "
+          "administrator setting, so absent means off  <-- pinned defect")
+    check(support(opt=su_xml("<!-- <Authentication><OptInOneDrive>true"
+                             "</OptInOneDrive></Authentication> -->"))[0][
+              "status"] == "Warn",
+          "a commented-out OptInOneDrive is a warning, not a pass")
+    unset = support(admin=None)[0]
+    check(unset["status"] == "Warn" and "no administrator" in unset["result"],
+          "no AdminSettingsPath at all is a warning")
+    old = support(version="3.7.2", opt=su_opt("true"))[0]
+    check(old["status"] == "Warn" and "3.7" in old["result"],
+          "Pro 3.7 with a OneDrive project is a warning whatever the "
+          "settings file says")
+    personal = support(kind="Personal", opt=su_opt("true"))[0]
+    check(personal["status"] == "Warn" and "personal" in personal["result"],
+          "a project under a personal account is a data-loss warning even "
+          "on 3.8 with protected access on")
+    check(personal in act_first([personal]),
+          "and it reaches the act-first list")
+    check("Python" in off["detail"] and "not protected" in off["detail"],
+          "the detail says Python scripts are not protected")
+    check("not synced" not in off["detail"] + off["impact"] + off["fix"],
+          "and the unsourced claim about edits not syncing is gone")
+    unreadable_file = support(opt=None)[0]
+    check(unreadable_file["status"] == "Info"
+          and unreadable_file["measured"] is False,
+          "an AdminSettingsPath whose file is missing is Info")
+    check(support(opt="<ArcGISProSettings>")[0]["status"] == "Info",
+          "and so is one whose file does not parse")
+    check(support(opt=su_opt("maybe"))[0]["status"] == "Info",
+          "and so is an OptInOneDrive that is neither true nor false")
+    named = support(admin=admin_dir + r"\Pro.settingsConfig",
+                    opt=su_opt("true"))
+    check(named[0]["status"] == "Pass" and named[1].text_reads
+          == [admin_dir + r"\Pro.settingsConfig"],
+          "a path that already ends in the file name is read as it is")
+    check(support(admin=r"%PROADMIN%", opt=su_opt("true"))[0]["status"]
+          == "Pass",
+          "variables in AdminSettingsPath are expanded and the folder is "
+          "joined to Pro.settingsConfig")
+    check(support(opt=su_opt("true"))[1].text_reads
+          == [admin_dir + r"\Pro.settingsConfig"],
+          "AdminSettingsPath is treated as a folder  <-- pinned defect")
+    noacct = support(kind=None, opt=su_opt("true"))[0]
+    check(noacct["status"] == "Info" and noacct["measured"] is False
+          and "account type could not be read" in noacct["result"],
+          "no OneDrive account subkey with protection on is Info: account "
+          "type could not be read")
+    stray = support(folder=r"D:\Other", opt=su_opt("true"))[0]
+    check(stray["status"] == "Info" and "unknown" in stray["observed"],
+          "a OneDrive-class path under no account root is Info")
+    check(support(folder=r"D:\Other", opt=su_opt("false"))[0]["status"]
+          == "Warn",
+          "but an explicit OptInOneDrive false is still a warning")
+    check(support(folder=r"D:\Other", opt=su_xml("<Authentication/>"))[0][
+              "status"] == "Info",
+          "an unset OptInOneDrive is no verdict when the account type is "
+          "unknown  <-- pinned defect")
+    nothing = support(kind=None, admin=None)[0]
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "account type could not be read" in nothing["result"],
+          "no account subkey and no AdminSettingsPath on Pro 3.8 is Info, "
+          "not a protected-access warning  <-- pinned defect")
+    check(support(kind=None, admin=None, version="3.7.2")[0]["status"]
+          == "Warn",
+          "but an unknown account on Pro 3.7 is still a warning")
+    check(support(kind=None, opt=su_opt("false"))[0]["status"] == "Warn",
+          "and an explicit false is a warning whatever the account")
+    sibling = support(folder=ox_root[:-1], opt=su_opt("true"))[0]
+    check(sibling["status"] == "Info",
+          "an account root that is only a prefix of the path does not match  "
+          "<-- pinned defect")
+    wrong = dict(ox_facts)
+    wrong["wrong_account"] = True
+    check(support(opt=su_opt("false"), facts=wrong)[0]["status"] == "Info",
+          "on the wrong account the whole answer is Info, because HKCU is "
+          "another user's")
+    check(support(facts={"recent": [(r"C:\GIS\P\P.aprx", "x", "LOCAL")]})[0][
+              "status"] == "Pass",
+          "no OneDrive project is a pass")
+    check(support(facts={"recent": []})[0]["status"] == "Info"
+          and support(facts={})[0]["status"] == "Info",
+          "no project list is Info, never a pass")
+    noversion = support(version=None, opt=su_opt("true"))[0]
+    check(noversion["status"] == "Info",
+          "an unreadable Pro version is Info when nothing else is wrong")
+    check(support(version=None, kind="Personal")[0]["status"] == "Warn",
+          "and a personal account is still a warning")
+    mixed_facts = {"recent": [(ox_aprx, "x", "ONEDRIVE"),
+                              (r"D:\Elsewhere\OneDrive - X\Q\Q.aprx", "x",
+                               "ONEDRIVE")]}
+    check(support(opt=su_opt("true"), facts=mixed_facts)[0]["status"] == "Info",
+          "one project under the account and one under none is Info")
+    check(onedrive_accounts(FakeEnv(
+        subkeys={ONEDRIVE_ACCOUNTS_KEY: ["Personal", "Business2", "Other"]},
+        reg={ONEDRIVE_ACCOUNTS_KEY + r"\Personal": {"UserFolder": r"C:\a"},
+             ONEDRIVE_ACCOUNTS_KEY + r"\Business2": {"UserFolder": r"C:\b"},
+             ONEDRIVE_ACCOUNTS_KEY + r"\Other": {"UserFolder": r"C:\c"}}))
+          == [("Personal", r"C:\a"), ("Business", r"C:\b")],
+          "OneDrive account folders come from Personal and Business<N> only")
+
+    # ------------------------------------------- DL-07, Storage Sense
+    ss_docs = ox_home + r"\OneDrive - Contoso GmbH\Dokumente"
+    ss_projects = ss_docs + r"\ArcGIS\Projects"
+    ss_user = r"HKCU\Software\Microsoft\Windows\CurrentVersion\StorageSense" \
+              r"\Parameters\StoragePolicy"
+
+    def sense(policy=None, user=None, drive="C:", scanned=True, project=None):
+        reg = {r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User "
+               r"Shell Folders": {"Personal": ss_docs}}
+        if policy is not None:
+            reg[STORAGE_SENSE_POLICY_KEY] = policy
+        if user is not None:
+            reg[ss_user] = user
+        tree = {ss_projects: []} if scanned else {}
+        env = FakeEnv(envvars={"SystemDrive": drive}, reg=reg, tree=tree)
+        path = project or ss_projects + r"\Roads\Roads.aprx"
+        facts = {"recent": [(path, "x", "ONEDRIVE")]}
+        return make_check(**probe_placeholders(env, facts))
+
+    both = {"AllowStorageSenseGlobal": 1,
+            "ConfigStorageSenseCloudContentDehydrationThreshold": 30}
+    got07 = sense(both)
+    check(got07["status"] == "Warn" and "can turn" in got07["result"]
+          and got07["dataloss"] is True and "30 day(s)" in got07["observed"],
+          "Storage Sense allowed with a 30-day threshold and a OneDrive "
+          "project on C: is a warning even with no placeholder yet  "
+          "<-- pinned defect")
+    check("keeps Storage Sense" in got07["fix"],
+          "and the fix says the keep-on-device step also stops Storage Sense")
+    check(sense(dict(both, AllowStorageSenseGlobal=0))["status"] == "Pass",
+          "Storage Sense blocked by policy is not a warning")
+    absent_allow = sense({"ConfigStorageSenseCloudContentDehydrationThreshold":
+                          30})
+    check(absent_allow["status"] == "Warn"
+          and "when it runs" in absent_allow["impact"],
+          "an absent Allow value counts as not blocked, and the text says "
+          "when it runs")
+    check(sense(dict(both, ConfigStorageSenseCloudContentDehydrationThreshold=0)
+                )["status"] == "Pass",
+          "a zero threshold never dehydrates")
+    for odd in (400, -1, "30", True):
+        check(sense(dict(both, ConfigStorageSenseCloudContentDehydrationThreshold
+                         =odd))["status"] == "Pass",
+              "a threshold of %r is ignored" % (odd,))
+    check(sense(both, drive="D:")["status"] == "Pass",
+          "with the system drive elsewhere a project on C: is not at risk")
+    off_c = sense(both, project=r"D:\OneDrive - X\P\P.aprx")
+    check(off_c["status"] == "Pass"
+          and "Storage Sense" not in off_c["observed"],
+          "a OneDrive project on D: gets no Storage Sense text at all")
+    check(sense(both, drive="c:\\")["status"] == "Warn",
+          "the system drive is compared without case or a trailing slash")
+    facts_only = sense(user={"256": 30, "StoragePoliciesLastTrigger":
+                             b"\x00\x01", "2048": 0, "4096": b"\x01\x02",
+                             "CloudfilePolicyConsent": 1, "01": 1})
+    check(facts_only["status"] == "Pass"
+          and "01=1, 256=30, 2048=0\n" in facts_only["observed"] + "\n"
+          and "4096" not in facts_only["observed"]
+          and "StoragePolicies" not in facts_only["observed"]
+          and "Cloudfile" not in facts_only["observed"],
+          "user values alone are listed as raw facts, in numeric order, "
+          "without a verdict, and a binary or named value is skipped")
+    check("dehydrat" not in facts_only["observed"].split("this user")[1],
+          "and no user value is labelled as the dehydration setting")
+    quiet = sense()
+    check(quiet["status"] == "Pass"
+          and "Storage Sense" in quiet["observed"],
+          "no policy and no user value on C: still shows the project that "
+          "was considered")
+    no_scan = sense(both, scanned=False)
+    check(no_scan["status"] == "Warn" and "No placeholder scan ran"
+          in no_scan["observed"],
+          "with no project folder to scan, the Storage Sense warning still "
+          "stands and says no scan ran")
+    check(sense(scanned=False)["status"] == "Info",
+          "and with no risk it stays the Info it always was")
+    keep_script = [script for title, what, script in cleanup_scripts(got07)
+                   if title.startswith("Keep the project folder")]
+    check(len(keep_script) == 1
+          and "@(%s)" % _ps_quote(ss_projects + r"\Roads") in keep_script[0],
+          "the keep-on-device script for a Storage Sense warning with no "
+          "placeholder targets the project folder, not the parent of the "
+          "Projects root  <-- pinned defect")
+    with_placeholder = make_check(**decide_placeholders(
+        ["r"], 40, [r"C:\OneDrive\P\a.gdbtable"],
+        sense={"projects": [r"C:\OneDrive\P\P.aprx"], "allow": 1,
+               "days": 30, "user": []}))
+    check(with_placeholder["status"] == "Warn"
+          and "Storage Sense" in with_placeholder["observed"]
+          and "dehydrating" in with_placeholder["fix"],
+          "a real placeholder plus the policy risk is one warning carrying "
+          "both")
+    cut_risk = make_check(**decide_placeholders(
+        ["r"], 40, [], True,
+        sense={"projects": [r"C:\OneDrive\P\P.aprx"], "allow": 1,
+               "days": 30, "user": []}))
+    check(cut_risk["status"] == "Warn"
+          and "today" not in cut_risk["result"]
+          and "40-entry limit" in cut_risk["observed"]
+          and cut_risk["paths"] == [r"C:\OneDrive\P"],
+          "a scan cut at its limit with the Storage Sense risk still warns, "
+          "never calls the unscanned files local, and pins the project folder")
+    check(make_check(**probe_placeholders(FakeEnv(), {}))["status"] == "Info",
+          "a missing project list gives DL-07 no Storage Sense text")
+    check(storage_sense_warns(None) is False
+          and storage_sense_lines(None) == [],
+          "no Storage Sense reading means no warning and no lines")
+
+    # --------------------------------------------------- PF-56, path length
+    pl_home = r"C:\GIS\P"
+    pl_aprx = pl_home + r"\P.aprx"
+
+    def pad(base, total, ext=""):
+        """base + a name so the whole path is exactly total characters."""
+        name = "x" * (total - len(base) - 1 - len(ext))
+        return base + "\\" + name + ext
+
+    class SpyEnv(FakeEnv):
+        roots = []
+
+        def scan(self, root, depth=3, limit=5000):
+            SpyEnv.roots.append(root)
+            return FakeEnv.scan(self, root, depth, limit)
+
+    def lengths(gdb_total=None, file_total=None, aprx=None, long_paths=None,
+                policy=None, recent=True, **kw):
+        tree = {pl_home: [("P.aprx", 1, 1, 0, False)]}
+        gdb = None
+        if gdb_total:
+            gdb = pad(pl_home, gdb_total, ".gdb")
+            tree[pl_home].append((ntpath.basename(gdb), 0, 1,
+                                  kw.pop("gdb_attrs", 0), True))
+            tree[gdb] = []
+            if file_total:
+                tree[gdb].append((ntpath.basename(
+                    pad(gdb, file_total, ".gdbtable")), 1, 1, 0, False))
+        reg = {}
+        if long_paths is not None:
+            reg[LONG_PATHS_KEY] = {"LongPathsEnabled": long_paths}
+        if policy is not None:
+            reg[LONG_PATHS_POLICY_KEY] = {"LongPathsEnabled": policy}
+        env = SpyEnv(reg=reg, tree=tree, unreadable=kw.pop("unreadable", ()),
+                     **kw)
+        project = aprx or pl_aprx
+        facts = {"recent": [(project, "x", "LOCAL")]} if recent else {}
+        return make_check(**probe_path_length(env, facts))
+
+    check(lengths(gdb_total=150, file_total=180)["status"] == "Pass",
+          "paths of 150 and 180 characters pass PF-56")
+    check(lengths(gdb_total=200, file_total=259)["status"] == "Pass",
+          "a geodatabase path of exactly 200 and a file path of exactly 259 "
+          "pass")
+    check(lengths(gdb_total=201)["status"] == "Warn",
+          "a .gdb path of 201 characters is a warning")
+    got56 = lengths(gdb_total=200, file_total=262)
+    check(got56["status"] == "Warn" and "262" in got56["observed"]
+          and got56["dataloss"] is False,
+          "an internal .gdbtable reaching 262 is a warning, and PF-56 is a "
+          "performance check")
+    check(lengths(gdb_total=200, file_total=260)["status"] == "Warn",
+          "one character over 259 for a file is a warning")
+    check(lengths(aprx=pad(pl_home, 201, ".aprx"))["status"] == "Warn",
+          "a project path of 201 characters is a warning")
+    on = lengths(gdb_total=201, long_paths=1)
+    check(on["status"] == "Warn" and "LongPathsEnabled = 1" in on["observed"],
+          "LongPathsEnabled 1 is reported and does not change the verdict")
+    absent = lengths(gdb_total=150)
+    check("<absent> (absent counts as 0)" in absent["observed"],
+          "an absent LongPathsEnabled is shown as absent and counted as 0")
+    check("policy = 1" in lengths(gdb_total=150, policy=1)["observed"],
+          "the policy value is shown when it is set")
+    check("001409" in got56["impact"] and "output path" in got56["impact"]
+          and "003262" not in got56["impact"] + got56["fix"],
+          "the text cites only error 001409 and none of the dropped claims")
+    check(lengths(recent=False)["status"] == "Info"
+          and lengths(recent=False)["measured"] is False,
+          "no project is Info, never a pass")
+    SpyEnv.roots = []
+    lengths(gdb_total=201, file_total=262)
+    check(SpyEnv.roots and all([r.startswith(LONG_PATH_PREFIX)
+                                for r in SpyEnv.roots]),
+          "every listing goes through the extended-length prefix, because a "
+          "plain walk cannot see a path over 259  <-- pinned defect")
+    check(LONG_PATH_PREFIX not in got56["observed"],
+          "and the prefix never reaches the report")
+    check(lengths(gdb_total=201, unreadable=[pl_home])["status"] == "Info",
+          "a project folder that cannot be listed is Info, not a pass")
+    check(lengths(gdb_total=150, gdb_attrs=FILE_ATTRIBUTE_REPARSE_POINT,
+                  file_total=300)["status"] == "Pass",
+          "a geodatabase that is a junction is not followed")
+    check(to_long_path(r"C:\a\..\b") == LONG_PATH_PREFIX + r"C:\b"
+          and to_long_path(r"\\srv\share\x") == LONG_UNC_PREFIX
+          + r"srv\share\x"
+          and to_long_path(LONG_PATH_PREFIX + r"C:\a") == LONG_PATH_PREFIX
+          + r"C:\a"
+          and to_long_path(r"\\.\C:\a") == r"\\.\C:\a"
+          and to_long_path("C:/a/b") == LONG_PATH_PREFIX + r"C:\a\b",
+          "to_long_path prefixes drive and share paths, normalises first, "
+          "and leaves a prefixed path alone")
+    check(from_long_path(LONG_UNC_PREFIX + r"srv\share") == r"\\srv\share"
+          and from_long_path(LONG_PATH_PREFIX + r"C:\a") == r"C:\a"
+          and from_long_path(r"C:\a") == r"C:\a",
+          "from_long_path undoes to_long_path, including the share form")
+    check(path_within(r"C:\A\b", "c:\\a\\") and path_within("c:/a", r"C:\A")
+          and not path_within(r"C:\Ab", r"C:\A") and not path_within("x", ""),
+          "path_within compares whole segments, without case")
+    over_many = [("gdb", pad(pl_home, 201, ".gdb") + "%d" % n)
+                 for n in range(8)]
+    many_over = make_check(**decide_path_length([pl_aprx] * 7, over_many, 0,
+                                                None, 0, False))
+    check("and 2 more" in many_over["observed"]
+          and many_over["observed"].count("\n") < 12,
+          "more than five projects covered are summarised")
+    check(make_check(**decide_path_length(
+        [pl_aprx], [("file", "C:\\" + "a" * 100)], 0, None, 0, True))[
+              "status"] == "Info",
+          "a truncated listing with nothing over the limit is Info")
+    real_hostname = Env().hostname()
+    check(isinstance(real_hostname, str),
+          "the real reading layer returns the host name as text")
+    lp_root = tempfile.mkdtemp()
+    try:
+        limited = os.path.join(lp_root, "limited.txt")
+        handle = open(limited, "w")
+        handle.write("abcdef")
+        handle.close()
+        check(Env().read_text(limited, 3) == "abc"
+              and Env().read_text(limited) == "abcdef",
+              "the real reader honours its byte limit")
+        if os.name == "nt":
+            deep = lp_root
+            while len(deep) < 300:
+                deep = os.path.join(deep, "d" * 40)
+            os.makedirs(to_long_path(deep))
+            marker = open(to_long_path(os.path.join(deep, "a.gdbtable")), "w")
+            marker.close()
+            found, bad, _ = Env().scan(to_long_path(deep), depth=1)
+            check(len(found) == 1 and bad == []
+                  and len(from_long_path(found[0].path)) > 300,
+                  "the real reader lists a file under a folder longer than "
+                  "300 characters through the prefix  <-- pinned defect")
+        else:  # pragma: no cover - POSIX hosts only, coverage runs on Windows
+            check(True, "the long-path listing is Windows-only and is "
+                        "skipped on this host")
+    finally:
+        shutil.rmtree(to_long_path(lp_root) if os.name == "nt" else lp_root)
+
+    # A real link, not a hand-set attribute bit: os.stat follows a junction
+    # and reports its target, so the bit has to come from lstat.
+    class LinkedEnv(FakeEnv):
+        scanned = []
+        isdir = Env.isdir
+
+        def scan(self, root, depth=3, limit=5000):
+            LinkedEnv.scanned.append(from_long_path(root))
+            return Env.scan(self, root, depth, limit)
+
+    lk_root = tempfile.mkdtemp()
+    lk_proj = os.path.join(lk_root, "proj")
+    lk_far = os.path.join(lk_root, "far")
+    lk_links = [os.path.join(lk_proj, "Link.gdb"),
+                os.path.join(lk_proj, "LinkSub")]
+    try:
+        os.makedirs(os.path.join(lk_proj, "Real.gdb"))
+        os.makedirs(lk_far)
+        for name in (os.path.join(lk_proj, "P.aprx"),
+                     os.path.join(lk_proj, "Real.gdb", "a1.gdbtable"),
+                     os.path.join(lk_far, "x-WS01.gdbtable"),
+                     os.path.join(lk_far, "P-WS01.aprx")):
+            open(name, "w").close()
+        made = True
+        for link in lk_links:
+            if os.name == "nt":
+                import subprocess
+                made = made and subprocess.call(
+                    ["cmd", "/c", "mklink", "/J", link, lk_far],
+                    stdout=open(os.devnull, "w")) == 0
+            else:  # pragma: no cover - POSIX hosts only
+                os.symlink(lk_far, link)
+        check(made, "the test built two real links")
+        listed = dict((e.name, e) for e in Env().scan(lk_proj, depth=1)[0])
+        check(listed["Link.gdb"].attrs & FILE_ATTRIBUTE_REPARSE_POINT
+              and listed["Link.gdb"].isdir
+              and not listed["Real.gdb"].attrs & FILE_ATTRIBUTE_REPARSE_POINT,
+              "the real reader marks a junction or symlink as a reparse "
+              "point and an ordinary folder not  <-- pinned defect")
+        lk_env = LinkedEnv(envvars={"COMPUTERNAME": "WS01"},
+                           reg={PRO_REG_KEY: {"RealVersion": "3.8.0"}})
+        lk_aprx = os.path.join(lk_proj, "P.aprx")
+        got15 = make_check(**probe_conflicts(
+            lk_env, {"recent": [(lk_aprx, "x", "ONEDRIVE")]}))
+        check(got15["status"] == "Pass"
+              and not [r for r in LinkedEnv.scanned if r.startswith(lk_links[0])
+                       or r.startswith(lk_links[1])],
+              "DL-15 does not list or follow a real junction  "
+              "<-- pinned defect")
+        del LinkedEnv.scanned[:]
+        probe_path_length(lk_env, {"recent": [(lk_aprx, "x", "LOCAL")]})
+        if os.name == "nt":
+            check(from_long_path(os.path.join(lk_proj, "Real.gdb"))
+                  in LinkedEnv.scanned
+                  and lk_links[0] not in LinkedEnv.scanned,
+                  "PF-56 lists a real geodatabase but not a junction named "
+                  ".gdb  <-- pinned defect")
+        else:  # pragma: no cover - POSIX hosts only
+            # The probe reads Windows paths: it turns every slash into a
+            # backslash, which a POSIX folder walk cannot open.
+            check(True, "the PF-56 link listing is Windows-only and is "
+                        "skipped on this host")
+    finally:
+        for link in filter(os.path.lexists, lk_links):
+            (os.rmdir if os.name == "nt" else os.unlink)(link)
+        shutil.rmtree(lk_root)
+
+    # the rarer branches of the same checks
+    import socket
+    real_gethostname = socket.gethostname
+
+    def no_stack():
+        raise OSError("no network stack")
+    socket.gethostname = no_stack
+    try:
+        check(Env().hostname() == "",
+              "a network stack that cannot name the host gives an empty name, "
+              "which DL-15 then reports as Info")
+    finally:
+        socket.gethostname = real_gethostname
+    partial = conflicts(ox_env(
+        gdb=[ox_file("a1-WS01.gdbtable")]
+        + [ox_file("a%d.gdbtable" % n) for n in range(GDB_LIST_LIMIT)],
+        extra=[("Sub", 0, 1, 0, True)], tree={ox_proj + r"\Sub": []},
+        unreadable=[ox_proj + r"\Sub"]))
+    check(partial["status"] == "Warn" and "stopped at its limit"
+          in partial["observed"] and "unreadable" in partial["observed"],
+          "a warning from a scan that was also incomplete says so")
+    busy = conflicts(ox_env(gdb=[ox_file("a%d.gdbtable" % n)
+                                 for n in range(PROJECT_SCAN_LIMIT + 100)]))
+    check(busy["status"] == "Pass",
+          "a geodatabase with more files than the project budget does not "
+          "make a clean project read as incomplete  <-- pinned defect")
+    crowded = conflicts(ox_env(
+        extra=[("S%d" % n, 0, 1, 0, True) for n in range(GDB_LIST_MAX + 1)]))
+    check(crowded["status"] == "Info",
+          "more subfolders than the run opens is Info, not Pass")
+    linked_sub = conflicts(ox_env(
+        extra=[("Link", 0, 1, FILE_ATTRIBUTE_REPARSE_POINT, True)],
+        tree={ox_proj + r"\Link": [ox_file("Q-WS01.aprx")]}))
+    check(linked_sub["status"] == "Pass",
+          "a subfolder that is a junction is not followed")
+    nopro = conflicts(ox_env(gdb=[ox_file("a1-WS01.gdbtable")],
+                             reg={PRO_REG_KEY: {}}))
+    check(nopro["status"] == "Warn" and "depends on the Pro version"
+          in nopro["impact"],
+          "with the Pro version unreadable the warning claims no support "
+          "level")
+    sub = ox_proj + r"\Sub"
+    twice = ox_env(extra=[("Sub", 0, 1, 0, True)],
+                   tree={sub: [ox_file("Q.aprx"), ox_file("Q-WS01.aprx"),
+                               ("S.gdb", 0, 1, 0, True)]})
+    both_facts = {"recent": [(ox_aprx, "x", "ONEDRIVE"),
+                             (sub + r"\Q.aprx", "x", "ONEDRIVE"),
+                             (sub + r"\R.aprx", "x", "ONEDRIVE")]}
+    got_twice = conflicts(twice, both_facts)
+    check(got_twice["status"] == "Warn"
+          and got_twice["observed"].count("Q-WS01.aprx") == 1
+          and "1 conflict copy(ies)" in got_twice["observed"],
+          "a copy seen from two overlapping project folders is counted once, "
+          "and two projects in one folder scan it once")
+    pl_tree = {pl_home: [("P.aprx", 1, 1, 0, False)]
+               + [("G%d.gdb" % n, 0, 1, 0, True)
+                  for n in range(GDB_LIST_MAX + 1)]}
+    pl_many = make_check(**probe_path_length(
+        FakeEnv(tree=pl_tree), {"recent": [(pl_aprx, "x", "LOCAL"),
+                                           (pl_home + r"\Q.aprx", "x",
+                                            "LOCAL")]}))
+    check(pl_many["status"] == "Info" and "limit" in pl_many["observed"],
+          "more .gdb folders than the run opens is Info for PF-56 as well, "
+          "and two projects in one folder list it once")
+
     # ------------------------------------------------------ end to end, sick
     print("-" * 70)
     print("a whole run against a stand-in workstation")
@@ -11430,7 +15748,7 @@ def _self_test_body():
     document = run(env, opts)
     got = dict([(c["id"], c["status"]) for c in document["checks"]])
     expected_run = {
-        "DL-00": "Pass", "DL-03": "Warn", "DL-05": "Fail", "DL-06": "Fail",
+        "DL-00": "Pass", "DL-03": "Info", "DL-05": "Fail", "DL-06": "Fail",
         "DL-07": "Warn", "DL-08": "Warn", "DL-09": "Warn", "DL-10": "Fail",
         "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Warn",
         "PF-06": "Warn", "PF-07": "Warn", "PF-08": "Warn", "PF-11": "Warn",
@@ -11443,6 +15761,9 @@ def _self_test_body():
         "PF-48": "Warn", "PF-49": "Warn", "PF-50": "Info",
         "PF-34": "Info", "PF-59": "Warn",
         "PF-36": "Info", "PF-41": "Warn",
+        "DL-15": "Warn", "DL-16": "Warn", "PF-56": "Pass",
+        "PF-44": "Warn", "PF-53": "Warn", "PF-58": "Info",
+        "PF-43": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -11451,6 +15772,10 @@ def _self_test_body():
     check("file 3.4.0.55405" in [c for c in document["checks"]
                                  if c["id"] == "PF-04"][0]["result"],
           "the whole run reads the executable's file version into PF-04")
+    check("a00000001-WS01.gdbtable"
+          in by_id(document["checks"], "DL-15")["observed"]
+          and "Pro 3.4" in by_id(document["checks"], "DL-16")["result"],
+          "the sick run names the conflict copy and the Pro version")
     check(len(document["checks"]) == len(expected_run),
           "every registered check produced exactly one record")
     check(len(set([c["id"] for c in document["checks"]]))
@@ -11473,6 +15798,18 @@ def _self_test_body():
           "folder holding unsaved work is a recovery lead and not churn")
     check("PF-06" not in document["act_first"],
           "and the cache check does not, however stale it is")
+    check("1000+ indexed item(s)" in by_id(document["checks"],
+                                           "PF-43")["observed"]
+          and "Settings > " in by_id(document["checks"], "PF-43")["fix"],
+          "the sick workstation's project folder is indexed by Windows "
+          "Search, shown as 1000+ with the exclusion path")
+    check("0x8004131F" in by_id(document["checks"], "PF-08")["result"]
+          and r"Indexed network location: \\<host>\gis" in by_id(
+              document["checks"], "PF-08")["observed"]
+          and r"\\files" not in by_id(document["checks"],
+                                      "PF-08")["observed"],
+          "the sick workstation's indexing task failure and indexed share "
+          "reach the report, with the file server's name left out")
     check(exit_code(document["checks"]) == 2, "the sick run exits 2")
     check(document["applied"] == [],
           "with --apply absent the applied collection stays empty across a "
@@ -11605,8 +15942,8 @@ def _self_test_body():
         other_drive._tree[_norm(path)] = (path, children)
     other_drive._disks[_norm("d:\\")] = (200 * 1024 ** 3, 100 * 1024 ** 3)
     other_run = run(other_drive, opts_with())
-    check("D: 100.00 GB free" in
-          by_id(other_run["checks"], "PF-13")["observed"].replace("D:\\ ", "D: "),
+    check("D:\\ (recent projects) 100.00 GB free" in
+          by_id(other_run["checks"], "PF-13")["observed"],
           "the volume holding the projects is measured as well as the system "
           "volume, because that is the one the caches and the scratch fill")
 
@@ -11882,6 +16219,10 @@ def _self_test_body():
     check(by_id(misrun["checks"], "DL-00")["status"] == "Fail",
           "a second profile carrying Pro data fails the session check in a "
           "whole run, not only in the decision")
+    check(by_id(misrun["checks"], "DL-16")["status"] == "Info"
+          and by_id(misrun["checks"], "DL-16")["measured"] is False,
+          "and DL-16 withholds its answer on that run, because the OneDrive "
+          "account list it would read is the other user's")
     check(misrun["applied"] == [],
           "and every per-user fix is refused under that profile, even with "
           "--apply, rather than reporting success and changing nothing for "
@@ -12031,9 +16372,36 @@ def _self_test_body():
           "with no host named, the database probe is skipped and no packet "
           "leaves the machine")
     check(healthy_status["PF-19"] == "Skipped", "and so is the portal probe")
+    check(healthy_status["DL-15"] == "Skipped"
+          and healthy_status["DL-16"] == "Pass"
+          and healthy_status["PF-56"] == "Pass",
+          "with no OneDrive project, conflict copies are skipped, OneDrive "
+          "support passes, and its short paths pass")
+    check(healthy_status["PF-43"] == "Pass",
+          "and its disabled Windows Search service is a Pass")
     check(healthy["counts"]["Fail"] == 0, "nothing failed")
     check(healthy["counts"]["Warn"] == 0, "and nothing warned")
     check(healthy["fixable"] == [], "so no fix is offered")
+    pass_ids = [c["id"] for c in healthy["checks"] if c["status"] == "Pass"]
+    check(all([c["fix"] in ("", NO_ACTION) and c["autofixable"] is False
+               for c in healthy["checks"] if c["status"] == "Pass"]),
+          "no Pass record carries fix advice or an apply offer, only an empty "
+          "fix or \"No action needed.\"  <-- pinned defect")
+    check(not [c for c in healthy["checks"]
+               if c["status"] == "Pass" and "--apply" in c["fix"]],
+          "and none of them mentions --apply  <-- pinned defect")
+    # The healthy machine has one graphics adapter, so its PF-11 is Info; the
+    # PF-11 Pass is built with two adapters.
+    two_card_pass = decide_gpu_preference(
+        r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe", GPU_PREFERENCE_WANTED,
+        adapters=["NVIDIA RTX A2000", "Intel UHD Graphics"])
+    check(all([cid in pass_ids and by_id(healthy["checks"], cid)["fix"]
+               == NO_ACTION for cid in ("PF-06", "PF-30", "PF-31")])
+          and two_card_pass["status"] == "Pass"
+          and two_card_pass["fix"] == NO_ACTION
+          and two_card_pass["autofixable"] is False,
+          "PF-06, PF-11, PF-30 and PF-31 are the Pass records that used to "
+          "carry advice, and they say so plainly")
     check(len([n for n in healthy["notes"] if n.startswith("skip [AP-02]")]) == 1,
           "the graphics fix reports itself already healthy rather than silently "
           "doing nothing")
@@ -12054,6 +16422,12 @@ def _self_test_body():
           "unreadable memory is Info, not a hardware verdict")
     check(bare_status["DL-06"] == "Info", "unreadable redirection is Info")
     check(bare_status["PF-15"] == "Info", "an unreadable power plan is Info")
+    check(bare_status["DL-15"] == "Skipped" and bare_status["DL-16"] == "Info"
+          and bare_status["PF-56"] == "Info",
+          "with no project list the OneDrive and path-length checks "
+          "answer Skipped or Info, never a verdict")
+    check(bare_status["PF-43"] == "Skipped",
+          "a Windows Search service that is not there is Skipped, not a Pass")
     check(sorted([cid for cid, status in bare_status.items()
                   if status in DETERMINED]) == ["DL-12"],
           "exactly one check can still answer on a machine that reads back "
@@ -12536,6 +16910,47 @@ def _self_test_body():
         check(live.read_text(os.path.join(root, "a.txt"), 2) == "he",
               "a read can be bounded, and a longer file comes back cut off")
 
+        # P11: a tree deeper than 260 characters, for real. Windows only,
+        # because the limit and the prefix exist only there.
+        if os.name == "nt":
+            long_root = tempfile.mkdtemp(prefix="prostall-long-")
+            try:
+                leaf = long_root
+                for _ in range(5):
+                    leaf = os.path.join(leaf, "d" * 60)
+                os.makedirs(to_long_path(leaf))
+                deep_file = os.path.join(leaf, "deep.txt")
+                handle = io.open(to_long_path(deep_file), "w")
+                handle.write(u"deep")
+                handle.close()
+                deep, deep_bad, _ = live.scan(long_root, depth=10)
+                check(len(deep_file) > 300,
+                      "the test tree is longer than 300 characters")
+                check(len(deep) == 6 and deep_bad == [],
+                      "a walk reaches every entry of a tree past 260 "
+                      "characters and none is unreadable  <-- pinned defect")
+                check([e.path for e in deep if e.name == "deep.txt"]
+                      == [deep_file]
+                      and not [e for e in deep if e.path.startswith("\\\\?\\")],
+                      "and the paths it hands back carry no prefix  "
+                      "<-- pinned defect")
+                check(live.read_text(deep_file) == "deep",
+                      "a file past 260 characters is read through the "
+                      "prefix  <-- pinned defect")
+                check(live.scan(to_long_path(long_root), depth=10)[0][0].path
+                      .startswith("\\\\?\\"),
+                      "a root that already carries the prefix keeps it in "
+                      "the paths, because only an added prefix is stripped")
+                check(live.scan(long_root, depth=2)[0][-1].isdir
+                      and len(live.scan(long_root, depth=2)[0]) == 2,
+                      "the depth bound counts from the real root, not from "
+                      "the prefix")
+            finally:
+                shutil.rmtree(to_long_path(long_root), ignore_errors=True)
+        else:
+            check(True, "the long-path walk is Windows only, so it is skipped "
+                        "on this system")
+
         live.rename(sub, sub + "-aside")
         check(live.isdir(sub + "-aside") and not live.isdir(sub),
               "renaming a folder aside moves it and leaves nothing behind, "
@@ -12546,6 +16961,22 @@ def _self_test_body():
               "a real volume reports a real size and a real free space")
         check(live.disk(os.path.join(root, "nope", "nope")) is None,
               "and a volume that is not there reports nothing")
+        check((live.disk(root, 5.0) or (0,))[0] == usage[0]
+              and live.disk(os.path.join(root, "nope", "nope"), 5.0) is None,
+              "and the same read with a timeout answers the same")
+        import time as _time
+        real_usage = shutil.disk_usage
+        shutil.disk_usage = lambda path: _time.sleep(2)
+        try:
+            started = _time.time()
+            hung = live.disk(root, 0.05)
+            quick = _time.time() - started < 1.5
+        finally:
+            shutil.disk_usage = real_usage
+        check(hung is None and quick,
+              "a volume that never answers is given up on at the timeout and "
+              "reads as nothing, so a dead share cannot hang the run  "
+              "<-- pinned defect")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -12623,6 +17054,7 @@ def _self_test_body():
           "off Windows every Windows read answers absence, never a guess")
     check(offline.defender_preferences()[0] is None
           and offline.nic_power()[1] and offline.smb_client()[1]
+          and offline.offline_files()[1]
           and offline.events("System", "*", 1)[1],
           "and the PowerShell and event log reads answer a reason, not an "
           "empty result")
@@ -12645,8 +17077,14 @@ def _self_test_body():
           "a script that throws is a reason, not an empty answer")
     check(live._powershell_json("Write-Output 'not json'")[1],
           "and output that is not JSON is a reason too")
-    for name in ("defender_preferences", "nic_power", "smb_client"):
+    for name in ("defender_preferences", "nic_power", "smb_client",
+                 "offline_files", "index_task_state"):
         data, reason = getattr(live, name)()
+        check((data is None) != (reason is None),
+              "the %s read on this machine answers data or a reason" % name)
+    for name in ("physical_disks", "bitlocker"):
+        data, reason = getattr(live, name)(
+            [(os.environ.get("SystemDrive") or "C:").upper()])
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
     check(live.events("Prostall-No-Such/Log", "*", 1)[1],
@@ -13277,6 +17715,116 @@ def _self_test_body():
           "a drive query that fails is no drives")
     check(isinstance(live.network_drives(), list),
           "and the real query answers a list on either platform")
+
+    # the service control manager, answered by a stand-in
+    def advapi_fake(state, fail=None):
+        closed = []
+
+        def open_manager(machine, database, access):
+            return None if fail == "manager" else 111
+
+        def open_service(manager, name, access):
+            return None if fail == "service" or name != "WSearch" else 222
+
+        def query(handle, pointer):
+            if fail == "query":
+                return 0
+            pointer.contents[1] = state     # dwCurrentState
+            return 1
+
+        def close(handle):
+            closed.append(handle)
+            return 1
+
+        return closed, types.SimpleNamespace(
+            OpenSCManagerW=open_manager, OpenServiceW=open_service,
+            QueryServiceStatus=query, CloseServiceHandle=close)
+
+    def with_advapi(lib, fn):
+        """fn() with ctypes.WinDLL answering lib, then put back as it was.
+
+        Env.service_state loads advapi32 through ctypes.WinDLL, which ctypes
+        has only on Windows, so the restore removes the name when there was
+        none, as with_windll does.
+        """
+        saved = vars(ctypes).get("WinDLL", absent)
+        ctypes.WinDLL = lambda name, use_last_error=False: lib
+        try:
+            return fn()
+        finally:
+            vars(ctypes).pop("WinDLL", None)
+            vars(ctypes).update(
+                dict([("WinDLL", saved)][:int(saved is not absent)]))
+
+    closed, fake_scm = advapi_fake(4)
+    check(with_advapi(fake_scm,
+                      lambda: winenv.service_state("WSearch")) == 4
+          and closed == [222, 111],
+          "the service state is the number the control manager gives, and "
+          "both handles are closed, the service first")
+    closed, fake_scm = advapi_fake(1)
+    check(with_advapi(fake_scm,
+                      lambda: winenv.service_state("NoSuchService")) is None
+          and closed == [111],
+          "a service that is not installed is None, and the manager handle "
+          "is still closed")
+    closed, fake_scm = advapi_fake(1, fail="manager")
+    check(with_advapi(fake_scm,
+                      lambda: winenv.service_state("WSearch")) is None
+          and closed == [],
+          "a control manager that will not open is None")
+    closed, fake_scm = advapi_fake(1, fail="query")
+    check(with_advapi(fake_scm,
+                      lambda: winenv.service_state("WSearch")) is None
+          and closed == [222, 111],
+          "a status query that fails is None, with both handles closed")
+    check(with_advapi(types.SimpleNamespace(),
+                      lambda: winenv.service_state("WSearch")) is None,
+          "and a Windows without the service API is None, not a traceback")
+    check(offline.service_state("WSearch") is None
+          and offline.search_index_counts([r"C:\GIS"])[0] is None
+          and offline.index_task_state()[0] is None,
+          "off Windows the service, the index and the task all answer "
+          "unknown")
+    state = live.service_state("ProstallNoSuchService")
+    check(state is None, "a service that does not exist is unknown here too")
+    state = live.service_state("WSearch")
+    check(state is None or isinstance(state, int),
+          "and the real Windows Search answers a number or unknown")
+
+    class Scripted(Env):
+        windows = True
+
+        def __init__(self, answer):
+            self.answer = answer
+            self.scripts = []
+
+        def _powershell_json(self, script):
+            self.scripts.append(script)
+            return self.answer
+
+    roots_two = [r"C:\GIS", r"D:\Maps"]
+    check(Scripted(([3, 0], None)).search_index_counts(roots_two)
+          == ({r"C:\GIS": 3, r"D:\Maps": 0}, None),
+          "the counts come back keyed by the folder they were asked about")
+    check(Scripted((None, "blocked")).search_index_counts(roots_two)
+          == (None, "blocked"),
+          "a query PowerShell refused is its reason, not an empty count")
+    for odd_answer in ([3], {"a": 1}, ["x", "y"], 5):
+        check(Scripted((odd_answer, None)).search_index_counts(roots_two)[0]
+              is None,
+              "an answer of %r that is not one count per folder is refused"
+              % (odd_answer,))
+    task_script = Scripted(({"tasks": [], "working_set": []}, None))
+    check(task_script.index_task_state()[0] == {"tasks": [], "working_set": []}
+          and "ArcGIS*Indexing*" in task_script.scripts[0]
+          and "Author" not in task_script.scripts[0]
+          and "$_.Name" not in task_script.scripts[0]
+          and "TaskPath" not in task_script.scripts[0]
+          and "tasklist" not in task_script.scripts[0].lower(),
+          "the task read matches the name by wildcard with no path, and "
+          "never reads the task's name or author, which carry the account  "
+          "<-- pinned defect")
     mapped = fake_healthy()
     mapped._netdrives = ["H:"]
     shell_key = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
@@ -13332,7 +17880,7 @@ def _self_test_body():
         fake_healthy(), "Roads", [("a00000001.gdbtable", 4096, 1, 0, False)]),
         {})
     check(local_record["status"] == "Pass"
-          and "4 entries" in local_record["observed"],
+          and "4 entries" in _join(local_record["observed"]),
           "a .gdb whose files are all local passes, and its files count as "
           "inspected")
     big_record = probe_placeholders(with_project(
@@ -14827,8 +19375,14 @@ def _self_test_body():
         python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
         **kw)))
     check(gp()["status"] == "Pass", "a clean setup passes")
+    check(gp()["fix"] == NO_ACTION and gp()["autofixable"] is False,
+          "with no fix advice, where it used to tell a healthy machine to "
+          "remove a Python variable  <-- pinned defect")
     check(gp(python_vars=[("user", "PYTHONPATH", r"C:\Python27")])["status"]
           == "Warn", "a PYTHONPATH set for every program warns")
+    check("scripts in the HTML report"
+          in gp(python_vars=[("user", "PYTHONPATH", r"C:\Python27")])["fix"],
+          "and its fix is still the cleanup steps")
     check(gp(clones=[("old", "3.2")], active_env=r"C:\x\old")["status"]
           == "Warn",
           "Pro pointed at a clone from an older release warns")
@@ -14876,6 +19430,36 @@ def _self_test_body():
     check(odbc()["status"] == "Pass",
           "Windows' own \"SQL Server\" driver beside a supported one is not "
           "a second version  <-- pinned defect")
+    check(odbc()["fix"] == NO_ACTION,
+          "and a pass has no fix advice, where it used to say to turn ODBC "
+          "tracing off while tracing was off  <-- pinned defect")
+    old_only = odbc(drivers=["SQL Server Native Client 11.0",
+                             "ODBC Driver 18 for SQL Server"])
+    check("tracing" not in old_only["fix"].lower()
+          and "remove an older" in old_only["fix"],
+          "an older driver alone is not told to turn tracing off  "
+          "<-- pinned defect")
+    traced = odbc(traces=[("user", "k")])
+    check("tracing off" in traced["fix"]
+          and "older" not in traced["fix"]
+          and "install" not in traced["fix"],
+          "tracing on alone says to turn it off and nothing about drivers")
+    both = odbc(traces=[("user", "k")],
+                drivers=["SQL Server Native Client 11.0",
+                         "ODBC Driver 18 for SQL Server"])
+    check("tracing off" in both["fix"] and "remove an older" in both["fix"],
+          "tracing and an older driver together get both steps")
+    no_driver = odbc(drivers=["SQL Server"], sql_server_named=True)
+    check("install ODBC Driver 18" in no_driver["fix"]
+          and "tracing" not in no_driver["fix"].lower(),
+          "a named SQL Server with no supported driver is told to install "
+          "one, not to turn tracing off  <-- pinned defect")
+    info_driver = odbc(drivers=["SQL Server"])
+    check(info_driver["status"] == "Info"
+          and "If the geodatabase is SQL Server" in info_driver["fix"]
+          and "tracing" not in info_driver["fix"].lower(),
+          "and with no host named the Info advice is conditional on SQL "
+          "Server  <-- pinned defect")
     check(odbc(drivers=["ODBC Driver 17 for SQL Server",
                         "ODBC Driver 18 for SQL Server"])["status"] == "Pass",
           "two supported drivers side by side pass")
@@ -16964,6 +21548,486 @@ def _self_test_body():
                                     clones=[("old", "3.2")],
                                     active_env=None)["result"],
           "an old clone and an archive are both said in one Info result")
+
+    # ------------------------------------------------ where Pro's files live
+    print("-" * 70)
+    print("where Pro's files live: disk type, temporary folders, BitLocker, "
+          "cache location")
+    st_home = r"C:\Users\editor"
+    st_temp = st_home + r"\AppData\Local\Temp"
+    st_user_env, st_machine_env = [key for _scope, key in ENVIRONMENT_KEYS]
+    st_cache_key = r"HKCU\Software\ESRI\ArcGISPro\Settings"
+
+    # PF-44: the disk type under each folder
+    st_ssd, st_hdd = (4, 17), (3, 11)
+    st_pair = [("C:", ["system drive"]), ("D:", ["cache"])]
+
+    def st_media(volumes, disks, network=()):
+        return make_check(**decide_media(volumes, disks, None, list(network)))
+
+    check(st_media(st_pair, {"C:": [st_ssd], "D:": [(5, 17)]})["status"]
+          == "Pass",
+          "every drive on an SSD or storage-class memory passes")
+    st_on_hdd = st_media(st_pair, {"C:": [st_ssd], "D:": [st_hdd]})
+    check(st_on_hdd["status"] == "Warn"
+          and "D: (cache) is on a hard disk" in st_on_hdd["result"],
+          "a cache on a hard disk warns and names its role")
+    check(st_media([("C:", ["TEMP"])], {"C:": [st_hdd]})["status"] == "Warn"
+          and st_media([("C:", ["ARCTMPDIR"])],
+                       {"C:": [st_hdd]})["status"] == "Warn",
+          "a hard disk under TEMP or ARCTMPDIR alone warns")
+    check(st_media([("C:", ["project"])], {"C:": [st_hdd]})["status"] == "Warn",
+          "and so does one under a project being edited")
+    st_listed = st_media([("C:", ["system drive", "Pro install folder"])],
+                         {"C:": [st_hdd]})
+    check(st_listed["status"] == "Info" and "hard disk" in st_listed["result"],
+          "a hard disk under the system drive or the install folder alone is "
+          "listed and not graded")
+    st_usb = st_media([("E:", ["project"])], {"E:": [(4, 7)]})
+    check(st_usb["status"] == "Warn" and "USB" in st_usb["result"],
+          "a USB bus warns even when the media type says SSD, because a USB "
+          "SSD still reports a USB bus  <-- pinned defect")
+    check(st_media([("E:", ["system drive"])], {"E:": [(4, 7)]})["status"]
+          == "Warn", "and it warns under any role, not only the graded ones")
+    st_virtual = st_media(st_pair, {"C:": [st_ssd], "D:": [(0, 17)]})
+    check(st_virtual["status"] == "Info" and st_virtual["measured"] is True
+          and "unspecified" in st_virtual["result"],
+          "media type 0, which a virtual machine reports, is Info and not a "
+          "verdict")
+    check(st_media(st_pair, {"C:": [st_ssd], "D:": [st_ssd, st_hdd]})["status"]
+          == "Warn",
+          "a volume over several disks takes its worst one, so one hard disk "
+          "warns")
+    st_missing = st_media(st_pair, {"C:": [st_ssd]})
+    check(st_missing["status"] == "Info" and "D:" in st_missing["result"]
+          and st_missing["measured"] is True,
+          "a drive letter no disk was matched to is Info and never Pass  "
+          "<-- pinned defect")
+    check(st_media(st_pair, {"C:": [st_ssd], "D:": []})["status"] == "Info"
+          and st_media(st_pair, {})["measured"] is False,
+          "an empty disk list is the same, and when no drive matched anything "
+          "nothing was measured")
+    check(st_media([("C:", ["cache"]), ("D:", ["project"])],
+                   {"C:": [st_hdd]})["status"] == "Warn",
+          "a warning stands even when another drive matched no disk")
+    st_blocked = make_check(**decide_media(st_pair, None,
+                                           "PowerShell is blocked", []))
+    check(st_blocked["status"] == "Info" and st_blocked["measured"] is False
+          and "PowerShell is blocked" in st_blocked["observed"],
+          "a disk read that failed is Info, not measured, and says why")
+    check(st_media([], {}, [("cache", r"\\fs01\c")])["measured"] is False,
+          "with no local drive there is nothing to measure")
+    st_net = st_media(st_pair, {"C:": [st_ssd], "D:": [st_ssd]},
+                      [("cache", r"\\fs01\cache")])
+    check(st_net["status"] == "Pass" and "on the network" in st_net["observed"],
+          "a folder on a share is listed as having no local disk, and does "
+          "not stop the local drives from passing")
+    check(normalize_physical_disks({"c:": {"media": 4, "bus": 17},
+                                    "D:": [{"media": 3, "bus": 11}]})
+          == {"C:": [(4, 17)], "D:": [(3, 11)]},
+          "the disk read accepts one disk bare or several listed, whatever "
+          "the case of the letter")
+    check(normalize_physical_disks({"C:": [{"media": "SSD", "bus": 17},
+                                           {"media": True, "bus": 17},
+                                           {"media": 4}, "junk"]})
+          == {"C:": []} and normalize_physical_disks([1]) is None,
+          "an entry that is not two whole numbers is dropped, because the "
+          "enum names Get-PhysicalDisk prints are not numbers  "
+          "<-- pinned defect")
+
+    st_roles_env = FakeEnv(
+        envvars={"SystemDrive": "C:", "USERPROFILE": st_home,
+                 "TEMP": st_temp, "LOCALAPPDATA": st_home + r"\AppData\Local"},
+        reg={PRO_REG_KEY: {"InstallDir": "C:\\Program Files\\ArcGIS\\Pro\\",
+                           "PythonCondaRoot": r"D:\Conda"},
+             st_cache_key: {"Cache Path": r"E:\Cache"},
+             st_user_env: {"ARCTMPDIR": r"Z:\Scratch", "TMP": r"F:\Temp",
+                           "TEMP": r"F:\Temp"}},
+        netdrives=["Z:"],
+        ps={"physical_disks": (dict([(d, [st_ssd]) for d in
+                                     ("C:", "E:", "F:", "D:", "G:")]), None),
+            "bitlocker": (dict([(d, (2, None)) for d in
+                                ("C:", "E:", "F:", "D:", "G:")]), None)})
+    st_roles_facts = {"recent": [(r"G:\Work\a.aprx", "t", "LOCAL"),
+                                 (r"Z:\Net\b.aprx", "t", "NETWORK"),
+                                 (r"\\fs01\p\c.aprx", "t", "NETWORK")]}
+    st_volumes, st_remote = storage_roles(st_roles_env, st_roles_facts)
+    check([v[0] for v in st_volumes] == ["C:", "E:", "F:", "D:", "G:"]
+          and st_volumes[0][1] == ["system drive", "Pro install folder"]
+          and st_volumes[2][1] == ["TEMP"],
+          "the drives are the system drive, the install folder, the cache, "
+          "TEMP, the conda root and each local project, once each, with "
+          "their roles")
+    check(st_remote == [("ARCTMPDIR", r"Z:\Scratch")],
+          "a scratch folder on a mapped drive is a share, and a project on "
+          "one is not a local project")
+    st_media_record = make_check(**probe_media(st_roles_env, st_roles_facts))
+    check(st_roles_env.asked == [("physical_disks",
+                                  ["C:", "E:", "F:", "D:", "G:"])]
+          and st_media_record["status"] == "Pass",
+          "only local letters are asked about: the mapped Z: never reaches "
+          "the disk read")
+    check(storage_roles(st_roles_env, st_roles_facts)
+          is st_roles_facts["storage_volumes"],
+          "the drive set is worked out once and kept in facts for PF-58")
+    st_per_user = storage_roles(FakeEnv(
+        envvars={"SystemDrive": "C:"},
+        reg={PRO_USER_KEY: {"InstallDir": r"H:\Apps\ArcGIS\Pro",
+                            "PythonCondaRoot": r"H:\Apps\Conda"}}), {})[0]
+    check(("H:", ["Pro install folder", "conda environments"]) in st_per_user,
+          "a per-user Pro install is a drive Pro uses, read from the user "
+          "hive as the other Pro checks read it  <-- pinned defect")
+    check(make_check(**probe_media(FakeEnv(envvars={"SystemDrive": "C:"}),
+                                   {}))["measured"] is False,
+          "a stand-in with no disk read answers not measured, never a verdict")
+
+    # the disk and BitLocker reads: letters travel in the environment
+    st_seen = []
+
+    class SpyEnv(Env):
+        windows = True
+        answer = ({"C:": [{"media": 4, "bus": 17}], "D:": {"media": 3,
+                                                           "bus": 11}}, None)
+        admin = False
+
+        def elevated(self):
+            return self.admin
+
+        def _powershell_json(self, script):
+            st_seen.append((os.environ.get("PROSTALL_DRIVES"), script))
+            return self.answer
+
+    st_spy = SpyEnv()
+    os.environ["PROSTALL_DRIVES"] = "kept"
+    try:
+        st_disks = st_spy.physical_disks(["C:", "d:", "Q;calc", "D:", "Q:"])
+        check(st_seen[-1][0] == "C:,D:,Q:" and "Q:" not in st_seen[-1][1]
+              and st_disks == ({"C:": [(4, 17)], "D:": [(3, 11)]}, None),
+              "the drive letters go to PowerShell in an environment variable "
+              "and not in the script text, and only a letter and a colon "
+              "gets through  <-- pinned defect")
+        check(os.environ.get("PROSTALL_DRIVES") == "kept",
+              "and the variable that was there before is put back")
+    finally:
+        os.environ.pop("PROSTALL_DRIVES", None)
+    st_spy.physical_disks(["C:"])
+    check("PROSTALL_DRIVES" not in os.environ,
+          "when there was none before, none is left behind")
+    st_spy.answer = (None, "boom")
+    check(st_spy.physical_disks(["C:"]) == (None, "boom")
+          and st_spy.bitlocker(["C:"]) == (None, "boom"),
+          "a failed read passes its reason on")
+    st_spy.answer = ([1, 2], None)
+    check(st_spy.physical_disks(["C:"])[0] is None
+          and st_spy.bitlocker(["C:"])[0] is None,
+          "and an answer that is not a map of drives is a reason, not data")
+    st_spy.answer = ({"C:": {"shell": 1, "method": 6},
+                      "D:": {"shell": "", "method": None}}, None)
+    st_spy.bitlocker(["C:"])
+    st_plain_script = st_seen[-1][1]
+    st_spy.admin = True
+    st_rows = st_spy.bitlocker(["C:"])
+    check(st_rows == ({"C:": (1, 6), "D:": (None, None)}, None),
+          "the BitLocker read keeps whole numbers and turns an empty value "
+          "into unknown")
+    check("MicrosoftVolumeEncryption" not in st_plain_script
+          and "MicrosoftVolumeEncryption" in st_seen[-1][1]
+          and "Get-BitLockerVolume" not in st_seen[-1][1],
+          "the encryption method is asked for only when elevated, and not "
+          "through Get-BitLockerVolume, which Home and some servers lack")
+    st_off = Env()
+    st_off.windows = False
+    check(st_off.physical_disks(["C:"])[1] and st_off.bitlocker(["C:"])[1],
+          "off Windows both reads answer a reason")
+    check(normalize_bitlocker({"c:": {"shell": True, "method": "6"}})
+          == {"C:": (None, None)} and normalize_bitlocker(None) is None,
+          "a value that is not a whole number is unknown, and a bool is not "
+          "a number")
+
+    # PF-58: BitLocker, never a Warn
+    st_bl_vols = [("C:", ["system drive"]), ("D:", ["cache"])]
+    st_bl = lambda rows, vols=st_bl_vols: make_check(
+        **decide_bitlocker(vols, rows, None))
+    check(st_bl({"C:": (1, None), "D:": (2, None)})["status"] == "Info",
+          "protection on is Info")
+    check(st_bl({"C:": (2, None), "D:": (2, None)})["status"] == "Pass",
+          "protection off on every drive passes")
+    check(st_bl({"C:": (3, None), "D:": (5, None)})["status"] == "Info",
+          "values 3 and 5 also read as protection on")
+    st_unknown = st_bl({"C:": (9, None), "D:": (9, None)})
+    check(st_unknown["status"] == "Info" and st_unknown["measured"] is False,
+          "a value nobody can read is Info and not measured")
+    check(st_bl({"C:": (2, None), "D:": (None, None)})["status"] == "Info"
+          and st_bl({"C:": (2, None)})["measured"] is False,
+          "an off drive beside an unknown one is not a Pass, and a drive the "
+          "read left out is unknown  <-- pinned defect")
+    check(st_bl({"C:": (1, None), "D:": (9, None)})["measured"] is True,
+          "a drive on beside an unknown one is still a fact")
+    check("XTS-AES 128" in st_bl({"C:": (1, 6), "D:": (2, None)})["observed"],
+          "an elevated read shows the method")
+    st_hw = st_bl({"C:": (1, 5), "D:": (2, None)})
+    check("hardware encryption" in st_hw["observed"]
+          and "no speed" in st_hw["result"],
+          "method 5 is hardware encryption and costs no speed")
+    check("unknown method" in st_bl({"C:": (1, 99), "D:": (2, None)})["observed"],
+          "a method outside 0 to 7 is called unknown and does not raise")
+    check("administrator" in st_bl({"C:": (1, None), "D:": (2, None)})["observed"],
+          "without elevation the method is said to need it")
+    st_down = make_check(**decide_bitlocker(st_bl_vols, None, "COM is blocked"))
+    check(st_down["status"] == "Info" and st_down["measured"] is False
+          and "COM is blocked" in st_down["observed"],
+          "a read that failed is Info and not measured")
+    check(make_check(**decide_bitlocker([], {}, None))["measured"] is False,
+          "no local drive means nothing was read")
+    st_words = " ".join([" ".join(["%s" % v for v in rec.values()]).lower()
+                         for rec in [
+                             decide_bitlocker(st_bl_vols, rows, why)
+                             for rows, why in (
+                                 ({"C:": (1, 6), "D:": (2, None)}, None),
+                                 ({"C:": (1, 5), "D:": (2, None)}, None),
+                                 ({"C:": (2, None), "D:": (2, None)}, None),
+                                 ({"C:": (9, None), "D:": (None, None)}, None),
+                                 (None, "COM is blocked"))]])
+    check(not [w for w in ("turn off", "decrypt", "disable", "switch off")
+               if w in st_words],
+          "no BitLocker text suggests undoing the encryption")
+    check(st_bl({"C:": (1, 6), "D:": (1, 7)})["status"] != "Warn"
+          and "Warn" not in [decide_bitlocker(st_bl_vols, rows, None)["status"]
+                             for rows in ({"C:": (9, None)}, {"C:": (1, 0)})],
+          "BitLocker is never a Warn")
+    st_bl_probe = make_check(**probe_bitlocker(st_roles_env, st_roles_facts))
+    check(st_bl_probe["status"] == "Pass"
+          and st_roles_env.asked[-1] == ("bitlocker",
+                                         ["C:", "E:", "F:", "D:", "G:"]),
+          "the BitLocker probe asks about the same local drives as PF-44")
+
+    # PF-53: TEMP, TMP and ARCTMPDIR
+    def st_temp_env(user=None, machine=None, envvars=None, dirs=(), net=()):
+        base = {"USERPROFILE": st_home}
+        base.update(envvars or {})
+        return FakeEnv(envvars=base,
+                       reg={st_user_env: dict(user or {}),
+                            st_machine_env: dict(machine or {})},
+                       tree=dict([(d, []) for d in dirs]), netdrives=net)
+
+    def st_temp_rec(**kw):
+        return make_check(**probe_temp(st_temp_env(**kw), {}))
+
+    st_plain = {"TEMP": r"%USERPROFILE%\AppData\Local\Temp",
+                "TMP": r"%USERPROFILE%\AppData\Local\Temp"}
+    check(st_temp_rec(user=st_plain, dirs=[st_temp])["status"] == "Pass",
+          "TEMP and TMP at the profile default, expanded from %USERPROFILE%, "
+          "pass")
+    st_unc = st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"\\fs01\scratch"),
+                         dirs=[st_temp])
+    check(st_unc["status"] == "Warn" and "network" in st_unc["result"],
+          "ARCTMPDIR on a share warns")
+    check(st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"Z:\Scratch"),
+                      dirs=[st_temp], net=["Z:"])["status"] == "Warn",
+          "and so does one on a mapped drive")
+    st_gone = st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"D:\Scratch"),
+                          dirs=[st_temp])
+    check(st_gone["status"] == "Warn" and "does not exist" in st_gone["result"],
+          "ARCTMPDIR on a folder that does not exist warns")
+    st_here = st_temp_rec(user=dict(st_plain, ARCTMPDIR=r"D:\Scratch"),
+                          dirs=[st_temp, r"D:\Scratch"])
+    check(st_here["status"] == "Pass"
+          and "D:\\Scratch, from ARCTMPDIR" in st_here["observed"],
+          "an existing local ARCTMPDIR passes, and wins over TMP and TEMP")
+    st_moved = st_temp_rec(user={"TEMP": r"D:\Temp", "TMP": r"D:\Temp"},
+                           dirs=[r"D:\Temp"])
+    check(st_moved["status"] == "Info" and "moved" in st_moved["result"]
+          and "Esri" not in st_moved["result"],
+          "TEMP moved to another local drive is Info, and does not say Esri "
+          "forbids it")
+    st_cloud = st_temp_rec(
+        user={"TEMP": st_home + r"\OneDrive\Temp",
+              "TMP": st_home + r"\OneDrive\Temp"},
+        envvars={"OneDrive": st_home + r"\OneDrive"},
+        dirs=[st_home + r"\OneDrive\Temp"])
+    check(st_cloud["status"] == "Warn" and "OneDrive" in st_cloud["result"],
+          "TEMP inside OneDrive warns")
+    for st_bad, st_why in (("", "is empty"), ("scratch", "not a full path"),
+                           (r"%NOPE%\x", "cannot expand")):
+        st_bad_rec = st_temp_rec(user=dict(st_plain, ARCTMPDIR=st_bad),
+                                 dirs=[st_temp])
+        check(st_bad_rec["status"] == "Warn" and st_why in st_bad_rec["result"],
+              "an ARCTMPDIR that %s warns" % st_why)
+    st_only = st_temp_rec(user=st_plain, envvars={"ARCTMPDIR": r"D:\Scratch"},
+                          dirs=[st_temp, r"D:\Scratch"])
+    check(st_only["status"] == "Info" and "this process only" in st_only["result"],
+          "an ARCTMPDIR set only in this process is Info, because Pro started "
+          "from the Start menu does not see it")
+    st_short = r"C:\Users\LONGNA~1\AppData\Local\Temp"
+    check(st_temp_rec(user={"TEMP": st_short, "TMP": st_short},
+                      envvars={"USERPROFILE": r"C:\Users\longname"},
+                      dirs=[st_short])["status"] == "Pass",
+          "an 8.3 short name for the profile Temp folder is local and is not "
+          "called a move  <-- pinned defect")
+    check(same_folder(r"C:\Users\LONGNA~1\x",
+                      "c:\\users\\longname\\x\\")
+          and not same_folder(r"C:\Users\LONGNA~1\x", r"C:\Users\other\x")
+          and not same_folder(r"C:\a", r"C:\a\b"),
+          "two folders are the same by case, trailing slash and 8.3 alias, "
+          "and by nothing looser")
+    st_differ = st_temp_rec(user={"TEMP": st_temp, "TMP": r"D:\Temp"},
+                            dirs=[st_temp, r"D:\Temp"])
+    check(st_differ["status"] == "Info" and "TMP and TEMP" in st_differ["result"],
+          "TMP and TEMP naming different folders is Info")
+    st_lost = st_temp_rec(user=st_plain, dirs=[])
+    check(st_lost["status"] == "Info" and "does not exist" in st_lost["result"],
+          "a TEMP folder that is missing is Info, not a warning: the drive "
+          "may be a mapped letter this session cannot see")
+    st_unset = st_temp_rec()
+    check(st_unset["status"] == "Info" and st_unset["measured"] is True
+          and make_check(**decide_temp(
+              [(n, None, None, None, None, None) for n in TEMP_VARIABLES],
+              None, readable=False))["measured"] is False,
+          "TEMP unset everywhere is Info, and not measured when the registry "
+          "cannot be read")
+    st_machine = {"TEMP": r"%SystemRoot%\TEMP", "TMP": r"%SystemRoot%\TEMP"}
+    st_sys_env = {"SystemRoot": r"C:\Windows"}
+    st_override = st_temp_rec(user=st_plain, machine=st_machine,
+                              envvars=st_sys_env, dirs=[st_temp])
+    check(st_override["status"] == "Pass"
+          and "user setting" in st_override["observed"],
+          "a user value replaces the system value of the same name  "
+          "<-- pinned defect")
+    check("system setting" in st_temp_rec(
+        machine=st_machine, envvars=st_sys_env,
+        dirs=[r"C:\Windows\TEMP"])["observed"],
+          "and the system value is read when the user sets none")
+    st_dir_calls = []
+
+    class DirSpy(FakeEnv):
+        def isdir(self, path):
+            st_dir_calls.append(path)
+            return FakeEnv.isdir(self, path)
+
+    st_spy_env = DirSpy(
+        envvars={"USERPROFILE": st_home},
+        reg={st_user_env: dict(st_plain, ARCTMPDIR=r"\\fs01\scratch")})
+    probe_temp(st_spy_env, {})
+    check(r"\\fs01\scratch" not in st_dir_calls,
+          "a folder on a share is never tested for existence, because that "
+          "test can hang on a disconnected share")
+
+    # PF-06: the class of the cache location
+    def st_cache_env(path, present=True, reg=None, envvars=None, net=()):
+        values = dict(reg or {})
+        if path:
+            values["Cache Path"] = path
+        base = {"LOCALAPPDATA": st_home + r"\AppData\Local"}
+        base.update(envvars or {})
+        return FakeEnv(
+            envvars=base, reg={st_cache_key: values}, netdrives=net,
+            tree={path: [("g1.cache", 2048, 2, 0, False)]}
+            if (path and present) else {})
+
+    def st_cache_rec(env, facts=None):
+        facts = {} if facts is None else facts
+        return make_check(**probe_caches(env, facts)), facts
+
+    st_local, st_local_facts = st_cache_rec(st_cache_env(r"D:\ArcGISProCache"))
+    check(st_local["status"] == "Pass"
+          and st_local_facts["cache_path_class"] == "LOCAL",
+          "a cache on a local drive keeps its verdict and is classed LOCAL")
+    st_share_env = st_cache_env(r"\\fs01\cache")
+    st_share, st_share_facts = st_cache_rec(st_share_env)
+    check(st_share["status"] == "Warn" and st_share["autofixable"] is False
+          and "network" in st_share["result"],
+          "a cache on a share warns and is not offered to the rename fix")
+    check(fix_cache_aside(st_share_env, [], st_share_facts) is None
+          and st_share_env.written == [],
+          "the fix itself refuses it, so nothing is renamed across the "
+          "network  <-- pinned defect")
+    st_cloud_cache, _f = st_cache_rec(st_cache_env(
+        st_home + r"\OneDrive\ESRI\Cache",
+        envvars={"OneDrive": st_home + r"\OneDrive"}))
+    check(st_cloud_cache["status"] == "Warn"
+          and "not an Esri statement" in st_cloud_cache["result"],
+          "a cache inside OneDrive warns, and says that reading is "
+          "prostall's own")
+    check(st_cache_rec(st_cache_env(r"Z:\Cache", net=["Z:"]))[0]["status"]
+          == "Warn", "a cache on a mapped drive warns")
+    st_absent, _f = st_cache_rec(st_cache_env(r"D:\Gone", present=False))
+    check(st_absent["status"] == "Info" and "falls back" in st_absent["result"],
+          "a configured cache folder that is missing is Info, and says Pro "
+          "falls back to the default")
+    check("falls back" not in st_cache_rec(
+        st_cache_env(None, present=False))[0]["result"],
+          "while a default cache that is simply not there yet says no such "
+          "thing")
+    st_expand_env = FakeEnv(
+        envvars={"LOCALAPPDATA": st_home + r"\AppData\Local"},
+        reg={st_cache_key: {"Cache Path": r"%LOCALAPPDATA%\X"}},
+        tree={st_home + r"\AppData\Local\X": [("g1.cache", 2048, 2, 0, False)]})
+    st_expanded, st_expand_facts = st_cache_rec(st_expand_env)
+    check(st_expanded["status"] == "Pass"
+          and st_expand_facts["cache_path"] == st_home + r"\AppData\Local\X",
+          "a cache path typed with %LOCALAPPDATA% is expanded, not reported "
+          "as a folder that is missing  <-- pinned defect")
+    st_other, st_other_facts = st_cache_rec(st_cache_env(
+        None, present=False, reg={"LocalCachePath": r"D:\ArcGISProCache"}))
+    check(st_other_facts["cache_path"].endswith(r"ESRI\Local Caches")
+          and st_other["status"] == "Info",
+          "LocalCachePath on its own is ignored, because no Esri page "
+          "documents it  <-- pinned defect")
+    st_big = make_check(**decide_caches(
+        r"D:\c", True, CACHE_BIG_BYTES + 1, 10, "s", 2.0, 0))
+    check(st_big["status"] == "Warn" and "is large" in st_big["result"]
+          and "mostly old" not in st_big["result"] and st_big["autofixable"],
+          "a large fresh cache on a local drive warns and keeps the rename "
+          "fix")
+    st_only_arc = st_temp_rec(user={"ARCTMPDIR": r"D:\Scratch"},
+                              dirs=[r"D:\Scratch"])
+    check(st_only_arc["status"] == "Info"
+          and "TEMP is not set" in st_only_arc["result"],
+          "TEMP and TMP unset beside a good ARCTMPDIR is Info: Windows falls "
+          "back to the profile Temp folder")
+    st_stale_net = make_check(**decide_caches(
+        r"\\fs01\cache", True, 4096 * 14, 14, "s", 14, 14,
+        location="NETWORK", configured=True))
+    check(st_stale_net["status"] == "Warn" and not st_stale_net["autofixable"]
+          and "never deletes" not in st_stale_net["fix"]
+          and "Project > Options > Display" in st_stale_net["fix"],
+          "a stale cache on a share is told to move to a local folder, and "
+          "not to run the rename")
+    check(apply_gate([make_check("PF-06", "c", "t", "Warn", "measured",
+                                 fix="f")], "PF-06", False)[0] is False,
+          "a Warn with no automatic fix is refused by the gate, so the note "
+          "does not claim the target is gone  <-- pinned defect")
+    st_net_run_env = fake_sick()
+    st_net_run_env._procs = []
+    st_net_run_env._reg[_norm(st_cache_key)]["Cache Path"] = r"\\fs01\cache"
+    st_net_run_env._tree[_norm(r"\\fs01\cache")] = (
+        r"\\fs01\cache", [("g%d.cache" % n, 4096, 700, 0, False)
+                          for n in range(14)])
+    st_net_run = run(st_net_run_env, opts_with(apply=True))
+    check(by_id(st_net_run["checks"], "PF-06")["status"] == "Warn"
+          and [n for n in st_net_run["notes"]
+               if n.startswith("skip [AP-01]") and "no automatic fix" in n]
+          and [w for w in st_net_run_env.written if w[0] == "rename"] == [],
+          "a whole --apply run leaves a cache on a share where it is: no "
+          "rename is made")
+    check("PF-06" not in st_net_run["fixable"],
+          "and the summary does not offer the fix")
+    check(not [t for t, w, code in cleanup_scripts(
+        by_id(st_net_run["checks"], "PF-06")) if "cache aside" in t],
+          "the step for a cache on a share offers no move-aside script")
+    st_scripts = dict([(t, code) for t, w, code in optional_scripts()])
+    st_cache_scripts = [code for code in st_scripts.values()
+                        if "Cache Path" in code]
+    check(len(st_cache_scripts) == 3
+          and all(["$cache = $null" in code and "on the network or in OneDrive"
+                   in code for code in st_cache_scripts]),
+          "every optional script that touches the cache refuses one on a "
+          "share or in OneDrive")
+    check("if (-not $cache) { return }" in st_scripts[
+              "Clear the geoprocessing cache files"]
+          and "if ($cache) { $null = & $aside $cache }" in st_scripts[
+              "Move the whole local cache aside"],
+          "and each skips the cache rather than running against nothing")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
