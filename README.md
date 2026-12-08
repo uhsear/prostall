@@ -79,7 +79,6 @@ PASS  a percent variable is expanded from the environment this run reads, never 
 ...
 PASS  fourteen files of which all fourteen are orphaned is stale: the absolute count this replaced was dead code on a folder Pro keeps under fifty files, and reported PASS on exactly the state its own expected text calls the failure  <-- pinned defect
 PASS  half stale is not stale: the trigger is proportional, not a count
-PASS  and an old folder with nothing stale in it still trips the age backstop
 PASS  one file under it is not: both size triggers are pinned to their numbers, so reading the constant back would not prove them
 PASS  of two cache files aged twenty and forty days one is stale: the window is thirty days, and the forty-day log sitting beside them is not counted because it is not a cache file  <-- pinned defect
 ----------------------------------------------------------------------
@@ -377,7 +376,7 @@ silent edit loss outranks every performance finding.
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
 | PF-27 | Symbology that does not refresh after a field calculation. |
-| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a build-up of geoprocessing XML log files. The `g*.cache` files themselves are listed, not graded. |
+| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, and Pro pointed at a conda environment cloned under an older release. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |

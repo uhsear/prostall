@@ -126,13 +126,13 @@ DEFAULT_PRO_EXE = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
 SDE_LATENCY_WARN_MS = 250       # a LAN SQL host answers far inside this
 PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
+MEMORY_RESERVED_GB = 1.0        # usable memory reads this far under installed
 LOW_FREE_MEMORY_GB = 2.0
 MIN_FREE_DISK_GB = 20.0
 MIN_FREE_DISK_PCT = 10.0
 CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
-CACHE_OLD_DAYS = 90
 CACHE_STALE_RATIO = 0.8
 CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
@@ -159,12 +159,9 @@ APRX_MAX_ENTRIES = 300
 APRX_MAX_ENTRY_BYTES = 4 * 1024 ** 2
 APRX_MAX_BYTES = 32 * 1024 ** 2
 
-# Geoprocessing and database start-up. Both are this tool's allowances, not a
-# published figure. Pro writes one XML file per tool run into the history
-# folder when geoprocessing logging is on, and nothing ever prunes it. A name
-# lookup on a LAN answers in a few milliseconds; Pro looks the database host up
-# again for every connection it opens at start-up.
-GP_HISTORY_MANY = 1000
+# Database start-up. This is this tool's allowance, not a published figure. A
+# name lookup on a LAN answers in a few milliseconds; Pro looks the database
+# host up again for every connection it opens at start-up.
 DNS_WARN_MS = 200
 
 # =============================================================================
@@ -593,20 +590,24 @@ def cfg_line(settings, name):
     return "%s = %s" % (name, "<absent>" if value is None else value)
 
 
-def cache_triggers(total_bytes, files, oldest_age_days, stale_files):
-    """Size and staleness are separate triggers. Returns (big, stale).
+def cache_triggers(total_bytes, files, cache_files, stale_files):
+    """Size and staleness are separate triggers. Returns (big, stale, ratio).
+
+    files counts every file and gates the size trigger. cache_files counts the
+    *.cache files alone, and stale_files is how many of those are old, so the
+    stale ratio has the same population on both sides.
 
     The original tested staleness with an absolute count, which was dead code
     on a folder Pro keeps well under fifty files: fourteen files, of which all
     fourteen were orphaned caches two years old, reported Pass - exactly the
-    state the check's own Expected text calls the failure. Proportional, with
-    an absolute age backstop.
+    state the check's own Expected text calls the failure. It is proportional
+    now. An age backstop on the single oldest file was removed: any folder
+    older than three months holds one old file, so it fired on nearly every
+    machine and printed "mostly old files (0%)".
     """
     big = (total_bytes >= CACHE_BIG_BYTES or files >= CACHE_BIG_FILES)
-    ratio = (float(stale_files) / float(files)) if files else 0.0
-    stale = ((stale_files > 0 and ratio >= CACHE_STALE_RATIO)
-             or (oldest_age_days is not None
-                 and oldest_age_days > CACHE_OLD_DAYS))
+    ratio = (float(stale_files) / float(cache_files)) if cache_files else 0.0
+    stale = stale_files > 0 and ratio >= CACHE_STALE_RATIO
     return big, stale, ratio
 
 
@@ -932,7 +933,7 @@ def decide_offline_files(policy_value):
             "does not change it.")
 
 
-def decide_crash(dumps, recent, wer_lines, wer_configured):
+def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
     """DL-09. Crash artefacts, and the honest reading of finding none.
 
     No dump is not health. Ending a hang with Task Manager writes no minidump
@@ -940,16 +941,25 @@ def decide_crash(dumps, recent, wer_lines, wer_configured):
     dump is absence of evidence. Reporting Pass here would be the same green
     light on a value that was never going to exist that this tool exists to
     stop, so the empty branch reports what collection is configured instead.
+
+    dumps is the list shown, and total the count found, which may be larger:
+    recent is counted over every dump, so a count taken from the shown list
+    let "recent" exceed the total.
     """
     title = "ArcGIS Pro crash files"
+    if total is None:
+        total = len(dumps)
     if dumps:
         return dict(
             cid="DL-09", category="ArcGISPro", dataloss=True,
             status="Warn" if recent else "Info",
             title=title,
             result="Found %d crash file(s) from ArcGIS Pro, %d from the last "
-                   "%d days." % (len(dumps), recent, CRASH_RECENT_DAYS),
-            observed=dumps,
+                   "%d days." % (total, recent, CRASH_RECENT_DAYS),
+            observed=(list(dumps) if total <= len(dumps) else
+                      list(dumps) + ["%d more not listed (the newest %d are "
+                                     "shown)" % (total - len(dumps),
+                                                 len(dumps))]),
             expected="No recent ArcGIS Pro dump. A dump timestamped inside an "
                      "editing window is the moment the session died.",
             impact="Each crash file marks the moment Pro crashed. Compare the "
@@ -974,6 +984,25 @@ def decide_crash(dumps, recent, wer_lines, wer_configured):
              "machine-wide setting, so prostall does not change it."))
 
 
+def tcp_failure_kind(error):
+    """Name why a TCP connect failed, from the error text of Env.tcp.
+
+    "refused", "timeout", "unreachable", "dns" or "other". A refusal returns
+    in a few milliseconds and points at the port or a firewall. A timeout
+    points at the path to the host. They go to different teams, so the report
+    must not word one as the other.
+    """
+    text = (error or "").lower()
+    for kind, words in (("refused", ("10061", "refused", "errno 111")),
+                        ("timeout", ("10060", "timed out", "no answer")),
+                        ("unreachable", ("10051", "10065", "unreachable")),
+                        ("dns", ("11001", "getaddrinfo", "did not resolve",
+                                 "name or service"))):
+        if [w for w in words if w in text]:
+            return kind
+    return "other"
+
+
 def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
                dataloss=False, flag="--sde-server"):
     """DL-10 and PF-19. One bounded TCP connect, reported honestly.
@@ -995,7 +1024,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
             fix="To test it, run prostall again with %s <server name>."
                 % flag)
     opened, elapsed, error = probe
-    if opened is None:
+    kind = tcp_failure_kind(error)
+    if opened is None or (opened is False and kind == "dns"):
         return dict(
             cid=cid, category=category, dataloss=dataloss, status="Info",
             measured=False, title=title,
@@ -1010,8 +1040,20 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
         host, port, opened, elapsed, (" (%s)" % error) if error else "")
     if not opened:
         status = "Fail"
-        result = ("%s did not answer on port %d within %d ms."
-                  % (host, port, elapsed))
+        if kind == "refused":
+            result = ("%s refused the connection on port %d after %d ms. The "
+                      "host was reached, but nothing accepts connections on "
+                      "that port, or a firewall rejected it."
+                      % (host, port, elapsed))
+        elif kind == "unreachable":
+            result = ("%s could not be reached on port %d: the network has "
+                      "no route to it (%d ms)." % (host, port, elapsed))
+        elif kind == "timeout":
+            result = ("%s did not answer on port %d within %d ms."
+                      % (host, port, elapsed))
+        else:
+            result = ("%s did not accept a connection on port %d after %d ms."
+                      % (host, port, elapsed))
     elif elapsed > warn_ms:
         status = "Warn"
         result = ("%s answered, but slowly: %d ms (should be under %d ms)."
@@ -1064,8 +1106,12 @@ def decide_sde_files(paths, index_copies):
                            % index_copies)
         if risky:
             reasons.append("%d are stored off this computer" % len(risky))
-        result = ("Found %d connection files, more than needed: %s."
-                  % (len(paths), " and ".join(reasons)))
+        if index_copies >= INDEX_MANY_CONNECTIONS:
+            result = ("Found %d connection files, more than needed: %s."
+                      % (len(paths), " and ".join(reasons)))
+        else:
+            result = ("Found %d connection file(s); %d stored off this "
+                      "computer." % (len(paths), len(risky)))
     else:
         result = "Found %d connection file(s)." % len(paths)
     return dict(
@@ -1286,7 +1332,7 @@ def decide_rendering(config_path, settings):
         detail="Source: %s" % config_path)
 
 
-def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
+def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
                   stale_files):
     """PF-06. The local display and geoprocessing cache.
 
@@ -1301,7 +1347,7 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
             result="There is no local cache folder yet.",
             observed="%s  <absent>" % path,
             expected="Present, modest and self-clearing.")
-    big, stale, ratio = cache_triggers(total_bytes, files, oldest_age_days,
+    big, stale, ratio = cache_triggers(total_bytes, files, cache_files,
                                        stale_files)
     if big or stale:
         why = []
@@ -1309,8 +1355,10 @@ def decide_caches(path, exists, total_bytes, files, oldest, oldest_age_days,
             why.append("is large (%s in %d files)"
                        % (format_bytes(total_bytes), files))
         if stale:
-            why.append("is mostly old files Pro no longer uses (%.0f%% older "
-                       "than %d days)" % (ratio * 100.0, CACHE_STALE_DAYS))
+            why.append("is mostly old cache files Pro no longer uses (%d of "
+                       "%d, %.0f%%, are older than %d days)"
+                       % (stale_files, cache_files, ratio * 100.0,
+                          CACHE_STALE_DAYS))
         result = "The local cache %s." % " and ".join(why)
     else:
         result = ("The local cache is a normal size (%s)."
@@ -1439,6 +1487,11 @@ def decide_memory(total_gb, free_gb):
     Without the unread guard a failed read computed zero and rendered as
     "Fail, total 0 GB" - a hardware verdict off a value nobody read, telling
     the operator to replace memory that is probably fine.
+
+    The total is the installed memory when Windows reports it, else the usable
+    memory, which firmware and an integrated GPU keep a gigabyte or so below
+    it. A 16 GB machine read 15.7 and failed a 16 GB floor, so the floor
+    allows MEMORY_RESERVED_GB for that reservation.
     """
     title = "Memory (RAM)"
     if total_gb is None:
@@ -1452,27 +1505,27 @@ def decide_memory(total_gb, free_gb):
             expected="At least %.0f GB for enterprise editing." % MIN_MEMORY_GB,
             fix="Check the installed memory in Task Manager > Performance > "
                 "Memory.")
-    if total_gb < MIN_MEMORY_GB:
+    if total_gb < MIN_MEMORY_GB - MEMORY_RESERVED_GB:
         status = "Fail"
-        result = ("This computer has %.0f GB of memory; at least %.0f GB is "
+        result = ("This computer has %.1f GB of memory; at least %.0f GB is "
                   "recommended for editing." % (total_gb, MIN_MEMORY_GB))
         fix = ("Ask IT to upgrade the memory to at least %.0f GB (%.0f GB is "
                "comfortable)." % (MIN_MEMORY_GB, MIN_MEMORY_GB * 2))
     elif free_gb < LOW_FREE_MEMORY_GB:
         status = "Warn"
-        result = ("Only %.1f GB of %.0f GB memory was free during the check."
+        result = ("Only %.1f GB of %.1f GB memory was free during the check."
                   % (free_gb, total_gb))
         fix = ("Close other large programs (browsers, other GIS sessions) "
                "while editing, and check Task Manager for what is using the "
                "memory.")
     else:
         status = "Pass"
-        result = ("%.0f GB of memory, %.1f GB free." % (total_gb, free_gb))
+        result = ("%.1f GB of memory, %.1f GB free." % (total_gb, free_gb))
         fix = ""
     return dict(
         cid="PF-12", category="Hardware", status=status,
         title=title, result=result,
-        observed="Total %.2f GB; free %.2f GB at the time of the check, which "
+        observed="Total %.1f GB; free %.1f GB at the time of the check, which "
                  "is a live snapshot and not a specification."
                  % (total_gb, free_gb),
         expected="At least %.0f GB for enterprise editing; %.0f GB comfortable."
@@ -1507,13 +1560,19 @@ def decide_disk(volumes):
         pct = (100.0 * free / total) if total else 0.0
         lines.append("%s %.2f GB free of %.2f GB (%.1f%%)"
                      % (name, free_gb, total_gb, pct))
-        if free_gb < MIN_FREE_DISK_GB or pct < MIN_FREE_DISK_PCT:
-            low.append("%s has %.1f GB free" % (name.rstrip("\\"), free_gb))
+        floors = []
+        if free_gb < MIN_FREE_DISK_GB:
+            floors.append("%.0f GB" % MIN_FREE_DISK_GB)
+        if pct < MIN_FREE_DISK_PCT:
+            floors.append("%.0f%%" % MIN_FREE_DISK_PCT)
+        if floors:
+            low.append("%s has %.1f GB free, %.1f%% of the drive (at least %s "
+                       "is recommended)" % (name.rstrip("\\"), free_gb, pct,
+                                            " and ".join(floors)))
     return dict(
         cid="PF-13", category="Hardware", status="Warn" if low else "Pass",
         title=title,
-        result=("Low disk space: %s (at least %.0f GB is recommended)."
-                % ("; ".join(low), MIN_FREE_DISK_GB) if low else
+        result=("Low disk space: %s." % "; ".join(low) if low else
                 "Enough free disk space on every drive checked."),
         observed=lines,
         expected="At least %.0f GB and %.0f%% free on the volume holding the "
@@ -1674,6 +1733,11 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     breaks the build. The last cannot be told apart from a working package by
     reading files, so it is named in the fix and not graded.
 
+    The geoprocessing history folder is listed and never graded. Pro writes
+    one XML file per tool run when logging is on, and no source ties a long
+    folder to a slow start. A report with 1260 log files, no cache file to
+    time and no other cause warned that start-up was slowed, off a count.
+
     pro_version: "3.4" or None. gp_files: [(name, size, age_days)] or None
     when the cache folder could not be read. python_vars: [(scope, name,
     value)]. active_env: the environment Pro is set to use, or None when that
@@ -1707,9 +1771,6 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     if active_stale:
         problems.append("Pro is set to use %s, an environment cloned from an "
                         "older release" % active_stale[0])
-    if history and history[1] >= GP_HISTORY_MANY:
-        problems.append("%d geoprocessing log files have built up"
-                        % history[1])
 
     observed = ["Pro release = %s" % (pro_version or "<absent>")]
     if gp_files is None:
@@ -1736,7 +1797,7 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                         % (name, ver or "<unknown>",
                            "  <older release>" if (name, ver) in stale else ""))
     if history:
-        observed.append("%s  %d log file(s), %s"
+        observed.append("%s  %d log file(s), %s  (listed, not graded)"
                         % (history[0], history[1], format_bytes(history[2])))
 
     if problems:
@@ -2111,11 +2172,14 @@ def decide_events(rows, unreadable, queried, capped):
 
     rows: (when, what). unreadable: (log, reason). capped: logs that hit the
     event cap. No event is never Pass: a hang the editor waits out leaves no
-    event at all, so an empty window is absence of evidence.
+    event at all, so an empty window is absence of evidence. The Application
+    log holds the Pro crash and hang events, so an empty timeline with that log
+    unread is not measured.
     """
     title = "Crashes and freezes in the Windows event log"
     lines = ["Window: the last %d days, newest first, times in UTC."
              % EVENT_WINDOW_DAYS]
+    app_unreadable = any(log == "Application" for log, _ in unreadable)
     for log, reason in unreadable:
         lines.append("%s: unreadable (%s)" % (log, reason))
     for log in capped:
@@ -2151,6 +2215,17 @@ def decide_events(rows, unreadable, queried, capped):
                    "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
                    "41, EventLog 6008); SMB client connectivity warnings and "
                    "errors, ids printed uninterpreted.")
+    if app_unreadable or len(unreadable) == queried:
+        return dict(
+            cid="DL-13", category="System", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the Application log, which records Pro "
+                   "crashes and hangs, could not be read.",
+            observed=lines + ["The Application log was not read, so the "
+                              "timeline was not measured this run."],
+            expected="Readable Application and System logs.",
+            fix="Open Event Viewer and look in the Application and System "
+                "logs for ArcGIS Pro errors and unexpected shutdowns.")
     if rows:
         # SMB events alone say nothing about a Pro hang or a crash. A laptop
         # off the VPN raises them, and a Warn titled "Pro hangs" on that
@@ -2167,16 +2242,6 @@ def decide_events(rows, unreadable, queried, capped):
                    "freeze on a project stored on a share.",
             fix="Compare these times with when the editor lost work. If a "
                 "project is on a network share, see PF-02 and PF-03 too.")
-    if len(unreadable) == queried:
-        return dict(
-            cid="DL-13", category="System", dataloss=True, status="Info",
-            measured=False, title=title,
-            result="Could not check: the Windows event logs could not be read.",
-            observed=lines + ["No log could be read, so the timeline was not "
-                              "measured this run."],
-            expected="Readable Application and System logs.",
-            fix="Open Event Viewer and look in the Application and System "
-                "logs for ArcGIS Pro errors and unexpected shutdowns.")
     lines.append(quiet_note)
     return dict(
         cid="DL-13", category="System", dataloss=True, status="Info",
@@ -2891,7 +2956,14 @@ class Env(object):
         return lines
 
     def memory(self):
-        """(total_gb, free_gb), or (None, None) when it cannot be read."""
+        """(total_gb, free_gb), or (None, None) when it cannot be read.
+
+        total_gb is the installed memory when Windows reports it. The usable
+        figure that GlobalMemoryStatusEx gives excludes what firmware and an
+        integrated GPU reserve, so 16 GB installed reads about 15.7. Some
+        virtual machines report no installed figure, and then the usable one
+        stands in.
+        """
         if not self.windows:
             return None, None
         try:
@@ -2914,7 +2986,15 @@ class Env(object):
                     ctypes.byref(status)):
                 return None, None
             gb = float(1024 ** 3)
-            return status.ullTotalPhys / gb, status.ullAvailPhys / gb
+            total = status.ullTotalPhys / gb
+            try:
+                installed_kb = ctypes.c_ulonglong(0)
+                if (ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(
+                        ctypes.byref(installed_kb)) and installed_kb.value):
+                    total = installed_kb.value / 1024.0 ** 2
+            except Exception:
+                pass
+            return total, status.ullAvailPhys / gb
         except Exception:
             return None, None
 
@@ -3331,7 +3411,8 @@ def probe_crash(env, facts):
              "LocalDumps for ArcGISPro.exe: DumpFolder = %s; DumpType = %s"
              % ("<absent>" if pro is None else pro,
                 "<absent>" if kind is None else kind)]
-    return decide_crash(dumps[:20], recent, lines, bool(glob or pro))
+    return decide_crash(dumps[:20], recent, lines, bool(glob or pro),
+                        len(dumps))
 
 
 def probe_sde_reach(env, facts, opts):
@@ -3441,11 +3522,11 @@ def probe_caches(env, facts):
     total = sum([e.size for e in files])
     now = env.now()
     oldest = min([e.mtime for e in files]) if files else now
-    stale = len([e for e in files
-                 if e.name.lower().endswith(".cache")
-                 and (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
+    cache_files = [e for e in files if e.name.lower().endswith(".cache")]
+    stale = len([e for e in cache_files
+                 if (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
     return decide_caches(path, True, total, len(files), stamp(oldest),
-                         (now - oldest) / 86400.0, stale)
+                         len(cache_files), stale)
 
 
 def probe_index(env, facts):
@@ -5625,7 +5706,7 @@ def fake_sick():
                   [("arcpy-3.2.0-py39_arcgispro_49690.json", 9000, 400, 0, False),
                    ("numpy-1.24.3-py39.json", 9000, 400, 0, False)],
               history: [("hist%04d.xml" % n, 2048, 1, 0, False)
-                        for n in range(GP_HISTORY_MANY + 200)],
+                        for n in range(1200)],
               temp: [("ArcGISProTemp12345", 0, 0, 0, True),
                      ("ArcGISProTemp67890", 0, 0, 0, True),
                      ("ArcGISProTemp24680", 0, 0, 0, True)],
@@ -6046,35 +6127,42 @@ def _self_test_body():
     check(cfg_line(settings, "CreateProjectBackups")
           == "CreateProjectBackups = True", "a present one prints its value")
 
-    big, stale, ratio = cache_triggers(0, 14, 700.0, 14)
+    big, stale, ratio = cache_triggers(0, 14, 14, 14)
     check(stale and not big,
           "fourteen files of which all fourteen are orphaned is stale: the "
           "absolute count this replaced was dead code on a folder Pro keeps "
           "under fifty files, and reported PASS on exactly the state its own "
           "expected text calls the failure  <-- pinned defect")
     check(abs(ratio - 1.0) < 1e-9, "and the stale fraction is reported as 100%")
-    check(cache_triggers(0, 100, 1.0, 50)[1] is False,
+    check(cache_triggers(0, 100, 100, 50)[1] is False,
           "half stale is not stale: the trigger is proportional, not a count")
-    check(cache_triggers(0, 100, 1.0, 85)[1] is True,
+    check(cache_triggers(0, 100, 100, 85)[1] is True,
           "eighty-five percent stale is")
-    check(cache_triggers(0, 3, 400.0, 0)[1] is True,
-          "and an old folder with nothing stale in it still trips the age "
-          "backstop")
-    check(cache_triggers(2 * 1024 ** 3, 1, 1.0, 0)[0] is True,
+    check(cache_triggers(0, 100, 100, 79)[1] is False
+          and cache_triggers(0, 100, 100, 80)[1] is True,
+          "and the ratio boundary is eighty percent, inclusive")
+    check(cache_triggers(0, 1000, 1000, 20)[1] is False,
+          "a thousand files with twenty stale is not stale, however old the "
+          "oldest one is: the oldest file is no longer an input at all  "
+          "<-- pinned defect")
+    check(cache_triggers(0, 100, 10, 10)[1] is True
+          and abs(cache_triggers(0, 100, 10, 10)[2] - 1.0) < 1e-9,
+          "ten cache files, all stale, among ninety fresh files of other "
+          "kinds is stale: the ratio counts cache files on both sides, where "
+          "it had divided by every file and read ten percent  "
+          "<-- pinned defect")
+    check(cache_triggers(0, 100, 0, 0)[1] is False,
+          "a folder with no cache files in it is not stale")
+    check(cache_triggers(2 * 1024 ** 3, 1, 1, 0)[0] is True,
           "two gigabytes is big by size")
-    check(cache_triggers(2 * 1024 ** 3 - 1, 1, 1.0, 0)[0] is False,
+    check(cache_triggers(2 * 1024 ** 3 - 1, 1, 1, 0)[0] is False,
           "one byte under it is not")
-    check(cache_triggers(0, 20000, 1.0, 0)[0] is True,
+    check(cache_triggers(0, 20000, 1, 0)[0] is True,
           "and twenty thousand files is big by count")
-    check(cache_triggers(0, 19999, 1.0, 0)[0] is False,
+    check(cache_triggers(0, 19999, 1, 0)[0] is False,
           "one file under it is not: both size triggers are pinned to their "
           "numbers, so reading the constant back would not prove them")
-    check(cache_triggers(0, 10, 90.0, 0)[1] is False,
-          "ninety days old is not yet old enough to trip the age backstop")
-    check(cache_triggers(0, 10, 91.0, 0)[1] is True,
-          "ninety-one days is: the backstop is ninety days, and it is what "
-          "catches a folder too small to trip either size trigger")
-    check(cache_triggers(0, 0, None, 0) == (False, False, 0.0),
+    check(cache_triggers(0, 0, 0, 0) == (False, False, 0.0),
           "an empty folder divides by nothing and triggers nothing")
     cache_root = r"C:\Users\editor\AppData\Local\ESRI\Local Caches"
     aged_cache = probe_caches(
@@ -6082,6 +6170,34 @@ def _self_test_body():
                 tree={cache_root: [("new.cache", 1024, 20, 0, False),
                                    ("old.cache", 1024, 40, 0, False),
                                    ("old.log", 1024, 40, 0, False)]}), {})
+    check(aged_cache["status"] == "Pass"
+          and "mostly old" not in aged_cache["result"],
+          "and one of two is half, under the eighty percent ratio, so that "
+          "cache passes")
+
+    def cache_run(items):
+        return probe_caches(
+            FakeEnv(envvars={"LOCALAPPDATA": r"C:\Users\editor\AppData\Local"},
+                    tree={cache_root: items}), {})
+
+    one_ancient = cache_run([("g%d.cache" % n, 1024, 5, 0, False)
+                             for n in range(49)]
+                            + [("g49.cache", 1024, 400, 0, False)])
+    check(one_ancient["status"] == "Pass"
+          and "mostly old" not in one_ancient["result"],
+          "one cache file four hundred days old among forty-nine fresh ones "
+          "passes: the single oldest file used to trip a ninety-day "
+          "backstop and print 'mostly old files (0%)'  <-- pinned defect")
+    mixed_cache = cache_run([("a%d.cache" % n, 1024, 60, 0, False)
+                             for n in range(10)]
+                            + [("b%d.log" % n, 1024, 1, 0, False)
+                               for n in range(90)])
+    check(mixed_cache["status"] == "Warn"
+          and "10 of 10" in mixed_cache["result"]
+          and "100%" in mixed_cache["result"],
+          "ten stale cache files beside ninety fresh logs warn, and the "
+          "result names its population: ten of ten cache files, not ten of "
+          "a hundred files  <-- pinned defect")
     check("1 cache file(s) older than 30 days"
           in _join(aged_cache["observed"]),
           "of two cache files aged twenty and forty days one is stale: the "
@@ -6199,6 +6315,28 @@ def _self_test_body():
           "an old dump is history")
     check(decide_crash(["a dump"], 1, [], True)["status"] == "Warn",
           "a recent one warns")
+    many_dumps = decide_crash(["d%d" % n for n in range(20)], 35, [], True, 40)
+    check("Found 40 crash file(s)" in many_dumps["result"]
+          and "35 from the last" in many_dumps["result"],
+          "the count in the result is the full count, so the recent count "
+          "never exceeds it: it printed 'Found 20 crash file(s), 35 from the "
+          "last 45 days'  <-- pinned defect")
+    check(many_dumps["observed"][-1].startswith("20 more not listed")
+          and len(many_dumps["observed"]) == 21,
+          "and the list says how many more are not listed")
+    check(decide_crash(["a", "b"], 1, [], True)["observed"] == ["a", "b"],
+          "with nothing cut off, the list is the dumps alone")
+    crash_root = r"C:\Users\editor\AppData\Local\ESRI\ErrorReports"
+    crash_run = probe_crash(
+        FakeEnv(envvars={"LOCALAPPDATA": r"C:\Users\editor\AppData\Local"},
+                tree={crash_root: [("ArcGISPro%d.dmp" % n, 2048, n + 1, 0,
+                                    False) for n in range(25)]}), {})
+    check("Found 25 crash file(s)" in crash_run["result"]
+          and "25 from the last" in crash_run["result"]
+          and crash_run["observed"][-1].startswith("5 more not listed"),
+          "twenty-five recent dumps found by the probe: the result counts all "
+          "twenty-five, lists twenty and says five more are not listed  "
+          "<-- pinned defect")
 
     skipped = decide_tcp("T-1", "Network", "t", None, 1433, None, 250, "i", "f")
     check(skipped["status"] == "Skipped",
@@ -6213,6 +6351,41 @@ def _self_test_body():
     check(closed["status"] == "Fail", "a closed port fails")
     check("no answer within 4000 ms" in closed["observed"],
           "and the reason is in the report, not only in the verdict")
+    check("did not answer on port 1433 within 4000 ms" in closed["result"],
+          "a timeout says the host did not answer within the time")
+
+    def tcp_result(error, elapsed=5):
+        return decide_tcp("T-1", "Network", "t", "h", 1433,
+                          (False, elapsed, error), 250, "i", "f")
+
+    refusal = tcp_result("[WinError 10061] No connection could be made "
+                         "because the target machine actively refused it")
+    check(refusal["status"] == "Fail" and "refused" in refusal["result"]
+          and "did not answer" not in refusal["result"]
+          and "within 5 ms" not in refusal["result"],
+          "a refused connection says refused and not 'did not answer within "
+          "5 ms': a refusal and a timeout go to different teams  "
+          "<-- pinned defect")
+    check("refused" in tcp_result("[Errno 111] Connection refused")["result"],
+          "the refusal is recognised from the Linux text too")
+    check("did not answer" in tcp_result("timed out", 5000)["result"]
+          and "did not answer" in tcp_result("[WinError 10060] A connection "
+                                             "attempt failed")["result"],
+          "a timeout is recognised from both of its texts")
+    check("no route" in tcp_result("[WinError 10065] A socket operation was "
+                                   "attempted to an unreachable host")["result"],
+          "an unreachable host says there is no route")
+    other = tcp_result("something odd", 7)
+    check(other["status"] == "Fail" and "did not accept" in other["result"]
+          and "did not answer" not in other["result"],
+          "an unrecognised error claims neither a timeout nor a refusal")
+    check(tcp_result(None)["status"] == "Fail",
+          "and a failure with no error text at all still fails")
+    lookup = tcp_result("[Errno 11001] getaddrinfo failed")
+    check(lookup["status"] == "Info" and lookup["measured"] is False,
+          "a lookup failure that surfaces as a connect error is Info and "
+          "unmeasured, never a Fail on a server nobody reached  "
+          "<-- pinned defect")
     fast_db = probe_sde_reach(FakeEnv(tcp_map={"db": (True, 200, None)}), {},
                               opts_with(sde_server="db"))
     slow_db = probe_sde_reach(FakeEnv(tcp_map={"db": (True, 300, None)}), {},
@@ -6242,6 +6415,14 @@ def _self_test_body():
           "a connection file on a share warns")
     check(decide_sde_files([(r"C:\c.sde", "LOCAL")], 12)["status"] == "Warn",
           "and so does a search index caching a dozen copies of them")
+    off_box = decide_sde_files([(r"\\s\c.sde", "NETWORK")], 0)
+    check("more than needed" not in off_box["result"]
+          and "1 stored off this computer" in off_box["result"],
+          "one connection file on a share is not 'more than needed': the "
+          "problem is where it is stored  <-- pinned defect")
+    check("more than needed" in decide_sde_files([(r"C:\c.sde", "LOCAL")],
+                                                 12)["result"],
+          "twelve index copies are")
     check("never open or copy" in decide_sde_files([(r"C:\c.sde", "LOCAL")],
                                                    12)["fix"].lower(),
           "the fix says never to open a connection file, because they carry "
@@ -6295,9 +6476,22 @@ def _self_test_body():
 
     check(decide_caches("p", False, 0, 0, "n/a", None, 0)["status"] == "Info",
           "no cache folder is not a finding")
-    check(decide_caches("p", True, 1024, 3, "s", 2.0, 0)["status"] == "Pass",
+    check(decide_caches("p", True, 1024, 3, "s", 3, 0)["status"] == "Pass",
           "a small fresh cache passes")
-    stale_cache = decide_caches("p", True, 4096 * 14, 14, "s", 700.0, 14)
+    sparse_stale = decide_caches("p", True, 4096 * 1000, 1000, "s", 1000, 20)
+    check(sparse_stale["status"] == "Pass"
+          and "mostly old" not in sparse_stale["result"],
+          "a thousand files with twenty stale passes, and its text never says "
+          "'mostly old'  <-- pinned defect")
+    big_only = decide_caches("p", True, 3 * 1024 ** 3, 10, "s", 10, 0)
+    check(big_only["status"] == "Warn" and "is large" in big_only["result"]
+          and "mostly old" not in big_only["result"],
+          "a large cache with nothing stale names size alone")
+    both_cache = decide_caches("p", True, 3 * 1024 ** 3, 10, "s", 10, 10)
+    check("is large" in both_cache["result"]
+          and "10 of 10" in both_cache["result"],
+          "and one that is both names both triggers")
+    stale_cache = decide_caches("p", True, 4096 * 14, 14, "s", 14, 14)
     check(stale_cache["status"] == "Warn",
           "fourteen orphaned cache files warn  <-- pinned defect")
     big_cache = decide_caches("p", True, CACHE_BIG_BYTES, 50, "s", 2.0, 0)
@@ -6341,6 +6535,27 @@ def _self_test_body():
     check(decide_memory(32.0, 1.0)["status"] == "Warn",
           "plenty installed but nearly none free warns")
     check(decide_memory(32.0, 12.0)["status"] == "Pass", "and a healthy box passes")
+    mem = decide_memory(32.0, 12.0)
+    check("Total 32.0 GB; free 12.0 GB" in mem["observed"]
+          and "32.0 GB of memory" in mem["result"],
+          "the Found line and the Result line print memory to one decimal  "
+          "<-- pinned defect")
+    check(decide_memory(15.8, 8.0)["status"] == "Pass",
+          "a 16 GB machine that reads 15.8 usable passes: the check failed it "
+          "with 'this computer has 16 GB; at least 16 GB'  <-- pinned defect")
+    check(decide_memory(15.0, 8.0)["status"] == "Pass"
+          and decide_memory(14.9, 8.0)["status"] == "Fail",
+          "the floor is fifteen gigabytes reported: 15.0 passes, 14.9 fails")
+    low_ram = decide_memory(14.9, 8.0)
+    check("14.9 GB" in low_ram["result"] and "at least 16 GB" in low_ram["result"],
+          "and the failure prints one decimal, so the number and the floor "
+          "cannot both read as 16  <-- pinned defect")
+    check(decide_memory(32.0, 2.0)["status"] == "Pass"
+          and decide_memory(32.0, 1.99)["status"] == "Warn",
+          "free memory exactly at the two gigabyte floor passes, and just "
+          "under it warns")
+    check("1.9 GB of 32.0 GB" in decide_memory(32.0, 1.9)["result"],
+          "the free-memory warning prints the total with one decimal too")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
     check(decide_disk([("C:\\", 500 * 1024 ** 3,
@@ -6364,6 +6579,18 @@ def _self_test_body():
     check(decide_disk([("C:\\", 200 * 1024 ** 3,
                         40 * 1024 ** 3)])["status"] == "Pass",
           "forty gigabytes and twenty percent clears both and passes")
+    pct_only = decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3)])
+    check("10%" in pct_only["result"] and "20 GB" not in pct_only["result"],
+          "fifty of a thousand gigabytes names the ten percent floor that "
+          "fired and not the twenty gigabyte floor it cleared: the result "
+          "read '50.0 GB free (at least 20 GB is recommended)'  "
+          "<-- pinned defect")
+    gb_only = decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3)])
+    check("20 GB" in gb_only["result"] and "10%" not in gb_only["result"],
+          "ten of forty names the twenty gigabyte floor alone")
+    both_floors = decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3)])
+    check("20 GB and 10%" in both_floors["result"],
+          "and five of five hundred names both floors")
 
     check(decide_power_plan(None, None)["status"] == "Info",
           "an unparsable power scheme is undetermined")
@@ -6509,6 +6736,12 @@ def _self_test_body():
     check("SMB: unreadable (Access is denied.)" in _join(quiet["observed"]),
           "and the log that could not be read is named rather than counted "
           "as quiet  <-- pinned defect")
+    app_gone = decide_events([], [("Application", "Access is denied."),
+                                  ("System", "x")], 3, [])
+    check(app_gone["status"] == "Info" and app_gone.get("measured") is False
+          and "nothing recorded" not in app_gone["result"].lower(),
+          "an unreadable Application log is not measured, and the result does "
+          "not say nothing was recorded  <-- pinned defect")
     long_run = decide_events([("2026-09-%02d 00:00:00" % (n % 28 + 1), "e%d" % n)
                               for n in range(45)], [], 3, ["System"])
     check("5 more event(s) not listed" in _join(long_run["observed"]),
@@ -8172,6 +8405,33 @@ def _self_test_body():
     check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
         GlobalMemoryStatusEx=fill_memory)), winenv.memory) == (8.0, 2.0),
         "memory is read in gigabytes from the two physical-memory fields")
+    def fill_installed(kilobytes):
+        def call(ref):
+            ref._obj.value = kilobytes
+            return 1 if kilobytes else 0
+        return call
+
+    def memory_dll(installed):
+        return types.SimpleNamespace(kernel32=types.SimpleNamespace(
+            GlobalMemoryStatusEx=fill_memory,
+            GetPhysicallyInstalledSystemMemory=installed))
+
+    check(with_windll(memory_dll(fill_installed(16 * 1024 ** 2)),
+                      winenv.memory) == (16.0, 2.0),
+          "memory is the installed figure when Windows reports one: sixteen "
+          "gigabytes installed read as eight usable here, and the installed "
+          "number wins  <-- pinned defect")
+    check(with_windll(memory_dll(fill_installed(0)), winenv.memory)
+          == (8.0, 2.0),
+          "an installed figure of zero, which a virtual machine can report, "
+          "falls back to the usable memory")
+
+    def broken_installed(ref):
+        raise OSError("no such export")
+
+    check(with_windll(memory_dll(broken_installed), winenv.memory)
+          == (8.0, 2.0),
+          "and an installed-memory call that raises falls back the same way")
     check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
         GlobalMemoryStatusEx=lambda ref: 0)), winenv.memory) == (None, None)
         and with_windll(_BrokenWindll(), winenv.memory) == (None, None),
@@ -8612,9 +8872,9 @@ def _self_test_body():
           "guess either way  <-- pinned defect")
     check(gp(clones=[("new", "3.4")], active_env="new")["status"] == "Pass",
           "a clone made under this release is fine")
-    check(gp(history=("h", GP_HISTORY_MANY - 1, 0))["status"] == "Pass"
-          and gp(history=("h", GP_HISTORY_MANY, 0))["status"] == "Warn",
-          "the log-file allowance is inclusive at its threshold")
+    check(gp(history=("h", 100000, 10 ** 9))["status"] == "Pass",
+          "a huge geoprocessing log folder is listed, not graded: the count "
+          "alone does not show a slow start  <-- pinned defect")
     check(gp(pro_version=None, gp_files=None)["status"] == "Info"
           and gp(pro_version=None, gp_files=None)["measured"] is False,
           "no Pro and no cache folder is unmeasured, not a pass")
