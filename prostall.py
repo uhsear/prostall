@@ -2869,11 +2869,6 @@ def decide_pro_running(processes, elsewhere=None, account=None):
                    "file or touch the cache, and --apply refuses the cache fix.",
             fix="Ask the editor to save their edits, stop editing and close "
                 "ArcGIS Pro. Then run prostall again.")
-    return dict(
-        cid="DL-12", category="ArcGISPro", dataloss=True, status="Pass",
-        title=title,
-        result="ArcGIS Pro is closed in this session.",
-        observed=["No ArcGIS Pro process is running in this session."]
     if unknown:
         return dict(
             cid="DL-12", category="ArcGISPro", dataloss=True, status="Info",
@@ -2886,6 +2881,11 @@ def decide_pro_running(processes, elsewhere=None, account=None):
                                 "not measured this run."],
             expected="Pro closed.",
             fix="Close ArcGIS Pro in every session, then run prostall again.")
+    return dict(
+        cid="DL-12", category="ArcGISPro", dataloss=True, status="Pass",
+        title=title,
+        result="ArcGIS Pro is closed in this session.",
+        observed=["No ArcGIS Pro process is running in this session."]
                  + notes,
         expected="Pro closed.")
 
@@ -2894,6 +2894,10 @@ def decide_protemp(folders, temp_root, cut=()):
     """PF-07. Leftover session folders, read as a recovery lead.
 
     folders: (name, when, bytes, project_files, non_empty_tables) newest first.
+    cut: names of folders whose listing stopped at the entry limit. A project
+    file or table past that point was not seen, so such a folder is never
+    called empty. Its name goes in the detail, which keeps the move script
+    from renaming it aside.
 
     This keeps its performance id and runs in the data-loss block. The earlier
     version reported a count and a size and called it disk churn, which routed
@@ -2916,10 +2920,6 @@ def decide_protemp(folders, temp_root, cut=()):
     with_work = []
     total = 0
     for name, when, size, projects, tables in folders:
-    cut: names of folders whose listing stopped at the entry limit. A project
-    file or table past that point was not seen, so such a folder is never
-    called empty. Its name goes in the detail, which keeps the move script
-    from renaming it aside.
         total += size
         works = (projects > 0 or tables > 0)
         if works:
@@ -2937,6 +2937,11 @@ def decide_protemp(folders, temp_root, cut=()):
     observed.append("%d of %d folder(s) still hold a project file or a "
                     "non-empty scratch table."
                     % (len(with_work), len(folders)))
+    cut = [name for name, _, _, _, _ in folders if name in cut]
+    if cut:
+        observed.append("Listing stopped at %d entries in: %s. A project or "
+                        "scratch table past that point was not seen."
+                        % (PROTEMP_SCAN_LIMIT, ", ".join(cut)))
     status = "Info"
     if with_work or len(folders) >= PROTEMP_MANY:
         status = "Warn"
@@ -2949,6 +2954,10 @@ def decide_protemp(folders, temp_root, cut=()):
                "lost. After that, with Pro closed, delete session folders "
                "older than a few days. prostall never deletes these, because "
                "they may hold the last copy of the work.")
+    elif cut:
+        result = ("%d leftover session folders. %d of them were only partly "
+                  "listed, so they may hold work." % (len(folders), len(cut)))
+        fix = ("Open the partly listed folders before deleting anything.")
     else:
         result = ("%d leftover session folders, none holding work."
                   % len(folders))
@@ -2959,11 +2968,6 @@ def decide_protemp(folders, temp_root, cut=()):
         title=title, result=result,
         observed=observed,
         expected="One per live session. Pro does not clean these up, so the "
-    cut = [name for name, _, _, _, _ in folders if name in cut]
-    if cut:
-        observed.append("Listing stopped at %d entries in: %s. A project or "
-                        "scratch table past that point was not seen."
-                        % (PROTEMP_SCAN_LIMIT, ", ".join(cut)))
                  "count is a rough session history and not a crash count - but "
                  "a folder from a session that died can still hold the scratch "
                  "project that session never saved.",
@@ -2977,10 +2981,6 @@ def decide_protemp(folders, temp_root, cut=()):
                     "table.")
 
 
-    elif cut:
-        result = ("%d leftover session folders. %d of them were only partly "
-                  "listed, so they may hold work." % (len(folders), len(cut)))
-        fix = ("Open the partly listed folders before deleting anything.")
 # ------------------------------------------------------- performance section
 
 def pro_release(real, version, exe_version):
@@ -3681,6 +3681,10 @@ def decide_search_index(start, state, local_roots, network_roots, counts,
             indexed.append(root)
     if unqueried:
         lines.append("%d more project folder(s) were not queried" % unqueried)
+    sample = ""
+    if unqueried:
+        sample = (" Only %d of %d project folders were queried."
+                  % (len(local_roots), len(local_roots) + unqueried))
     if not indexed:
         return dict(
             cid="PF-43", category="System", status="Pass", title=title,
@@ -3705,10 +3709,6 @@ def decide_search_index(start, state, local_roots, network_roots, counts,
             "Searching Windows > Exclude folders from enhanced search "
             "(Windows 11), or Settings > Search > Searching Windows > Add an "
             "excluded folder (Windows 10).")
-    sample = ""
-    if unqueried:
-        sample = (" Only %d of %d project folders were queried."
-                  % (len(local_roots), len(local_roots) + unqueried))
 
 
 def gpu_preference_flags(value):
@@ -4826,6 +4826,18 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     elif infos:
         status = "Info"
         result = " ".join(infos)
+    elif gp_files is None or (active_env and active_missing is None):
+        # A Pass would rest on a read that did not happen.
+        status = "Info"
+        measured = False
+        unread = []
+        if gp_files is None:
+            unread.append("the geoprocessing cache folder could not be listed")
+        if active_env and active_missing is None:
+            unread.append("whether the environment Pro uses exists was not "
+                          "verified")
+        result = "Could not check everything: %s." % " and ".join(unread)
+        observed.append("Not measured this run: %s." % "; ".join(unread))
     else:
         status = "Pass"
         result = ("Nothing found that makes Pro rebuild its geoprocessing "
@@ -4848,18 +4860,6 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         paths=[cache_path] if cache_path else [],
         expected="No Python variables set for every program, Pro using its "
                  "own environment or a clone made under this release, and a "
-    elif gp_files is None or (active_env and active_missing is None):
-        # A Pass would rest on a read that did not happen.
-        status = "Info"
-        measured = False
-        unread = []
-        if gp_files is None:
-            unread.append("the geoprocessing cache folder could not be listed")
-        if active_env and active_missing is None:
-            unread.append("whether the environment Pro uses exists was not "
-                          "verified")
-        result = "Could not check everything: %s." % " and ".join(unread)
-        observed.append("Not measured this run: %s." % "; ".join(unread))
                  "geoprocessing cache built once per release in seconds.",
         impact="Pro shows \"Creating geoprocessing cache\" at start-up and "
                "geoprocessing tools are slow to open until it finishes. This "
@@ -8053,6 +8053,10 @@ def decide_share_latency(rows, omitted=0):
     if status == "Pass":
         result = ("Listing a project folder on the share took %d ms, which is "
                   "fine." % worst)
+        if omitted:
+            result = ("Listing a project folder on the share took %d ms, "
+                      "which is fine. Only %d of %d share folders were timed."
+                      % (worst, len(rows), len(rows) + omitted))
     elif stalled:
         result = ("A project folder on the share %s. Pro waits on the share "
                   "every time it opens a project there." % stalled[0])
@@ -8087,10 +8091,6 @@ def _pattern_covers(pattern, target, same_depth=False):
     def parts(path):
         return [p for p in path.replace("/", "\\").lower().rstrip("\\")
                 .split("\\")]
-        if omitted:
-            result = ("Listing a project folder on the share took %d ms, "
-                      "which is fine. Only %d of %d share folders were timed."
-                      % (worst, len(rows), len(rows) + omitted))
     want = parts(pattern)
     have = parts(target)
     if len(want) > len(have) or (same_depth and len(want) != len(have)):
@@ -8948,6 +8948,10 @@ def decide_aprx(pro_state, projects, omitted=0):
                      % off_disk_place(remote_classes))
         steps.append("Point the project's default geodatabase at a folder on "
                      "this computer that OneDrive does not sync.")
+    scope = "the recent projects"
+    if omitted:
+        scope = ("the newest %d of %d recent projects"
+                 % (len(projects), len(projects) + omitted))
     if found:
         status = "Warn"
         result = "In %s, %s." % (scope, " and ".join(found))
@@ -8959,6 +8963,9 @@ def decide_aprx(pro_state, projects, omitted=0):
         status = "Pass"
         result = ("No layer refreshes on a timer, and the default "
                   "geodatabase is on this computer.")
+        if omitted:
+            result = ("In %s, no layer refreshes on a timer, and the default "
+                      "geodatabase is on this computer." % scope)
     return dict(
         cid="PF-22", category="ArcGISPro", status=status, title=title,
         result=result,
@@ -8982,10 +8989,6 @@ def decide_aprx(pro_state, projects, omitted=0):
 # the whole diagnostic can be driven from a stand-in machine in the self-test.
 # =============================================================================
 
-    scope = "the recent projects"
-    if omitted:
-        scope = ("the newest %d of %d recent projects"
-                 % (len(projects), len(projects) + omitted))
 LONG_PATH_PREFIX = "\\\\?\\"
 LONG_UNC_PREFIX = "\\\\?\\UNC\\"
 
@@ -8997,9 +9000,6 @@ LONG_PATH_FROM = 248
 
 def to_long_path(path):
     """The extended-length form of an absolute Windows path.
-        if omitted:
-            result = ("In %s, no layer refreshes on a timer, and the default "
-                      "geodatabase is on this computer." % scope)
 
     Windows stops at 260 characters unless the path starts with the
     extended-length prefix, and LongPathsEnabled is off on a default install,
@@ -12351,6 +12351,7 @@ def account_name(env):
 def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
+    cut = []
     unreadable = 0
     # A TEMP on a share is asked with a deadline first, as PF-33 asks.
     if (temp and path_class(temp, onedrive_roots(env), env.network_drives())
@@ -12373,6 +12374,8 @@ def probe_protemp(env, facts):
         entries, bad, truncated = env.scan(root, depth=4,
                                            limit=PROTEMP_SCAN_LIMIT)
         unreadable += len(bad)
+        if truncated:
+            cut.append(name)
         size = 0
         newest = 0.0
         projects = 0
@@ -12404,7 +12407,6 @@ def probe_pro_version(env, facts):
     version = pro_reg(env, "Version")
     real = pro_reg(env, "RealVersion")
     facts["pro_release"] = pro_release(real, version, exe_version)
-    cut = []
     updates_key = PRO_REG_KEY + r"\Updates"
     updates = [(name, env.reg(updates_key + "\\" + name, "Name"),
                 env.reg(updates_key + "\\" + name, "QFE_ID"))
@@ -12426,8 +12428,6 @@ def cache_locations(env, facts=None):
     PF-06, PF-30, AP-01 and the cache scripts all take the folder from here,
     so they measure and move the same folder. The administrator's
     LocalCacheFolderPath in Pro.settingsConfig comes first, then "Cache
-        if truncated:
-            cut.append(name)
     Path", the one registry value Esri documents for it, then the default.
     Any %VAR% is expanded, because Esri says the path may be typed with
     variables; an unexpanded one reads as a folder that does not exist. A
@@ -16674,6 +16674,8 @@ def _healthy_machine():
              PRO_REG_KEY: {"Version": "3.4", "RealVersion": "3.4.0",
                            "BuildNumber": "55405",
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro",
+                           "PythonCondaRoot":
+                               r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython",
                            "PythonCondaEnv": "arcgispro-py3"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
              PRO_USER_KEY + r"\Licensing": {"AUTHORIZATION_TYPE": "SINGLE_USE",
@@ -16696,8 +16698,6 @@ def _healthy_machine():
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": home},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion":
-                           "PythonCondaRoot":
-                               r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython",
                  {"CurrentBuild": "26100", "UBR": 9711,
                   "InstallationType": "Client", "EditionID": "Professional"},
              SERVICES_KEY + r"\WdFilter":
@@ -16717,6 +16717,9 @@ def _healthy_machine():
               docs: [("ArcGIS", 0, 0, 0, True)],
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
               projects: [("Roads.aprx", 240000, 2, 0, False)],
+              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs":
+                  [("arcgispro-py3", 0, 5, 0, True)],
+              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs\arcgispro-py3": [],
               r"C:\Program Files\ArcGIS\Pro\bin":
                   [("ArcGISPro.exe", 900000, 30, 0, False),
                    ("ArcGISPro.runtimeconfig.json", 400, 30, 0, False)],
@@ -16739,9 +16742,6 @@ def _healthy_machine():
                                       "10.0.0"))},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
-              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs":
-                  [("arcgispro-py3", 0, 5, 0, True)],
-              r"C:\Program Files\ArcGIS\Pro\bin\HealthyPython\envs\arcgispro-py3": [],
         power=(HIGH_PERFORMANCE_PLAN, "High performance", 1, False, False,
                None),
         ps={"index_task": ({"tasks": [{"state": 3, "result": 0,
@@ -17633,6 +17633,12 @@ def _self_test_body():
           "under fifty files, and reported PASS on exactly the state its own "
           "expected text calls the failure  <-- pinned defect")
     check(abs(ratio - 1.0) < 1e-9, "and the stale fraction is reported as 100%")
+    check(cache_triggers(0, 1, 1, 1)[1] is False
+          and cache_triggers(0, 9, 9, 9)[1] is False
+          and cache_triggers(0, 10, 10, 10)[1] is True
+          and decide_caches("C:/c", True, 1000, 3, "2020-01-01",
+                            cache_files=1, stale_files=1)["status"] != "Warn",
+          "pf-06 ignores a single old cache file  <-- pinned defect")
     check(cache_triggers(0, 100, 100, 50)[1] is False,
           "half stale is not stale: the trigger is proportional, not a count")
     check(cache_triggers(0, 100, 100, 85)[1] is True,
@@ -17650,12 +17656,6 @@ def _self_test_body():
           "kinds is stale: the ratio counts cache files on both sides, where "
           "it had divided by every file and read ten percent  "
           "<-- pinned defect")
-    check(cache_triggers(0, 1, 1, 1)[1] is False
-          and cache_triggers(0, 9, 9, 9)[1] is False
-          and cache_triggers(0, 10, 10, 10)[1] is True
-          and decide_caches("C:/c", True, 1000, 3, "2020-01-01",
-                            cache_files=1, stale_files=1)["status"] != "Warn",
-          "pf-06 ignores a single old cache file  <-- pinned defect")
     check(cache_triggers(0, 100, 0, 0)[1] is False,
           "a folder with no cache files in it is not stale")
     check(cache_triggers(2 * 1024 ** 3, 1, 1, 0)[0] is True,
@@ -18977,6 +18977,22 @@ def _self_test_body():
                            for n in range(40)], "T")
     check("10 more folder(s) not listed" in _join(many["observed"]),
           "and a long list is truncated with a count of what it left out")
+    cut_temp = r"C:\Users\editor\AppData\Local\Temp"
+    cut_root = cut_temp + r"\ArcGISProTemp777\scratch.gdb"
+    cut_env = FakeEnv(
+        envvars={"TEMP": cut_temp},
+        tree={cut_temp: [("ArcGISProTemp777", 0, 1, 0, True)],
+              cut_temp + r"\ArcGISProTemp777": [("scratch.gdb", 0, 1, 0, True)],
+              cut_root: [("%05d.txt" % n, 1, 1, 0, False)
+                         for n in range(4500)]
+                        + [("a00000001.gdbtable", 100000, 1, 0, False)]})
+    cut_check = probe_protemp(cut_env, {})
+    check("none holding work" not in cut_check["result"]
+          and "ArcGISProTemp777" in cut_check["detail"]
+          and "stopped at 4000 entries" in _join(cut_check["observed"]),
+          "a session folder listing cut at the limit is not called empty, "
+          "and its name is in the detail so the move script keeps it  "
+          "<-- pinned defect")
 
     p38_none = decide_pro_version(None, None, None, None, False, None, [])
     check(p38_none["status"] == "Info" and p38_none["measured"] is False,
@@ -19060,22 +19076,6 @@ def _self_test_body():
                                    "3.8.2.1", [p38_update])
     check("Patch" not in p38_newer["result"]
           and "patch 2 but the newest Updates key for it is patch 1"
-    cut_temp = r"C:\Users\editor\AppData\Local\Temp"
-    cut_root = cut_temp + r"\ArcGISProTemp777\scratch.gdb"
-    cut_env = FakeEnv(
-        envvars={"TEMP": cut_temp},
-        tree={cut_temp: [("ArcGISProTemp777", 0, 1, 0, True)],
-              cut_temp + r"\ArcGISProTemp777": [("scratch.gdb", 0, 1, 0, True)],
-              cut_root: [("%05d.txt" % n, 1, 1, 0, False)
-                         for n in range(4500)]
-                        + [("a00000001.gdbtable", 100000, 1, 0, False)]})
-    cut_check = probe_protemp(cut_env, {})
-    check("none holding work" not in cut_check["result"]
-          and "ArcGISProTemp777" in cut_check["detail"]
-          and "stopped at 4000 entries" in _join(cut_check["observed"]),
-          "a session folder listing cut at the limit is not called empty, "
-          "and its name is in the detail so the move script keeps it  "
-          "<-- pinned defect")
           in _join(p38_newer["observed"]),
           "an executable newer than the newest Updates key is said to "
           "disagree, and no patch is claimed")
@@ -19574,6 +19574,11 @@ def _self_test_body():
     check("2 more project folder(s) were not queried" in
           pf43(unqueried=2)["observed"],
           "folders beyond the cap say how many were left out")
+    check("Only 1 of 3 project folders were queried"
+          in pf43(unqueried=2)["result"]
+          and "queried" not in pf43()["result"],
+          "pf-43 names how many project folders it queried when others were "
+          "skipped  <-- pinned defect")
 
     # the probe: what it asks, and what it must not ask
     class Spy(FakeEnv):
@@ -19640,11 +19645,6 @@ def _self_test_body():
           "a project at the top of a drive keeps its drive root, and a share "
           "folder loses the trailing backslash  <-- pinned defect")
     wide = [(r"C:\P\p%d\a.aprx" % n, "t", "LOCAL")
-    check("Only 1 of 3 project folders were queried"
-          in pf43(unqueried=2)["result"]
-          and "queried" not in pf43()["result"],
-          "pf-43 names how many project folders it queried when others were "
-          "skipped  <-- pinned defect")
             for n in range(SEARCH_MAX_ROOTS + 3)]
     check(search_roots(wide)[2] == 3
           and len(search_roots(wide)[0]) == SEARCH_MAX_ROOTS,
@@ -20971,6 +20971,11 @@ def _self_test_body():
           "<-- pinned defect")
     check(make_check(**mixed)["status"] == "Info",
           "and the record constructor accepts it")
+    check("Only 1 of 6 share folders were timed" in decide_share_latency(
+              [("s", 10, 5, None)], omitted=5)["result"]
+          and "timed" not in decide_share_latency([("s", 10, 5, None)])["result"],
+          "pf-03 names how many share folders it timed when others were "
+          "skipped  <-- pinned defect")
     slow_mixed = decide_share_latency([("a", None, 0, "gone"),
                                        ("b", 450, 5, None)])
     check(slow_mixed["status"] == "Warn",
@@ -21037,11 +21042,6 @@ def _self_test_body():
           == {"ExclusionPath": None},
           "the helper's file must hold the lists, and a BOM is skipped")
     check(elevate_case((None, "x"), allow=False)[1] == []
-    check("Only 1 of 6 share folders were timed" in decide_share_latency(
-              [("s", 10, 5, None)], omitted=5)["result"]
-          and "timed" not in decide_share_latency([("s", 10, 5, None)])["result"],
-          "pf-03 names how many share folders it timed when others were "
-          "skipped  <-- pinned defect")
           and elevate_case((None, "x"), admin=True)[1] == []
           and elevate_case((None, "x"), windows=False)[1] == [],
           "--no-elevate, an elevated run and a non-Windows run never ask  "
@@ -21818,6 +21818,14 @@ def _self_test_body():
 
     check(decide_aprx("closed", [project()])["status"] == "Pass",
           "a project read in full, local, with no refresh timer passes")
+    sampled = decide_aprx("closed", [project()] * 3, omitted=8)
+    check(sampled["status"] == "Pass"
+          and sampled["result"].startswith("In the newest 3 of 11 recent "
+                                           "projects, no layer refreshes")
+          and decide_aprx("closed", [project()])["result"].startswith(
+              "No layer refreshes"),
+          "pf-22 names how many recent projects it read when older ones were "
+          "skipped  <-- pinned defect")
     check(decide_aprx("closed", [project(refresh=["m: L refreshRate = 30"])])
           ["status"] == "Warn", "a refresh timer warns")
     check(decide_aprx("closed", [project(gdb=("g", r"\\s\g", "NETWORK"))])
@@ -21884,14 +21892,6 @@ def _self_test_body():
           "measured, because nothing listed where the editor works  "
           "<-- pinned defect")
     check(r"C:\Docs\ArcGIS\Projects" in single["result"]
-    sampled = decide_aprx("closed", [project()] * 3, omitted=8)
-    check(sampled["status"] == "Pass"
-          and sampled["result"].startswith("In the newest 3 of 11 recent "
-                                           "projects, no layer refreshes")
-          and decide_aprx("closed", [project()])["result"].startswith(
-              "No layer refreshes"),
-          "pf-22 names how many recent projects it read when older ones were "
-          "skipped  <-- pinned defect")
           and "every recent project" not in single["result"].lower(),
           "and the result names the folder that was scanned and does not "
           "claim every recent project  <-- pinned defect")
@@ -29483,6 +29483,17 @@ def _self_test_body():
         active_env="arcgispro-py3", clones=[], history=None,
         active_missing=False), **kw)))
     nofile = gpc()
+    check(gpc(gp_files=None)["status"] == "Info"
+          and gpc(gp_files=None)["measured"] is False
+          and "could not be listed" in gpc(gp_files=None)["result"],
+          "pf-30 gives no pass when the cache folder could not be listed  "
+          "<-- pinned defect")
+    check(gpc(active_missing=None)["status"] == "Info"
+          and gpc(active_missing=None)["measured"] is False
+          and "not verified" in gpc(active_missing=None)["result"]
+          and gpc(active_missing=False)["status"] == "Pass",
+          "pf-30 gives no pass when the active environment folder was not "
+          "verified  <-- pinned defect")
     check(nofile["status"] == "Pass"
           and r"none found in C:\c" in nofile["observed"]
           and "no geoprocessing cache file yet" not in nofile["observed"],
@@ -29534,17 +29545,6 @@ def _self_test_body():
                                       [("g0.ABC123.cache", 10, 1, 0, False)])
     found = gp_of(aenv)
     check(admin_cache + " (set by administrator)  1 geoprocessing cache"
-    check(gpc(gp_files=None)["status"] == "Info"
-          and gpc(gp_files=None)["measured"] is False
-          and "could not be listed" in gpc(gp_files=None)["result"],
-          "pf-30 gives no pass when the cache folder could not be listed  "
-          "<-- pinned defect")
-    check(gpc(active_missing=None)["status"] == "Info"
-          and gpc(active_missing=None)["measured"] is False
-          and "not verified" in gpc(active_missing=None)["result"]
-          and gpc(active_missing=False)["status"] == "Pass",
-          "pf-30 gives no pass when the active environment folder was not "
-          "verified  <-- pinned defect")
           in found["observed"],
           "the administrator's LocalCacheFolderPath, with its variables "
           "expanded, is the folder searched")
