@@ -2455,7 +2455,7 @@ def decide_offline_files(policy_value, cim=None, error=None):
 
 
 def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
-                 helpers=()):
+                 helpers=(), folders=(), missed=()):
     """DL-09. Crash artefacts, and the honest reading of finding none.
 
     helpers: (prefix, count, newest_epoch, total_bytes) for dumps that other
@@ -2473,10 +2473,17 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
     dumps is the list shown, and total the count found, which may be larger:
     recent is counted over every dump, so a count taken from the shown list
     let "recent" exceed the total.
+
+    folders: the LocalDumps DumpFolder values outside the default roots, which
+    the probe also listed. missed: one line for each of them it could not
+    list. With a folder missed and no dump found, the empty branch would be a
+    verdict on a folder never read, so it is not measured instead.
     """
     title = "ArcGIS Pro crash files"
     if total is None:
         total = len(dumps)
+    unlisted = ["Crash dump folder not listed: %s" % line for line in missed]
+    wer_lines = list(wer_lines) + unlisted
     extra = ["%s: %d dump%s (%s), newest %s (Esri documents ErrorReports as "
              "the dump location; helper dumps are not counted as Pro crashes)"
              % (prefix, count, "" if count == 1 else "s", format_bytes(size),
@@ -2492,14 +2499,31 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
             observed=(list(dumps) if total <= len(dumps) else
                       list(dumps) + ["%d more not listed (the newest %d are "
                                      "shown)" % (total - len(dumps),
-                                                 len(dumps))]) + extra,
+                                                 len(dumps))])
+                     + unlisted + extra,
             expected="No recent ArcGIS Pro dump. A dump timestamped inside an "
                      "editing window is the moment the session died.",
             impact="Each crash file marks the moment Pro crashed. Compare the "
                    "times with when the editor lost work.",
             fix="Keep these files for the Esri support case; their names "
                 "identify the exact Pro build. Pro never deletes them, so "
-                "remove them only after the case is closed.")
+                "remove them only after the case is closed.",
+            paths=list(folders))
+    if missed:
+        return dict(
+            cid="DL-09", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="The crash dump folder set up for Windows Error Reporting "
+                   "could not be listed, so whether Pro left crash files "
+                   "there was not determined.",
+            observed=list(wer_lines) + extra,
+            expected="Every folder that holds Pro crash files is readable "
+                     "from the editor's session.",
+            impact="A crash file in that folder marks the moment Pro died; "
+                   "it was not counted.",
+            fix="Check that the folder in the DumpFolder value exists and "
+                "that this account can read it, then run prostall again.",
+            paths=list(folders))
     return dict(
         cid="DL-09", category="ArcGISPro", dataloss=True, status="Info",
         title=title,
@@ -2514,7 +2538,8 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
              "No dump collection is configured, so the next crash will leave "
              "no record. Ask IT to turn on Windows Error Reporting crash dumps "
              "(the LocalDumps registry key) for ArcGISPro.exe. It is a "
-             "machine-wide setting, so prostall does not change it."))
+             "machine-wide setting, so prostall does not change it."),
+        paths=list(folders))
 
 
 def tcp_failure_kind(error):
@@ -11643,8 +11668,12 @@ def probe_crash(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     now = env.now()
     found = []
-    for root in (ntpath.join(local, "ESRI", "ErrorReports"),
-                 ntpath.join(local, "CrashDumps")):
+    wer = r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+    glob = env.reg(wer, "DumpFolder")
+    pro = env.reg(wer + r"\ArcGISPro.exe", "DumpFolder")
+    defaults = [ntpath.join(local, "ESRI", "ErrorReports"),
+                ntpath.join(local, "CrashDumps")]
+    for root in defaults:
         entries, _, _ = env.scan(root, depth=2, limit=500)
         for e in entries:
             # The extension is re-checked rather than trusted to a filter: a
@@ -11674,14 +11703,41 @@ def probe_crash(env, facts):
         groups[prefix] = (count + 1, max(newest, e.mtime), size + e.size)
     helpers = sorted([(name, count, newest, size)
                       for name, (count, newest, size) in groups.items()])
+    # An administrator who collects dumps usually points DumpFolder elsewhere,
+    # such as D:\Dumps. Windows names them ArcGISPro.exe.<pid>.dmp there.
+    known = [p.lower() for p in defaults + [ntpath.join(local, "ESRI",
+                                                        "ArcGISPro")]]
+    dead = set(facts.get("unreachable") or [])
+    network = env.network_drives()
+    folders = []
+    missed = []
+    for value in (glob, pro):
+        folder = expand_vars(env, "%s" % (value or "")).strip()
+        key = folder.rstrip("\\").lower()
+        if not folder or key in known:
+            continue
+        known.append(key)
+        folders.append(folder)
+        if share_root(folder) in dead:
+            missed.append("%s: its share did not answer in PF-03" % folder)
+            continue
+        listing = (env.share_scan if is_network_path(folder, network)
+                   else env.scan)
+        scanned = listing(folder, depth=1, limit=500)
+        if scanned is None:
+            missed.append("%s: the share did not answer within %d ms"
+                          % (folder, env.share_timeout_ms))
+            continue
+        entries, bad, _ = scanned
+        missed.extend(bad)
+        found.extend([e for e in entries if not e.isdir
+                      and e.name.lower().startswith("arcgispro")
+                      and e.name.lower().endswith(".dmp")])
     dumps = ["%s  %s  %s" % (stamp(e.mtime), format_bytes(e.size), e.path)
              for e in found]
     recent = len([e for e in found
                   if (now - e.mtime) / 86400.0 <= CRASH_RECENT_DAYS])
     dumps.sort(reverse=True)
-    wer = r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
-    glob = env.reg(wer, "DumpFolder")
-    pro = env.reg(wer + r"\ArcGISPro.exe", "DumpFolder")
     kind = env.reg(wer + r"\ArcGISPro.exe", "DumpType")
     lines = ["Windows Error Reporting LocalDumps (all processes): DumpFolder = %s"
              % ("<absent>" if glob is None else glob),
@@ -11689,7 +11745,7 @@ def probe_crash(env, facts):
              % ("<absent>" if pro is None else pro,
                 "<absent>" if kind is None else kind)]
     return decide_crash(dumps[:20], recent, lines, bool(glob or pro),
-                        len(dumps), helpers)
+                        len(dumps), helpers, folders, missed)
 
 
 def probe_sde_reach(env, facts, opts):
@@ -14613,7 +14669,11 @@ def cleanup_scripts(check):
             "'ArcGISPro_*.dmp' -ErrorAction SilentlyContinue) +\n"
             "             @(Get-ChildItem -LiteralPath (Join-Path "
             "$env:LOCALAPPDATA 'CrashDumps') -File -Filter '*ArcGIS*.dmp' "
-            "-ErrorAction SilentlyContinue)\n"
+            "-ErrorAction SilentlyContinue)"
+            + "".join([" +\n             @(Get-ChildItem -LiteralPath %s "
+                       "-File -Filter 'ArcGISPro*.dmp' -ErrorAction "
+                       "SilentlyContinue)" % _ps_quote(folder)
+                       for folder in paths]) + "\n"
             "    if (-not $dumps) { Write-Host 'No crash files found.'; "
             "return }\n"
             "    try {\n"
@@ -16315,10 +16375,15 @@ def summarize(passed, failed, skipped=0):
 
 # The run defaults a self-test clears while it runs. A value the operator set
 # in the configuration block would otherwise reach the live end-to-end run:
-# a host to probe, a folder to write to, a browser to open.
+# a host to probe, a folder to write to, a browser to open. The rest go back
+# to their shipped values, because assertions pin the shipped behaviour: a
+# copy locked with ALLOW_APPLY False must still pass its own self-test. A
+# table is replaced by a copy with every id set to the value given.
 _QUIET_DEFAULTS = (("SDE_SERVER", None), ("PORTAL", None),
                    ("REPORT_DIR", None), ("HTML_FILE", None),
-                   ("OPEN_HTML", False))
+                   ("OPEN_HTML", False), ("ALLOW_APPLY", True),
+                   ("HTML_ORG_NAME", ""), ("CHECKS_ENABLED", True),
+                   ("FIXES_ENABLED", True))
 
 
 # The running self-test's tallies, so a body that dies midway still ends with
@@ -16337,6 +16402,8 @@ def self_test():
     """
     saved = dict([(name, globals()[name]) for name, _quiet in _QUIET_DEFAULTS])
     for name, quiet in _QUIET_DEFAULTS:
+        if isinstance(saved[name], dict):
+            quiet = dict.fromkeys(saved[name], quiet)
         globals()[name] = quiet
     outer = dict(_SELF_TEST_TALLY)   # a self-test that runs self_test
     _SELF_TEST_TALLY.clear()
@@ -17185,6 +17252,67 @@ def _self_test_body():
                        helpers=[("X", 1, 0, 5)])["observed"][-1].startswith(
                            "X: 1 dump (5 B), newest 1970-01-01"),
           "helper lines follow the dump list when there are Pro dumps")
+
+    wer_key = (r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting"
+               r"\LocalDumps")
+
+    def dump_env(glob=None, pro=None, tree=None, **kw):
+        reg = {}
+        if glob is not None:
+            reg[wer_key] = {"DumpFolder": glob}
+        if pro is not None:
+            reg[wer_key + r"\ArcGISPro.exe"] = {"DumpFolder": pro}
+        return FakeEnv(envvars={"LOCALAPPDATA": local}, reg=reg,
+                       tree=tree or {}, **kw)
+
+    dumps_dir = [("ArcGISPro.exe.4120.dmp", 4096, 2, 0, False),
+                 ("Other.exe.77.dmp", 4096, 2, 0, False),
+                 ("ArcGISPro.exe.9.txt", 10, 2, 0, False)]
+    admin = probe_crash(dump_env(pro=r"D:\Dumps",
+                                 tree={r"D:\Dumps": dumps_dir}), {})
+    check(admin["status"] == "Warn"
+          and "Found 1 crash file(s)" in admin["result"]
+          and r"D:\Dumps\ArcGISPro.exe.4120.dmp" in _join(admin["observed"])
+          and "Other.exe" not in _join(admin["observed"])
+          and admin["paths"] == [r"D:\Dumps"],
+          "a dump in the DumpFolder an administrator set for ArcGISPro.exe "
+          "is counted and named, and another program's dump is not  "
+          "<-- pinned defect")
+    via_glob = probe_crash(FakeEnv(
+        envvars={"LOCALAPPDATA": local, "SystemDrive": "C:"},
+        reg={wer_key: {"DumpFolder": r"%SystemDrive%\Dumps"}},
+        tree={r"C:\Dumps": dumps_dir}), {})
+    check("Found 1 crash file(s)" in via_glob["result"]
+          and via_glob["paths"] == [r"C:\Dumps"],
+          "the all-processes DumpFolder is expanded and listed too")
+    default = probe_crash(dump_env(pro=local + "\\CrashDumps\\"), {})
+    check(default["paths"] == [] and "No crash files found"
+          in default["result"],
+          "a DumpFolder that names the default folder is not listed twice")
+    locked = probe_crash(dump_env(pro=r"D:\Dumps",
+                                  tree={r"D:\Dumps": dumps_dir},
+                                  unreadable=[r"D:\Dumps"]), {})
+    check(locked["status"] == "Info" and locked.get("measured") is False
+          and "No crash files found" not in locked["result"]
+          and "Access is denied" in _join(locked["observed"]),
+          "a DumpFolder that cannot be listed gives no 'No crash files "
+          "found' and says why  <-- pinned defect")
+    stalled = probe_crash(dump_env(glob=r"\\fs01\dumps",
+                                   tree={r"\\fs01\dumps": dumps_dir},
+                                   stalled=[r"\\fs01\dumps"]), {})
+    gone = probe_crash(dump_env(glob=r"\\fs01\dumps",
+                                tree={r"\\fs01\dumps": dumps_dir}),
+                       {"unreachable": [r"\\fs01\dumps"]})
+    check(stalled.get("measured") is False
+          and "did not answer within" in _join(stalled["observed"])
+          and gone.get("measured") is False
+          and "did not answer in PF-03" in _join(gone["observed"]),
+          "a DumpFolder on a share is read under the share deadline, and "
+          "one on a share PF-03 found dead is not read")
+    shared = dump_env(glob=r"\\fs01\dumps", tree={r"\\fs01\dumps": dumps_dir})
+    check("Found 1 crash file(s)" in probe_crash(shared, {})["result"]
+          and shared.share_dir_reads == [r"\\fs01\dumps"],
+          "a DumpFolder on a live share is listed through the bounded read")
 
     # P11: a walk that skipped entries says so instead of showing a total.
     local_root = r"C:\Users\editor\AppData\Local"
@@ -23184,7 +23312,10 @@ def _self_test_body():
     configured = {"SDE_SERVER": "gisdb01", "PORTAL": "gis.example.org",
                   "REPORT_DIR": os.path.join(defaults_dir, "reports"),
                   "HTML_FILE": os.path.join(defaults_dir, "page.html"),
-                  "OPEN_HTML": True}
+                  "OPEN_HTML": True, "ALLOW_APPLY": False,
+                  "HTML_ORG_NAME": "Example County GIS",
+                  "CHECKS_ENABLED": dict(CHECKS_ENABLED, **{"DL-13": False}),
+                  "FIXES_ENABLED": dict(FIXES_ENABLED, **{"AP-02": False})}
     probed = []
     seen = {}
 
@@ -23226,11 +23357,21 @@ def _self_test_body():
               and not os.path.exists(configured["HTML_FILE"])
               and FakeEnv.opened == [],
               "and writes no report and opens no page  <-- pinned defect")
-        check(seen["inside"] == {"SDE_SERVER": None, "PORTAL": None,
-                                 "REPORT_DIR": None, "HTML_FILE": None,
-                                 "OPEN_HTML": False},
+        inside = seen["inside"]
+        check(dict([(n, inside[n]) for n in knobs[:5]])
+              == {"SDE_SERVER": None, "PORTAL": None,
+                  "REPORT_DIR": None, "HTML_FILE": None,
+                  "OPEN_HTML": False},
               "because every run default is cleared while the body runs  "
               "<-- pinned defect")
+        check(inside["ALLOW_APPLY"] is True and inside["HTML_ORG_NAME"] == ""
+              and inside["CHECKS_ENABLED"] == dict.fromkeys(CHECKS_ENABLED,
+                                                            True)
+              and inside["FIXES_ENABLED"] == dict.fromkeys(FIXES_ENABLED,
+                                                           True),
+              "and ALLOW_APPLY, HTML_ORG_NAME and every check and fix go back "
+              "to their shipped values, so a locked copy passes its own "
+              "self-test  <-- pinned defect")
         check(dict([(n, globals()[n]) for n in knobs]) == configured,
               "and put back afterwards, so the operator's values survive  "
               "<-- pinned defect")
@@ -27135,6 +27276,17 @@ def _self_test_body():
           and "Move-Item" not in crash and "Remove-" not in crash,
           "the crash-file script collects dumps from both folders, stops "
           "when there are none, zips them and moves nothing")
+    admin_zip = script_of("DL-09", "crash files",
+                          paths=[r"D:\Dumps", r"\\fs01\it's dumps"])
+    check(admin_zip is not None
+          and "-LiteralPath 'D:\\Dumps' -File -Filter 'ArcGISPro*.dmp'"
+          in admin_zip
+          and "-LiteralPath '\\\\fs01\\it''s dumps' -File" in admin_zip
+          and in_order(admin_zip, "CrashDumps", "D:\\Dumps",
+                       "No crash files found")
+          and "D:\\Dumps" not in crash,
+          "the crash-file script also collects from each DumpFolder the "
+          "check listed, quoted, and only from those  <-- pinned defect")
     events = script_of("DL-13", "events")
     check(events is not None and "Get-WinEvent" in events
           and all(["@{Log=%s; XPath=%s}" % (_ps_quote(log), _ps_quote(query))
@@ -30883,7 +31035,7 @@ def _self_test_body():
           and "was not found" in nothing["result"],
           "no runtimeconfig is Info, unmeasured")
     locked = dotnet(mutate=lambda e: e._text.pop(_norm(config_path)))
-    check(locked["status"] == "Info" and locked["measured"] is False
+    check(locked["status"] == "Info" and locked.get("measured") is False
           and "cannot be opened" in locked["result"],
           "and one that is there but cannot be opened is told apart from one "
           "that is missing")
