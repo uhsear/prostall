@@ -6108,7 +6108,7 @@ def effective_setting(section, name, default, user, admin, admin_unreadable):
 
 
 def decide_perf_settings(remote, config_path, user, admin, admin_unreadable,
-                         admin_file):
+                         admin_file, index_copies=0):
     """PF-50. Esri's recommended settings for people who work on remote data.
 
     remote: whether a database server, a portal or a user connection file was
@@ -6118,14 +6118,21 @@ def decide_perf_settings(remote, config_path, user, admin, admin_unreadable,
     Esri's defaults are published, so a setting that is not stored is read at
     its default, and four of the seven defaults are below the recommendation.
     That is reported as "at Esri default", never as misconfigured.
+
+    index_copies: how many connection files were ignored because they are
+    Pro's own search-index copies. The Skipped text then says why DL-11 lists
+    files that this check does not count.
     """
     title = "Esri-recommended settings for remote data"
     if not remote:
         return dict(
             cid="PF-50", category="Display", status="Skipped", measured=False,
             title=title,
-            result="Not checked: no database server, portal or connection "
-                   "file was found.",
+            result=("Not checked: no database server, portal or connection "
+                    "file was found." if not index_copies else
+                    "Not checked: no database server or portal was given, "
+                    "and the only connection files are Pro's search-index "
+                    "copies (see DL-11)."),
             observed="Nothing points at remote data, so the settings were "
                      "not read.",
             expected="Remote-data settings are checked only when remote data "
@@ -13369,7 +13376,8 @@ def probe_startup(env, facts):
 def probe_perf_settings(env, facts, opts):
     # Index\Connections holds Pro's own copies of connection files, so only a
     # user's favorites count as remote-data use.
-    favorites = [p for p, _c in (facts.get("sde_files") or [])
+    sde_paths = [p for p, _c in (facts.get("sde_files") or [])]
+    favorites = [p for p in sde_paths
                  if "\\index\\connections\\" not in p.lower().replace("/", "\\")]
     remote = bool(opts.get("sde_server") or opts.get("portal") or favorites)
     admin, state = admin_settings(env) if remote else ({}, "absent")
@@ -13383,7 +13391,8 @@ def probe_perf_settings(env, facts, opts):
             admin_file += " (not found)"
     return decide_perf_settings(remote, facts.get("user_config"),
                                 facts.get("settings") or {}, admin,
-                                unreadable, admin_file)
+                                unreadable, admin_file,
+                                len(sde_paths) - len(favorites))
 
 
 def probe_shims(env, facts):
@@ -30435,6 +30444,14 @@ def _self_test_body():
          "LOCAL")])["status"] == "Skipped",
           "but a copy under Pro's search index does not: Pro made it, the "
           "user did not  <-- pinned defect")
+    index_only = perf_of(remote=False, sde_files=[
+        (r"C:\Users\editor\AppData\Local\ESRI\Index\Connections\c.sde",
+         "LOCAL")])
+    check("search-index copies (see DL-11)" in index_only["result"]
+          and "or connection file was found" not in index_only["result"]
+          and "or connection file was found" in skipped["result"],
+          "Skipped says the only connection files are Pro's index copies, "
+          "and the old text stays when there are none  <-- pinned defect")
     tip = perf_of(stored=dict(all_good, PermitMapTips="True"))
     check(tip["status"] == "Info" and "PermitMapTips" in tip["result"]
           and "PermitMapTips = True (user.config), recommended false"
