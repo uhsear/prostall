@@ -5,6 +5,8 @@ rem Double-click this file to check the workstation. It writes the report as
 rem text, JSON and a web page, opens the web page, and changes nothing else.
 rem Keep it in the same folder as prostall.py, and run it as the user whose
 rem ArcGIS Pro is slow, with Pro closed, and not as administrator.
+rem It needs no administrator rights. Elevate only as that same user, to read
+rem Defender exclusions; the README Quick start says when.
 rem This launcher only checks. It refuses --apply: run prostall.py for that.
 setlocal
 

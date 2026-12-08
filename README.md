@@ -8,10 +8,14 @@ Three flags write: `--report` creates three new files in a folder you name, `--h
 page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double-click.
 
 Reads cross the network without being asked only for a folder Pro already uses that lives on a
-share: a project, an add-in folder, TEMP, the cache, the log folder, the administrator settings
-folder, a start-up configuration folder, a redirected AppData folder, a conda environment folder or
-a folder a GIS variable such as GDAL_DATA names. Pro reads those folders too. Each such read has a
-5-second deadline, and a share that missed it is not asked again in the run.
+share. Pro reads those folders too. The folders are:
+
+- a project, an add-in folder, TEMP, the cache and the log folder;
+- the administrator settings folder and a start-up configuration folder;
+- a redirected AppData folder and a conda environment folder;
+- a folder a GIS variable such as GDAL_DATA names.
+
+Each such read has a 5-second deadline. A share that missed it is not asked again in the run.
 
 An editor tells you Pro takes five minutes to open, that it hangs for two or three minutes in the
 middle of an edit, and that sometimes the work they saved before the hang is gone afterwards. There
@@ -20,13 +24,12 @@ writes no dump at all.
 
 So you run a diagnostic. It prints a red line at the top of the report, under "act on these first",
 naming a database fault as the root cause. Then you read the same check's own evidence line, three
-characters further down, and it says "not observable from this workstation". The check had set its
+lines further down, and it says "not observable from this workstation". The check had set its
 status to Fail before the branch that would have gone and measured anything. It never contacted the
 database. It could not have.
 
 That is the defect this tool was rebuilt around. Two checks did it, they were the two most serious
-lines in the report, and once an operator sees one verdict contradict its own evidence, the other
-forty checks are worth nothing to him either. The three checks that could not be measured from a
+lines in the report, and once an operator sees one verdict contradict its own evidence, every other check is worth nothing to him either. The three checks that could not be measured from a
 workstation are gone. What replaced them is a rule the record constructor enforces: a check that
 says it did not measure cannot carry a verdict, and the self-test asserts it on every status, on
 every check, and across a whole run.
@@ -98,8 +101,8 @@ PASS  a portal answering in 800 ms passes, though the same 800 ms would warn aga
 PASS  a leftover folder holding a project file warns, because it is a recovery lead for the vanished edits and not disk churn  <-- pinned defect
 PASS  but a registry that could not be read at all is Info: unreadable and absent are different answers, and only one of them is a finding  <-- pinned defect
 PASS  memory that could not be read is Info: without that guard a failed read computed zero and told the operator to replace memory that was probably fine  <-- pinned defect
-PASS  ten gigabytes free of forty is twenty-five percent, well clear of the percentage floor, and still warns: the twenty gigabyte floor fires on its own  <-- pinned defect
-PASS  fifty gigabytes free of a thousand clears the twenty gigabyte floor and warns on five percent: the ten percent floor fires on its own too  <-- pinned defect
+PASS  ten gigabytes free of forty is twenty-five percent, well clear of the percentage floor, and still warns: the gigabyte floor fires on its own  <-- pinned defect
+PASS  fifty gigabytes free of a thousand clears the gigabyte floor and warns on five percent: the ten percent floor fires on its own too  <-- pinned defect
 PASS  the high performance plan passes by its identifier alone, under a name that says nothing: a managed image renames the plan, so the guid is the only part that survives  <-- pinned defect
 PASS  the symbology check is always Info: no client setting was found that governs it, and none is invented here  <-- pinned defect
 ----------------------------------------------------------------------
@@ -220,8 +223,8 @@ package is not needed.
 Supported Pro releases: 3.6, 3.7 and 3.8, including 3.8 Patch 1. Only 3.8 with Patch 1 was run
 live (see the next section). The self-test drives every check through a stand-in machine for
 3.6, 3.7, 3.8, 3.8 Patch 1 and a release it cannot read. These checks change with the release:
-PF-36 (Concurrent Use is a `Warn` from 3.7), PF-46 (the Windows list applies from 3.8), PF-39
-(WebView2 from 3.8), DL-16 (OneDrive support from 3.8), DL-05 and DL-06 (a work or school
+PF-36 (Concurrent Use is a `Warn` from 3.7), PF-46 (the Windows list applies from 3.6), PF-39
+(WebView2 from 3.6), DL-16 (OneDrive support from 3.8), DL-05 and DL-06 (a work or school
 OneDrive with protected access passes from 3.8) and DL-03 (OneDrive project backups stay on the
 computer from 3.8). Treat a result on 3.6 or 3.7 as proven against the stand-in only.
 
@@ -299,7 +302,7 @@ them, so treat a result on such a machine as unproven:
 - An ARM64 machine, and a 32-bit Python.
 - A multi-session host: Remote Desktop Services, Citrix, PCoIP or Blast.
 - A per-user Pro install, found through `HKCU\Software\ESRI\ArcGISPro`.
-- Constrained Language Mode that AppLocker or WDAC enforces.
+- Constrained Language Mode that AppLocker or WDAC enforces. The self-test sets that mode in a normal session and runs the cache guard, the soft reset, the Python-variable script and the Desktop lookup in it. It has not run on a machine where WDAC enforces it.
 - A real SMB share that stops answering.
 - Real GPU reset (Display 4101), low-memory (2004), disk and Ntfs events.
 
@@ -325,6 +328,13 @@ report, from the editor's own session, and says which of them it could not read.
 ## Quick start
 
 Run it in the editor's own session, without elevation, while Pro is closed.
+
+Run it unelevated by default. Elevate only to read Defender's exclusions (PF-17), the SMB client
+log (DL-13) or an adapter's power settings (DL-04). An unelevated run asks Windows once, through a
+UAC prompt, to read the exclusions, and `--no-elevate` skips that prompt. To elevate yourself,
+start the shell as administrator under the editor's own account. A different administrator account
+makes DL-00 `Fail`, because the report then describes the wrong profile. An elevated run has not
+been tested on a real machine.
 
 The simplest way is to double-click **`prostall.bat`**, kept in the same folder as `prostall.py`.
 It:
@@ -375,10 +385,8 @@ That reads the machine and prints the report. Nothing is written and no setting 
 contacts ArcGIS Online (Pro's default portal) unless `--portal` names another, the revocation hosts
 that portal's certificate names, and up to three database servers named in your `.sde` connection
 files (only the SERVER and INSTANCE values are read, never a credential). Add `--offline` to
-contact no host. Apart from that it reads a folder Pro already uses that sits on a share (a project, an
-add-in folder, TEMP, the cache, the log folder, the administrator settings folder, a start-up
-configuration folder, a redirected AppData folder, a conda environment folder or a folder a GIS
-variable such as GDAL_DATA names).
+contact no host. Apart from that it reads a folder Pro already uses that sits on a share. The introduction lists
+those folders.
 
 ```
 python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Temp\properf
@@ -407,10 +415,10 @@ opens the HTML page in your browser. Add `--no-open` to keep the page closed.
 | `--offline` | off | Contact no host: no portal, no database server, no revocation host. The checks that need one are reported as not checked, and the defaults for `--portal` and `--sde-server` are not applied. |
 | `--no-elevate` | off | Do not ask for the Windows admin prompt (UAC). Without this flag, a run that is not elevated starts one helper through UAC that only reads Defender's exclusions for PF-17. The rest of prostall stays a normal user. If you decline, or the prompt is unavailable, PF-17 stays `Info` and says so. |
 | `--sde-server HOST` | from `.sde` files | TCP-probe this geodatabase host. Connect only, no credential. Without it prostall tests up to three distinct servers named in the `.sde` connection files it finds, and reports which file each came from. With no `.sde` file, DL-10 and PF-32 report that no enterprise geodatabase connection is in use and list the folders searched. Give the host name only. A URL, a path, a space, `host,port`, `host:port` or `host\instance` is refused with exit 64. |
-| `--sde-port PORT` | `1433` | Port for that probe. A named SQL Server instance listens on its own port, and Oracle or PostgreSQL do not use 1433, so give the port the server really uses. Otherwise DL-10 reports a closed port as a problem. |
+| `--sde-port PORT` | `1433` | Port for that probe. A named SQL Server instance listens on its own port, and Oracle or PostgreSQL do not use 1433, so give the port the server really uses. It must be 1 to 65535. Otherwise DL-10 reports a closed port as a problem. |
 | `--portal HOST` | `www.arcgis.com` | TCP-probe this portal host on 443 (PF-19), and let PF-41 send it one HTTPS `HEAD /` to read its `Date` header. With it, PF-40 also makes a TLS handshake with the portal and a TCP connect to each revocation host it names, and PF-35 fetches a PAC script if Windows has one. Without it the portal is ArcGIS Online, `www.arcgis.com`, Pro's default portal, and the report says so. Refused like `--sde-server`. |
-| `--timeout MS` | `4000` | Bound on each network probe. A TCP connect gives the whole bound to each of the first four addresses its name resolves to and tries no later address, so one connect can take up to four times this value. |
-| `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
+| `--timeout MS` | `4000` | Bound on each network probe, at least 1. A TCP connect gives the whole bound to each of the first four addresses its name resolves to and tries no later address, so one connect can take up to four times this value. |
+| `--apply` | off | Run the gated fixes. Each is refused unless its check found a problem (`Warn` or `Fail`), prints its own undo, and never deletes anything. |
 
 Every parser error is exit 64, including a refused abbreviation such as `--ap`. No abbreviation is
 accepted, so a prefix of `--apply` cannot arm the fix path.
@@ -433,7 +441,7 @@ and run as usual.
 | Thresholds | as listed in the file | Memory, disk, cache, latency, event window, share listing and `.aprx` bounds. |
 | `OPEN_HTML` | `True` | Open the HTML report in the default browser after writing it. `False` never opens it. |
 | `HTML_ORG_NAME` | `""` | The line above the title of the HTML report. `""` prints none. |
-| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. prostall reads `InstallDir` from the all-users key, then the per-user key, then tries this path and `%LOCALAPPDATA%\Programs\ArcGIS\Pro`, and uses the first `ArcGISPro.exe` that exists. |
+| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. prostall reads `InstallDir` from the all-users key, then the per-user key, then tries this path, `%ProgramFiles%\ArcGIS\Pro` and `%LOCALAPPDATA%\Programs\ArcGIS\Pro` in that order, and uses the first `ArcGISPro.exe` that exists. |
 
 A check turned off is still in both reports, as Skipped with "turned off in CHECKS_ENABLED". A
 check that vanished would read as one that passed. A fix whose check is off is refused, even under
@@ -458,49 +466,49 @@ silent edit loss outranks every performance finding.
 
 | Id | What it measures |
 |---|---|
-| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
-| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. When such a project sits in a OneDrive folder, or its path is 248 characters or longer, DL-05 is `Info`, not `Pass`, because it may still exist where it matters. A OneDrive project in a setup Esri supports (Pro 3.8 or later, a work or school account, protected access on) is not counted as off the disk. |
-| DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
+| DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It looks only in the folder that holds the running profile, and the `Pass` names that folder. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. The result lists at most 10 unreadable profiles and shows the total. |
+| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. When such a project sits in a OneDrive folder, or its path is 248 characters or longer, DL-05 is `Info`, not `Pass`, because it may still exist where it matters. A OneDrive project in a setup Esri supports (Pro 3.8 or later, a work or school account, protected access on) is not counted as off the disk. A OneDrive folder that only the `OneDrive` variable names, while no OneDrive account is signed in, or one whose Esri support could not be read, is `Info`: syncing was not confirmed. |
+| DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. A setting that `user.config` does not store is resolved in this order: a locked administrator value, `user.config`, an unlocked administrator value, then Esri's default (backups on, every 5 minutes). The result names its source. If any recent project is on a share, the check judges the backups as on a share: the worst of all measured recent projects decides. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
-| DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. On Pro 3.8 or later, a Documents folder in a work or school OneDrive with protected access on passes, as DL-16 does. Any other redirected Documents fails, and the result names the release, account or setting that rules it out. |
-| DL-07 | Dehydrated Files-On-Demand placeholders in `Documents\ArcGIS\Projects` and in the folder of each recent OneDrive project DL-05 found, read from the recall attribute bits. Each walk goes two folder levels down, plus the component files inside each `.gdb`, and the result names every folder scanned. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit, or a project folder that cannot be opened, is `Info`, never `Pass`. It also warns when a Storage Sense policy can turn a OneDrive project on the system drive online-only later. |
+| DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. On Pro 3.8 or later, a Documents folder in a work or school OneDrive with protected access on passes, as DL-16 does. A known gap fails, and the result names the release, account or setting that rules it out. If the support facts could not be read, or no OneDrive account is signed in, DL-06 is `Info`, as DL-16 is. |
+| DL-07 | Dehydrated Files-On-Demand placeholders in `Documents\ArcGIS\Projects` and in the folder of each recent OneDrive project DL-05 found, read from the recall attribute bits. Each walk goes two folder levels down, plus the component files inside each `.gdb`, and the result names every folder scanned. A junction or symbolic link is not a placeholder. A default geodatabase outside these folders is not scanned, and a Pass says so. A folder that cannot be opened is not scanned and is never counted as a placeholder. A scan that reaches its 3000-entry limit, or a project folder that cannot be opened, is `Info`, never `Pass`. It also warns when a Storage Sense policy can turn a OneDrive project on the system drive online-only later. |
 | DL-08 | The Offline Files cache, read from the policy value and from the Windows cache state (`Win32_OfflineFilesCache`: enabled, running). Neither readable is Info, never a pass. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. Dumps that other Esri processes write under `ESRI\ArcGISPro` are listed by prefix and never counted as Pro crashes. A Windows Error Reporting `DumpFolder` outside those folders, such as `D:\Dumps`, is listed too, and its `ArcGISPro*.dmp` files count. If it cannot be listed, the result says so and is not measured. |
 | DL-10 | A bounded TCP connect to the geodatabase host, with its latency. Only the connect is graded: the name lookup is reported beside it and judged by PF-32. Only the first four addresses the name resolves to are tried, and each gets the whole `--timeout`, so the connect can take up to four times `--timeout`. A name that does not resolve is `Info`, not `Fail`: nothing reached the server. The port is `--sde-port`, 1433 by default. A named SQL Server instance and a database that is not SQL Server listen elsewhere, so a closed port there is not a fault: give their real port. |
-| DL-11 | Connection files on the box, by path, including the copies cached under the search index. |
-| DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. Pro in another logon session counts only when that session belongs to this account, because it shares this account's cache. Another user's Pro, or one whose account cannot be read, is a line under `Pass`. |
+| DL-11 | Connection files on the box, by path, including the copies cached under the search index. A file in a OneDrive folder is reported as synced, not as off this computer. |
+| DL-12 | Whether Pro is running right now, which blocks the cache fix and the project-file read. A process list that could not be read is `Info`, and blocks both too. Pro in another logon session counts only when that session belongs to this account, because it shares this account's cache. Another user's Pro is a line under `Pass`. Pro in a session whose account cannot be read makes it `Info`, and blocks both, because that Pro may be this account's. |
 | DL-13 | The event timeline for the last 14 days: Pro crashes and hangs (including .NET Runtime 1026 for Pro), dirty shutdowns, display driver resets (Display 4101), low virtual memory events (Resource-Exhaustion-Detector 2004), disk and file system errors (disk 7, 51 and 153, Ntfs 55 and 98, storage driver 129), and SMB client connectivity warnings. SMB events alone are `Info`; any of the others makes it `Warn`. The SMB log is read only by an elevated run; an unelevated run says so and decides from the Application and System logs. |
 | DL-14 | Whether Controlled Folder Access, a Defender setting, has blocked Pro from writing in the last 14 days. A logged block of a Pro process under block mode is `Fail`. With no block logged, it is `Warn` only when a project folder is protected and Pro is not shown as allowed, worded as "might". Off, audit-only, and Defender not being the active scanner are `Pass` or `Info`. |
 | DL-15 | OneDrive conflict copies: files in a OneDrive project folder, or inside its `.gdb` folders, named `<name>-<this computer>` (with an optional `-<number>`). Only this computer's name can be matched. |
 | DL-16 | Whether a OneDrive project is in a setup Esri supports: Pro 3.8 or later, a work or school account, and protected access turned on (`OptInOneDrive` in `Pro.settingsConfig`). |
-| PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. |
+| PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. A folder with more than 4000 entries is read only in part. It is named as partly listed and never called empty. |
 
 **Performance**
 
 | Id | What it measures |
 |---|---|
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
-| PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. A share that does not answer within 5 seconds is `Fail` and is not opened again by PF-22 or PF-33. One folder that cannot be listed for another reason makes it `Info`. |
+| PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The result says how many further folders were not timed. A share that does not answer within 5 seconds is `Fail` and is not opened again by PF-22 or PF-33. One folder that cannot be listed for another reason makes it `Info`. |
 | PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
 | PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. The rendering engine is reported, not graded: Pro 3.5 and 3.6 store it (DirectX12, DirectX11, OpenGL) under the name `StereoscopicMode`, and with no display key (Pro 3.8) the report says DirectX 12, Esri's default (KB 000041173). |
 | PF-06 | The local cache: size, how much of it is orphaned, and whether its folder is local, on a share or in OneDrive. When Cache Path points elsewhere, the old default cache is listed too, and reported as no longer used if its files are older. A cache on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
 | PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. It also reads Pro's scheduled indexing task (state and last result), the indexed paths in `IndexingConfig.cfg`, and the indexing server's memory. These add notes and never a verdict; anything that could not be read says "not read". The task's name carries your account, so it is never read or printed. |
 | PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (counted the PF-59 way, so software, virtual and emulated display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory, the system commit charge against the commit limit, the page file setting, and the low virtual memory events DL-13 found. |
-| PF-13 | Free space (32 GB and 10%) on every volume Pro writes to: the system drive, the install, the cache, TEMP, the conda environments and any local or OneDrive-synced project. A volume that cannot be read is named, never passed. |
+| PF-13 | Free space on every volume Pro writes to. A volume warns when it has less than 32 GB free, or less than 10% free. It reads the same volumes as PF-44: the system drive, the install, the cache, TEMP, ARCTMPDIR, the registry TEMP and TMP values, the conda environments and conda root, and any local or OneDrive-synced project. A volume that cannot be read is named, never passed. |
 | PF-15 | The active power plan. A high performance plan passes by its processor class, not its name. Any other plan on a desktop is judged by its settings on mains power: the minimum processor state and the core parking floor. If either cannot be read and the other shows no slowdown, the result is `Info`, not measured. A Modern Standby PC, a laptop and a virtual machine get `Info`. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`, graded only while Defender is the active scanner. In passive, EDR block, not running or not installed it is `Info` and names the product Windows Security Center shows as on. A status read that fails for another reason, such as Constrained Language Mode, is `Info` that says the status was not read and names the mode. Other antivirus products beside a working Defender are named and never change the verdict. Defender shows its exclusions only to an administrator, so a run that is not elevated asks Windows (UAC) once for a helper that only reads them, unless `--no-elevate` is given. A declined prompt keeps `Info`. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. The connect is direct: it does not use the Windows proxy or PAC script that PF-35 reports. |
-| PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. A project on a share that PF-03 found not answering is not opened. |
+| PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The result says how many older ones were not read. A project on a share that PF-03 found not answering is not opened. A default geodatabase in a supported OneDrive setup (see DL-16) is not a warning. |
 | PF-26 | Whether the ESRI settings folder lives on a roaming profile or a network-redirected AppData (Warn), or in an FSLogix or Citrix profile container (Info). |
 | PF-27 | Symbology that does not refresh after a field calculation. |
-| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a named environment that is in no conda folder (including the `envs_dirs` folders a `.condarc` names). The `.tar.bz2` backups an environment upgrade leaves are reported as `Info`, safe to delete once the upgraded environment works. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
+| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a named environment that is in no conda folder (including the `envs_dirs` folders a `.condarc` names). The `.tar.bz2` backups an environment upgrade leaves are reported as `Info`, safe to delete once the upgraded environment works. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. A cache folder that could not be listed, or an active environment whose folder was not verified, makes it `Info` and not a `Pass`. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times, with the DNS suffix search list and the DNS Client timeout events (1014) beside it. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. It looks up each server the run tests (`--sde-server`, or the `.sde` files). |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. A folder on a share that does not answer within 5 seconds counts as unreachable. |
 | PF-34 | Whether this is a remote or virtual desktop, and whether a Windows Server host runs more than one active session. Esri does not support several concurrent Pro sessions on one server. |
 | PF-38 | Compatibility settings Windows stores for `ArcGISPro.exe` (run as administrator, an older-Windows mode, a reduced colour mode), read from the user, machine and 32-bit machine keys. A high-DPI setting alone is `Info`. |
-| PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.8 and later needs at version 132 or later. |
+| PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.6 and later needs at version 132 or later. |
 | PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
 | PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. A log folder on a share is read with a 5-second deadline, and one PF-03 found not answering is not read; either way the result is `Info`. |
 | PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. A folder on a share is checked with a 5-second deadline, and one that does not answer, or that PF-03 found not answering, is named as such and never called missing. |
@@ -512,7 +520,7 @@ silent edit loss outranks every performance finding.
 | PF-44 | The kind of disk (HDD, SSD or USB) under the drives Pro uses: the system drive, the install folder, the display cache, TEMP and ARCTMPDIR, the conda root and each local recent project. |
 | PF-53 | Where TEMP, TMP and ARCTMPDIR point, in Esri's order, and whether each folder is local and exists. |
 | PF-58 | Whether BitLocker protects the drives Pro uses. `Info` or `Pass`, never a `Warn`. |
-| PF-43 | Whether the Windows Search indexer is crawling your recent project folders. It counts the indexed items under each local folder, up to 1000, and only while the service is running: asking the index can start a stopped service, so a stopped or disabled service is never queried. It is `Pass` or `Info`, never `Warn`, because whether the indexer locks geodatabase files is not established. |
+| PF-43 | Whether the Windows Search indexer is crawling your recent project folders. It counts the indexed items under each local folder, up to 1000, and only while the service is running: asking the index can start a stopped service, so a stopped or disabled service is never queried. It is `Pass` or `Info`, never `Warn`, because whether the indexer locks geodatabase files is not established. The result says how many project folders were not queried. |
 | PF-45 | Whether Windows is throttling Pro: Efficiency mode on a Pro process in this logon session, Battery saver, running on battery, and the Better Battery power mode. |
 | PF-46 | Windows build, installation type, processor and architecture against Pro's published requirements: Windows 11 or Windows Server 2019 and later, 4 logical processors, AVX and AVX2, x64. |
 | PF-51 | How many enabled filter drivers are registered in the antivirus altitude range (320000 to 329999). Two or more is `Info`, never a verdict: registered is not loaded, and a slowdown from two is unconfirmed. |
@@ -554,7 +562,7 @@ recovery lead for the lost work into the performance section and out of the act-
   listed under `DOTNET_ROOT`, the registered install location and the 64-bit Program Files, never
   by running `dotnet`. A newer major version never satisfies the requirement: .NET 11 does not
   stand in for 10, and a prerelease does not stand in for a release. `rollForward` in the file is
-  honoured. The WebView2 floor of 132 applies to Pro 3.8 and later only. A Fixed Version WebView2
+  honoured. The WebView2 floor of 132 applies to Pro 3.6 and later: the 3.6, 3.7 and 3.8 system requirements pages all say 132. The 3.5 page says 117 and is not graded. A Fixed Version WebView2
   has no registry key, so "not registered" says that it could not be seen. A runtimeconfig that is
   missing or unusable makes the check `Info`, never a verdict.
 - **PF-47, environment variables.** Read from the registry, as PF-30 does. A machine environment
@@ -608,7 +616,9 @@ recovery lead for the lost work into the performance section and out of the act-
 - **PF-34, remote sessions.** Reads `GetSystemMetrics(SM_REMOTESESSION)`, the session count from
   `WTSEnumerateSessionsW` (counts only, no names, active sessions other than session 0) and the
   installation type. A server warns only with more than one active session, and the text says it
-  "may be multi-session", because Windows Server allows two administrator sessions. A remote
+  "may be multi-session", because Windows Server allows two administrator sessions. A Windows 11
+  multi-session host (edition `ServerRdsh`) is `Info` and is never called a server, because Esri's
+  position on multi-session client editions was not checked. A remote
   session is `Info` when it has a real graphics adapter and when PF-59 gave no answer, and warns
   when it has none. `SESSIONNAME` only names the protocol. PCoIP and Blast may leave the remote
   metric at 0, which is unconfirmed.
@@ -658,13 +668,13 @@ recovery lead for the lost work into the performance section and out of the act-
   Pro closed the power settings alone decide, and the result says the process state was not
   measured. The power mode is read from registry value names Microsoft does not document, so an
   absent value is the default mode and not an error. `PowerThrottlingOff` is shown and not graded.
-- **PF-46, Windows and processor.** The Windows 10 warning applies from Pro 3.8, the release whose
-  system requirements page was read, and only to client builds below 22000: Windows Server 2019
-  and 2022 are older than that and are listed. When the Pro release is unknown or older than 3.8,
+- **PF-46, Windows and processor.** The Windows 10 warning applies from Pro 3.6, the first release whose
+  system requirements page drops Windows 10 (the 3.6, 3.7 and 3.8 pages were read), and only to client builds below 22000: Windows Server 2019
+  and 2022 are older than that and are listed. When the Pro release is unknown or older than 3.6,
   the Windows list is not applied, and a Pass says so instead of claiming the build meets it. AVX and AVX2 are trusted only from build 14393,
   because an older system answers 0 for a feature it does not know. The 4 logical processor floor
   is this tool's reading of Esri's "2 cores with SMT". A hypervisor can hide AVX from a virtual
-  machine. An unread core count is shown as unread and is not guessed from the logical count.
+  machine. An unread core count is shown as unread, is not guessed from the logical count, and stops a `Pass`. An unread installation type is `Info`, never a server warning.
 - **PF-35, proxy.** The flags come from the `DefaultConnectionSettings` registry value, laid out as
   Microsoft's .NET reference source reads it, or from the machine's copy when the
   `ProxySettingsPerUser` policy is 0. A value that is too short, or whose struct size is under 60,
@@ -723,7 +733,8 @@ recovery lead for the lost work into the performance section and out of the act-
   record of a past low-memory condition, not a current fault.
 - **DL-03, PF-05 and PF-08, user.config.** A `user.config` that cannot be read or is not XML
   leaves these checks `Info` and unmeasured, instead of reporting settings nobody saw. A setting
-  missing from a readable file prints as `<absent>` and is not called "off".
+  missing from a readable file prints as `<absent>` and is not called "off". DL-03 is the exception:
+  it resolves a missing backup setting as its row in the check table says.
 - **PF-12, commit and page file.** The commit limit is never compared with the installed memory:
   a system-managed page file puts it above RAM on a healthy machine (1.39 times on the test
   workstation). The commit figures come from `GetPerformanceInfo`, not from the page-file fields
@@ -881,24 +892,36 @@ command that undoes them.
 | AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. Also refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`) within four folder levels of the cache. One deeper than that is not seen, and the undo puts the folder back. A listing that stops at 30000 entries, or meets a folder it cannot open, is refused too, because a project there would go unseen. PF-06 still warns about such a folder but offers no fix. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro, keeping any other flag already in the value, such as `SwapEffectUpgradeEnable=1;`. Refused when Pro's exe is not on disk. |
 
-Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
-`Fail` (an `Info` check is refused as not determined, never called healthy), it must carry an
-automatic fix (PF-06 does not when its folder is on a share or in OneDrive, is a drive root or a
-shell folder, or holds project files), and a per-user fix is refused unless the session check
-(DL-00) is a `Pass`. A `Fail`, an `Info`, a
-`Skipped` or a DL-00 turned off in `CHECKS_ENABLED` all refuse it. AP-01 also needs DL-12 to be a
-`Pass`: Pro running, or a process list nobody could read, refuses it. AP-01 asks again for the
-process list right before the rename, because the checks between DL-12 and the fix take time, and
-refuses if Pro has opened or the list cannot be read. The session gate matters on a
-remoted-in support session, where the per-user fix would write into the support account's hive and
-report success while changing nothing for the editor.
+A fix passes five gates, in order:
+
+1. The check must exist.
+2. It must not be `Skipped`.
+3. It must be in `Warn` or `Fail`. An `Info` check is refused as not determined, never called
+   healthy.
+4. It must carry an automatic fix. PF-06 does not when its folder is on a share or in OneDrive, is
+   a drive root or a shell folder, or holds project files.
+5. A per-user fix is refused unless the session check (DL-00) is a `Pass`.
+
+A `Fail`, an `Info`, a `Skipped` or a DL-00 turned off in `CHECKS_ENABLED` all refuse it.
+
+On a shared host (RDS, Citrix, AVD multi-session, a lab PC) a standard user cannot open other
+users' profiles. There DL-00 is `Info`, so `--apply` refuses every per-user fix. Run it as an
+account that can read the profiles, or make the change by hand.
+
+AP-01 also needs DL-12 to be a `Pass`. Pro running, or a process list nobody could read, refuses it.
+AP-01 asks again for the process list right before the rename, because the checks between DL-12
+and the fix take time. It refuses if Pro has opened or the list cannot be read.
+
+The session gate matters on a remoted-in support session. There the per-user fix would write into
+the support account's hive and report success while changing nothing for the editor.
 
 AP-01 renames. It does not delete. A diagnostic that deletes a folder is how the last copy of
 something disappears. The undo is one PowerShell line. Pro has usually rebuilt the folder by the
 time anyone runs it, so the line first renames the rebuilt folder to `<name>.rebuilt-<time>`, then
 renames the saved one back. It never moves the old folder inside the new one. It stops with a
 message, and changes nothing, if the saved folder is gone (for example because the undo already
-ran).
+ran). The console and the HTML report print each undo as "To undo (paste into PowerShell)", because
+the same line fails in a command prompt.
 
 Nothing else is automated, on purpose. OneDrive redirection, the project location, the power plan,
 Defender, the adapter power setting, the SMB client, the project file, dump collection and anything
@@ -920,6 +943,10 @@ prints the evidence for those too.
 ```
 == RISKS TO SAVED EDITS =======================================================
 
+OK           Account being checked  [DL-00]
+             prostall ran as editor, and no other profile under C:\Users has
+             ArcGIS Pro data.
+
 PROBLEM      Where projects are stored  [DL-05]
              1 of 1 recent project(s) are stored in a OneDrive-synced
              folder, which is on this computer but synced over the network.
@@ -928,11 +955,8 @@ PROBLEM      Where projects are stored  [DL-05]
              open, causes freezes, and a save that times out can lose edits.
              What to do: see step 1 below.
              Found:
+               Read from: Pro's recent-project list.
                ONEDRIVE 2026-09-16 20:59  C:\Users\editor\OneDrive - Example\Documents\...
-
-OK           Account being checked  [DL-00]
-             prostall ran as editor, and no other account on this computer has
-             ArcGIS Pro data.
 ```
 
 The last part, `WHAT TO DO NEXT`, is a numbered to-do list: the steps that bear on lost edits come
@@ -971,7 +995,7 @@ fixing, rather than calling the machine fine.
 ```
 
 Report format 2 added `result` and `measured` to every check. `paths` lists the folders a check
-measured; PF-06 and DL-07 fill it, and the scripts and the Open folder links for those two use it.
+measured. DL-07, DL-09, PF-06 and PF-30 fill it. Their scripts and Open folder links use it.
 With `--json` and `--report`
 together, stdout stays one JSON document and the `report :` lines go to stderr.
 
@@ -1008,9 +1032,9 @@ each card. In "What to do next", each step also has:
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
 | Leftover session folders (PF-07) | Move session folders older than 7 days aside | Previews first; `$Preview = $false` renames them to `<name>.aside-<time>` and prints the undo. Keeps any folder with a project file and any the report flagged. They still take their disk space until you remove them yourself |
 | Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01, with the same four-level look for projects, and is not offered for a cache on a share or in OneDrive |
-| ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
-| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop, with the same event queries the check runs | Only writes the CSV |
-| Online-only OneDrive files (DL-07) | "Always keep on this device" for each inspected folder that is an `ArcGIS\Projects` folder or below one | Downloads the files. Never offered for any other folder, so a project folder elsewhere is listed by DL-07 but not pinned. Reports a missing folder or a failed `attrib`, and prints the `attrib -P` undo |
+| ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip. The name holds the date and time, and the script never writes over an earlier zip |
+| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop, with the same event queries the check runs | Only writes the CSV. If a log could not be read, for example one that needs an administrator, the last line says how many |
+| Online-only OneDrive files (DL-07) | "Always keep on this device" for each inspected folder that is an `ArcGIS\Projects` folder or below one | Downloads the files. Never offered for any other folder, so a project folder elsewhere is listed by DL-07 but not pinned. Reports a missing folder or a failed `attrib`, and warns when the drive has less free room than the folder holds. The `attrib -P` undo also pins again any item that was pinned before, up to 25 of them |
 | Power plan (PF-15) | Switch to High performance | Yes, and prints the command to switch back |
 | Free disk space (PF-13) | List the biggest folders in the profile; open Storage Sense | No |
 | Graphics card (PF-11) | Open Windows graphics settings | No |
@@ -1037,9 +1061,14 @@ checks found. They are listed lightest first, and any or all of them can be run 
 
 Pro rebuilds every one of these on its next start, so that first start is slower than usual.
 
-No script deletes a file or a folder. Each multi-line script is one `& { }` block, so when a guard
+No script deletes a file or a folder. The one exception is the undo of the geoprocessing cache
+script, which removes the empty `.gp-aside-<time>` folder it emptied, and only when it is empty.
+No script calls `[Environment]::` or `[Text.Encoding]`, which Constrained Language Mode blocks, and
+none starts a PowerShell with administrator rights. A script that needs the Desktop reads it from
+the registry. Each multi-line script is one `& { }` block, so when a guard
 stops it (for example because ArcGIS Pro is still open), the whole paste stops. A script that moves
-Pro's files checks that Pro is closed first.
+Pro's files checks that Pro is closed first. Only a Pro in your own logon session counts, so
+another user's Pro on a shared host does not stop it.
 
 Every step that changes something stops on its own error and says what failed. A rename or move
 that fails never prints "Moved aside" or an undo, and the all-at-once script prints "Done" only when
@@ -1136,18 +1165,21 @@ so a profile called `o'brien` still gives a line that parses.
 - The name lookup for the two TCP probes is not bounded by `--timeout`, only the connects are.
 - It starts `powershell.exe`, `wevtutil`, `tasklist` and `powercfg` by name, and Windows also
   searches the current directory for a program name, so run it from a folder you control.
-- When PowerShell fails, the reason shown is its first line on stderr, which can be unhelpful. Every
-  child process (`powershell.exe`, `wevtutil`, `tasklist`, `powercfg`) is given 30 seconds, and one
-  that is slower is reported as unread. All child processes of one run share a budget of 120
-  seconds. When the budget is used up, no further child is started, and its read is reported as
-  unread with the reason "run budget used up". Child processes therefore add at most two minutes to
-  a run. Each share read has its own 5-second deadline beside that, and a share that missed it is
-not asked again. Under Constrained Language Mode the UTF-8 output setting is
-  skipped, so a non-ASCII adapter name can print wrongly. The reads themselves are unchanged. That
-  mode was tested only by switching a normal session to it, not on a machine that enforces it.
-  The pasteable fix scripts are written for FullLanguage, and some of them stop with an error in
-  that mode. The checks that keep a cache script off a profile, Documents, OneDrive or network
-  folder use no blocked type. If such a check cannot run, the script leaves the cache alone.
+- When PowerShell fails, the reason shown is its first line on stderr, which can be unhelpful.
+- Every child process (`powershell.exe`, `wevtutil`, `tasklist`, `powercfg`) is given 30 seconds.
+  One that is slower is reported as unread.
+- All child processes of one run share a budget of 120 seconds. When the budget is used up, no
+  further child is started. Its read is reported as unread with the reason "run budget used up".
+  Child processes therefore add at most two minutes to a run.
+- Each share read has its own 5-second deadline beside that. A share that missed it is not asked
+  again.
+- Under Constrained Language Mode the UTF-8 output setting is skipped, so a non-ASCII adapter name
+  can print wrongly. The reads themselves are unchanged.
+- That mode was tested only by switching a normal session to it, not on a machine that enforces
+  it. The pasteable fix scripts are written for FullLanguage, and some of them stop with an error
+  in that mode.
+- The checks that keep a cache script off a profile, Documents, OneDrive or network folder use no
+  blocked type. If such a check cannot run, the script leaves the cache alone.
   `wevtutil` output is decoded as UTF-8 with replacement characters, so a non-ASCII event field can
   be garbled.
 - A character that the console code page cannot hold prints as a `\uXXXX` escape when output is
@@ -1176,9 +1208,9 @@ not asked again. Under Constrained Language Mode the UTF-8 output setting is
   files that were written are listed.
 - Report files are named `prostall_<host>_<date>_<time>_<process id>`, with a number added if that
   name is taken, so two runs, or two workstations writing to one share, never overwrite each other.
-- The HTML report finds paths in the evidence text by pattern, except for DL-07 and PF-06, which
+- The HTML report finds paths in the evidence text by pattern, except for DL-07, DL-09, PF-06 and PF-30, which
   list the folders the check measured. A path in an unusual sentence can be cut short or missed;
-  the full evidence is always under the card. The scripts for DL-07 and PF-06 never use a pattern
+  the full evidence is always under the card. The scripts for DL-07, DL-09, PF-06 and PF-30 never use a pattern
   match: they act only on the measured folders.
 - The **Open folder** link uses `file:///`. Some browsers and policies block those links from a
   page; **Copy path** and pasting into File Explorer's address bar always works.
