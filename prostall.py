@@ -1640,6 +1640,51 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
                "is overwritten the next time Pro saves settings.")
 
 
+def onedrive_support_gaps(kind, minor, admin):
+    """Why Esri would not support a project in this OneDrive folder.
+
+    kind: Personal, Business or None (no account folder holds it). minor and
+    admin as decide_onedrive_support takes them.
+    Returns (gaps, unknowns): reasons it is known to be unsupported, and
+    facts that could not be read. Both empty means supported: Pro 3.8 or
+    later, a work or school account, and OptInOneDrive true. Protected
+    access off is a gap whatever the release, because before 3.8 OneDrive
+    is not supported at all.
+    """
+    gaps, unknowns = [], []
+    if minor is None:
+        unknowns.append("the Pro version could not be read")
+    elif minor < ONEDRIVE_PROTECTED_FROM:
+        gaps.append("Pro %d.%d does not support projects on OneDrive (3.8 "
+                    "and later do, with protected access)" % minor)
+    if kind == "Personal":
+        gaps.append("the folder belongs to a personal OneDrive account, which "
+                    "Esri does not support")
+    elif kind is None:
+        unknowns.append("no OneDrive account folder in the registry holds it, "
+                        "so the account type is unknown")
+    state, value = admin["state"], admin["value"]
+    if state == "unreadable":
+        unknowns.append("the administrator settings file could not be read")
+    elif state == "unset" or value in (None, "false"):
+        gaps.append("protected access is off (OptInOneDrive is not true)")
+    elif value != "true":
+        unknowns.append("OptInOneDrive holds %r, which is neither true nor "
+                        "false" % value)
+    return gaps, unknowns
+
+
+def onedrive_account_kind(path, accounts):
+    """Personal, Business or None: the account whose folder holds path.
+
+    The deepest account folder wins, so a Business root inside a personal
+    one is classed Business.
+    """
+    roots = [(len(root), kind) for kind, root in accounts
+             if path_within(path, root)]
+    return max(roots)[1] if roots else None
+
+
 def decide_storage(entries, info=None):
     """DL-05. Where the recently opened projects actually live.
 
@@ -1650,7 +1695,9 @@ def decide_storage(entries, info=None):
     where they came from and "online_only" lists the cloud-only files that
     were not opened. "placeholders" lists the paths whose only sign of
     syncing is a cloud-file placeholder bit, which Dropbox and Box set as
-    well as OneDrive.
+    well as OneDrive. "protected" lists the OneDrive paths in a setup Esri
+    supports (onedrive_support_gaps found nothing), which are not counted
+    as off the disk.
 
     One title per check, and the outcome in the result. A title that stated
     the problem made a healthy machine print "[PASS] Active projects live on
@@ -1666,6 +1713,7 @@ def decide_storage(entries, info=None):
     online_only = set(ntpath.normcase(p) for p in info.get("online_only") or [])
     placeholders = set(ntpath.normcase(p)
                        for p in info.get("placeholders") or [])
+    protected = set(ntpath.normcase(p) for p in info.get("protected") or [])
     missing = info.get("missing") or []
     gone = [("Not checked, could not be opened (a path of %d characters, at "
              "Windows' 260-character limit): %s" % (len(p), p))
@@ -1704,16 +1752,25 @@ def decide_storage(entries, info=None):
         lines.append("Read from: %s." % ", ".join(info["sources"]))
     remote = []
     remote_classes = set()
+    supported = 0
     for path, when, cls in entries:
         note = ("  [online-only, not opened]"
                 if ntpath.normcase(path) in online_only else "")
         if ntpath.normcase(path) in placeholders:
             note += "  [cloud-synced (placeholder)]"
-        lines.append("%-8s %s  %s%s" % (cls, when, path, note))
-        if cls in ("NETWORK", "ONEDRIVE"):
+        if cls == "ONEDRIVE" and ntpath.normcase(path) in protected:
+            note += "  [work or school OneDrive, protected access on]"
+            supported += 1
+        elif cls in ("NETWORK", "ONEDRIVE"):
             remote.append(path)
             remote_classes.add(cls)
+        lines.append("%-8s %s  %s%s" % (cls, when, path, note))
     lines.extend(gone)
+    # A supported OneDrive project is on this computer; the sentence says
+    # which ones are synced, so "on this computer" is not read as unsynced.
+    synced = (" %d of them are in a work or school OneDrive with protected "
+              "access on, which Pro 3.8 and later support (see DL-16)."
+              % supported if supported else "")
     if remote:
         noun = ("recent project(s)" if listed
                 else "project(s) found under %s" % ", ".join(scanned))
@@ -1753,7 +1810,7 @@ def decide_storage(entries, info=None):
             measured=False, title=title,
             result="Could not check the recent projects: only %s was "
                    "scanned, and the %d project(s) found there are on this "
-                   "computer." % (folders, len(entries)),
+                   "computer." % (folders, len(entries)) + synced,
             observed=lines,
             expected="Projects used for active editing on a local disk.",
             fix="Ask the editor to open their project, then look at Project "
@@ -1765,7 +1822,7 @@ def decide_storage(entries, info=None):
             result="The %d recent project(s) that could be checked are on "
                    "this computer, but %d listed project(s) could not be "
                    "opened and may be stored elsewhere, so no verdict is "
-                   "given." % (len(entries), len(unmeasured)),
+                   "given." % (len(entries), len(unmeasured)) + synced,
             observed=lines,
             expected="Projects used for active editing on a local disk.",
             fix="Open the projects listed as not checked and look at "
@@ -1778,13 +1835,14 @@ def decide_storage(entries, info=None):
                 "this computer. %d listed project(s) could not be found "
                 "and were not checked." % len(missing) if missing
                 else "Every recent project is stored on this computer.")
+               + synced
                + (" Also scanned: %s." % ", ".join(scanned) if scanned
                   else ""),
         observed=lines,
         expected="Projects used for active editing on a local disk.")
 
 
-def decide_kfm(documents, onedrive_root, account_lines):
+def decide_kfm(documents, onedrive_root, account_lines, support=None):
     """DL-06. Are the user's documents redirected into OneDrive?
 
     The verdict is the Documents path, which is measured directly. The
@@ -1793,6 +1851,11 @@ def decide_kfm(documents, onedrive_root, account_lines):
     rendered as absent on a box whose Desktop, Documents and Pictures were all
     redirected, so the line contradicted the finding. Every account subkey is
     enumerated, because a second tenant lands on its own key.
+
+    support: (gaps, unknowns) from onedrive_support_gaps for the Documents
+    folder, or None when not read. Pro 3.8 supports a work or school
+    OneDrive with protected access, so that setup passes, as in DL-16. Only
+    a known gap is reported as unsupported.
     """
     title = "Documents folder synced by OneDrive"
     lines = ["Documents (Personal) = %s" % (documents or "<unreadable>"),
@@ -1822,23 +1885,39 @@ def decide_kfm(documents, onedrive_root, account_lines):
             observed=lines,
             expected="GIS projects and geodatabases outside every "
                      "OneDrive-synced tree.")
+    gaps, unknowns = support or ([], ["the OneDrive support facts were not "
+                                      "read"])
+    expected = ("GIS projects and geodatabases outside every OneDrive-synced "
+                "tree. Esri supports projects on OneDrive only on Pro 3.8 or "
+                "later, with a work or school account and protected access "
+                "(see DL-16).")
+    if not gaps and not unknowns:
+        return dict(
+            cid="DL-06", category="Storage", dataloss=True, status="Pass",
+            title=title,
+            result="The Documents folder is in a work or school OneDrive with "
+                   "protected access on, which Pro 3.8 and later support "
+                   "(see DL-16).",
+            observed=lines, expected=expected)
+    why = ("Esri does not support this setup: %s." % "; ".join(gaps) if gaps
+           else "Whether Esri supports this setup could not be confirmed: "
+                "%s." % "; ".join(unknowns))
     return dict(
         cid="DL-06", category="Storage", dataloss=True, status="Fail",
         title=title,
         result="The Documents folder has been moved into OneDrive, so "
                "anything saved under Documents, including Pro's default "
-               "project folder, is synced to the cloud.",
+               "project folder, is synced to the cloud. " + why,
         observed=lines,
-        expected="GIS projects and geodatabases outside every OneDrive-synced "
-                 "tree. Esri does not support ArcGIS Pro against cloud-sync "
-                 "storage.",
-        impact="Esri does not support ArcGIS Pro on cloud-synced folders. "
-               "OneDrive can lock or half-sync a geodatabase file while Pro "
+        expected=expected,
+        impact="OneDrive can lock or half-sync a geodatabase file while Pro "
                "is writing it, which causes freezes and lost edits.",
         fix="Keep projects in a local folder outside OneDrive, such as "
             "C:\\GIS\\Projects. If your organisation manages OneDrive "
-            "centrally, ask IT to exclude that folder. prostall will not "
-            "change this setting.")
+            "centrally, ask IT to exclude that folder. On Pro 3.8 or later "
+            "with a work or school account, IT can instead turn on "
+            "protected access (see DL-16). prostall will not change this "
+            "setting.")
 
 
 def storage_sense_warns(sense):
@@ -11099,6 +11178,15 @@ def probe_storage(env, facts):
     facts["recent"] = entries
     facts["recent_online_only"] = set(ntpath.normcase(p)
                                       for p in info["online_only"])
+    synced = [path for path, _when, cls in entries if cls == "ONEDRIVE"]
+    if synced:
+        accounts = onedrive_accounts(env)
+        minor = pro_minor(env, facts)
+        admin = read_admin_settings(env)
+        info["protected"] = [
+            path for path in synced
+            if onedrive_support_gaps(onedrive_account_kind(path, accounts),
+                                     minor, admin) == ([], [])]
     return decide_storage(entries, info)
 
 
@@ -11113,7 +11201,13 @@ def probe_kfm(env, facts):
                      % (account,
                         "<absent>" if now is None else now,
                         "<absent>" if once is None else once))
-    return decide_kfm(documents_path(env), env.getenv("OneDrive"), lines)
+    documents = documents_path(env)
+    support = None
+    if documents:
+        support = onedrive_support_gaps(
+            onedrive_account_kind(documents, onedrive_accounts(env)),
+            pro_minor(env, facts), read_admin_settings(env))
+    return decide_kfm(documents, env.getenv("OneDrive"), lines, support)
 
 
 def onedrive_projects(facts):
@@ -11319,12 +11413,8 @@ def probe_onedrive_support(env, facts):
         projects = None
     if projects:
         accounts = onedrive_accounts(env)
-        typed = []
-        for path in projects:
-            roots = [(len(root), kind) for kind, root in accounts
-                     if path_within(path, root)]
-            typed.append((path, max(roots)[1] if roots else None))
-        projects = typed
+        projects = [(path, onedrive_account_kind(path, accounts))
+                    for path in projects]
     else:
         accounts = []
     return decide_onedrive_support(projects, len(accounts),
@@ -17413,6 +17503,53 @@ def _self_test_body():
     check("not decoded" in _join(kfm["observed"]),
           "and the bitmask is printed undecoded, because the value most guides "
           "name does not exist on current builds and contradicted the finding")
+    kfm_docs = r"C:\Users\ed\OneDrive - Example\Documents"
+    opted_in = {"state": "read", "path": "x", "value": "true"}
+    kfm_on = decide_kfm(kfm_docs, None, [], onedrive_support_gaps(
+        "Business", (3, 8), opted_in))
+    check(kfm_on["status"] == "Pass" and "DL-16" in kfm_on["result"]
+          and "does not support" not in kfm_on["result"] + kfm_on["expected"]
+          + kfm_on.get("impact", ""),
+          "Documents in a work OneDrive with protected access on Pro 3.8 "
+          "passes, as DL-16 does, and never says Esri does not support it  "
+          "<-- pinned defect")
+    for kind, minor, admin, want in (
+            ("Business", (3, 7), opted_in, "Pro 3.7 does not support"),
+            ("Personal", (3, 8), opted_in, "personal OneDrive account"),
+            ("Business", (3, 8), {"state": "unset", "path": "",
+                                  "value": None}, "protected access is off"),
+            ("Business", (3, 8), {"state": "read", "path": "x",
+                                  "value": "false"},
+             "protected access is off")):
+        gone_off = decide_kfm(kfm_docs, None, [],
+                              onedrive_support_gaps(kind, minor, admin))
+        check(gone_off["status"] == "Fail" and want in gone_off["result"],
+              "a %s account on Pro %d.%d with OptInOneDrive %s still fails, "
+              "and says why: %s" % (kind, minor[0], minor[1],
+                                     admin["value"], want))
+    for support in (None, onedrive_support_gaps(
+            "Business", (3, 8), {"state": "unreadable", "path": "x",
+                                 "value": None}),
+                    onedrive_support_gaps(None, (3, 8), opted_in),
+                    onedrive_support_gaps("Business", (3, 8), {
+                        "state": "read", "path": "x", "value": "yes"}),
+                    onedrive_support_gaps("Business", None, opted_in)):
+        unsure = decide_kfm(kfm_docs, None, [], support)
+        check(unsure["status"] == "Fail"
+              and "could not be confirmed" in unsure["result"]
+              and "does not support" not in unsure["result"],
+              "with a support fact unread, DL-06 still reports the sync but "
+              "does not claim Esri rejects it  [%s]" % unsure["result"][-60:])
+    synced_entry = [(kfm_docs + r"\ArcGIS\Projects\a.aprx", "t", "ONEDRIVE")]
+    synced_ok = decide_storage(synced_entry, {"protected": [
+        synced_entry[0][0].upper()]})
+    check(synced_ok["status"] == "Pass"
+          and "protected access on" in synced_ok["result"]
+          and "protected access on" in _join(synced_ok["observed"]),
+          "DL-05 passes a project in a supported OneDrive setup and says it "
+          "is synced  <-- pinned defect")
+    check(decide_storage(synced_entry, {"protected": []})["status"] == "Fail",
+          "and still fails the same project when the setup is not supported")
 
     check(decide_placeholders([], 0, [])["status"] == "Info",
           "no project folder: placeholder state is undetermined")
@@ -31046,6 +31183,17 @@ def _self_test_body():
               and "does not support" not in result,
               "a work OneDrive project on %s warns that protected access is "
               "off, not that OneDrive is unsupported" % label)
+    for label, want in (("3.6", "Pro 3.6 does not support"),
+                        ("3.7", "Pro 3.7 does not support"),
+                        ("3.8", "protected access is off"),
+                        ("3.8 Patch 1", "protected access is off"),
+                        ("an unknown release", "protected access is off")):
+        for cid in ("DL-05", "DL-06"):
+            check(verdict(label, cid)[0] == "Fail",
+                  "a work OneDrive project with protected access off is a "
+                  "%s Fail on %s" % (cid, label))
+        check(want in verdict(label, "DL-06")[1],
+              "and DL-06 on %s names the reason: %s" % (label, want))
     check(verdict("an unknown release", "DL-16")[0] == "Info"
           and not matrix.get("an unknown release", {}).get(
               "DL-16", {}).get("measured", True),
@@ -31100,6 +31248,24 @@ def _self_test_body():
           and "does not set OptInOneDrive" in dl16["result"],
           "and an administrator file without OptInOneDrive still leaves "
           "protected access off on 3.8")
+    opted = fake_release("3.8.0.4371", "3.8.0", "3.8.0.4371")
+    opted._reg[_norm(PRO_SETTINGS_MACHINE)] = {"AdminSettingsPath": admin_dir}
+    opted._tree[_norm(admin_dir)] = (admin_dir, [(SETTINGS_CONFIG_FILE, 900,
+                                                  1, 0, False)])
+    opted._text[_norm(admin_dir + "\\" + SETTINGS_CONFIG_FILE)] = (
+        ADMIN_SETTINGS_XML.replace(
+            "</ArcGISProSettings>", "  <Authentication><OptInOneDrive>true"
+            "</OptInOneDrive></Authentication>\n</ArcGISProSettings>"))
+    opted_checks = attempt(run_checks, opted, opts_with())
+    opted_checks = ([] if isinstance(opted_checks, Exception)
+                    else opted_checks[0])
+    for cid in ("DL-05", "DL-06", "DL-16"):
+        found = by_id(opted_checks, cid) or {"status": None, "result": ""}
+        check(found["status"] == "Pass"
+              and "does not support" not in found["result"],
+              "a work OneDrive project with protected access on Pro 3.8 is "
+              "a %s Pass, so the report does not contradict itself  <-- "
+              "pinned defect  [%s]" % (cid, found["result"][:70]))
 
     # ----------------------------------------------- the configuration block
     print("-" * 70)

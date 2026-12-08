@@ -217,8 +217,9 @@ Supported Pro releases: 3.6, 3.7 and 3.8, including 3.8 Patch 1. Only 3.8 with P
 live (see the next section). The self-test drives every check through a stand-in machine for
 3.6, 3.7, 3.8, 3.8 Patch 1 and a release it cannot read. These checks change with the release:
 PF-36 (Concurrent Use is a `Warn` from 3.7), PF-46 (the Windows list applies from 3.8), PF-39
-(WebView2 from 3.8), DL-16 (OneDrive support from 3.8) and DL-03 (OneDrive project backups stay
-on the computer from 3.8). Treat a result on 3.6 or 3.7 as proven against the stand-in only.
+(WebView2 from 3.8), DL-16 (OneDrive support from 3.8), DL-05 and DL-06 (a work or school
+OneDrive with protected access passes from 3.8) and DL-03 (OneDrive project backups stay on the
+computer from 3.8). Treat a result on 3.6 or 3.7 as proven against the stand-in only.
 
 ```
 git clone https://github.com/uhsear/prostall.git
@@ -408,10 +409,10 @@ silent edit loss outranks every performance finding.
 | Id | What it measures |
 |---|---|
 | DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
-| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. When such a project sits in a OneDrive folder, or its path is 248 characters or longer, DL-05 is `Info`, not `Pass`, because it may still exist where it matters. |
+| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. When such a project sits in a OneDrive folder, or its path is 248 characters or longer, DL-05 is `Info`, not `Pass`, because it may still exist where it matters. A OneDrive project in a setup Esri supports (Pro 3.8 or later, a work or school account, protected access on) is not counted as off the disk. |
 | DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
-| DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
+| DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. On Pro 3.8 or later, a Documents folder in a work or school OneDrive with protected access on passes, as DL-16 does. Any other redirected Documents fails, and the result names the release, account or setting that rules it out. |
 | DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits, including the component files inside each `.gdb`. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit is `Info`, never `Pass`. It also warns when a Storage Sense policy can turn a OneDrive project on the system drive online-only later. |
 | DL-08 | The Offline Files cache, read from the policy value and from the Windows cache state (`Win32_OfflineFilesCache`: enabled, running). Neither readable is Info, never a pass. |
 | DL-09 | Crash dumps, and what dump collection is configured if there are none. Dumps that other Esri processes write under `ESRI\ArcGISPro` are listed by prefix and never counted as Pro crashes. |
