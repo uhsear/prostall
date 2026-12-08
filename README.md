@@ -8,7 +8,9 @@ page, and `--apply` runs two gated fixes. `prostall.bat` runs it with one double
 
 Reads cross the network without being asked only for a folder Pro already uses that lives on a
 share: a project, an add-in folder, TEMP, the cache, the log folder, the administrator settings
-folder or a start-up configuration folder. Pro reads those folders too.
+folder, a start-up configuration folder, a redirected AppData folder, a conda environment folder or
+a folder a GIS variable such as GDAL_DATA names. Pro reads those folders too. Each such read has a
+5-second deadline, and a share that missed it is not asked again in the run.
 
 An editor tells you Pro takes five minutes to open, that it hangs for two or three minutes in the
 middle of an edit, and that sometimes the work they saved before the hang is gone afterwards. There
@@ -350,8 +352,9 @@ python prostall.py
 
 That reads the machine and prints the report. Nothing is written and no setting is changed. No
 host is contacted, apart from reading a folder Pro already uses that sits on a share (a project, an
-add-in folder, TEMP, the cache, the log folder, the administrator settings folder or a start-up
-configuration folder).
+add-in folder, TEMP, the cache, the log folder, the administrator settings folder, a start-up
+configuration folder, a redirected AppData folder, a conda environment folder or a folder a GIS
+variable such as GDAL_DATA names).
 
 ```
 python prostall.py --sde-server gisdb01 --portal gis.example.org --report C:\Temp\properf

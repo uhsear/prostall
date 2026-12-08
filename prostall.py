@@ -24,8 +24,10 @@ here deletes anything. The network probes are opt-in: without --sde-server and
 the portal's certificate names for revocation, and PF-35 fetches a PAC script.
 The one exception is a folder Pro already uses that lives on a share: a
 project, an add-in folder, TEMP, the cache, the log folder, the administrator
-settings folder or a start-up configuration folder. Reading it crosses the
-network, as Pro does, and PF-03 times one listing of a project folder there.
+settings folder, a start-up configuration folder, a redirected AppData folder,
+a conda environment folder or a folder a GIS variable such as GDAL_DATA names.
+Reading it crosses the network, as Pro does, and PF-03 times one listing of a
+project folder there.
 Each such read has a 5-second deadline, and a share that missed it is not
 asked again in the run.
 
@@ -1552,7 +1554,15 @@ def decide_session(me, profile, current_has_data, others, unreadable,
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
 
-def decide_backup(config_path, settings, home_class, pro_version=None):
+# user.config name -> the name in the Projects section of an administrator's
+# Pro.settingsConfig, from Esri's application-setting-management sample.
+BACKUP_ADMIN_NAMES = (("CreateProjectBackups", "CreateBackup"),
+                      ("CreateProjectBackupsIntervalMinutes",
+                       "BackupIntervalMinutes"))
+
+
+def decide_backup(config_path, settings, home_class, pro_version=None,
+                  admin=None, admin_state="absent"):
     """DL-03. The project backup interval, and what it does not protect.
 
     Editors read "Create backups of project" as an autosave for their edits; it
@@ -1567,6 +1577,11 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
     backup of a OneDrive project stays on this computer and is not synced. The
     page is stamped "latest", which is 3.8, so that is assumed from Pro 3.8 and
     reported as unconfirmed for an older or unreadable version.
+
+    A setting user.config does not store is resolved by effective_setting:
+    a locked administrator value, user.config, an unlocked administrator
+    value, then Esri's default (on, every five minutes). home_class is
+    NETWORK when any measured recent project is on a share.
     """
     title = "Project backup setting"
     if not config_path:
@@ -1592,31 +1607,94 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
             expected="A readable user.config for the installed Pro release.",
             fix="In Pro, open Project > Options > General and look at "
                 "\"Create backups of project\".")
-    enabled = cfg(settings, "CreateProjectBackups")
-    interval = cfg(settings, "CreateProjectBackupsIntervalMinutes")
+    # Esri: "By default, projects are backed up automatically every five
+    # minutes", and an administrator can set or lock that default. The admin
+    # file names the two settings Projects/CreateBackup and
+    # Projects/BackupIntervalMinutes (Esri's application-setting-management
+    # sample), not the user.config names.
+    admin = admin or {}
+    admin_view = dict([(("Projects", mine), admin[("Projects", theirs)])
+                       for mine, theirs in BACKUP_ADMIN_NAMES
+                       if ("Projects", theirs) in admin])
+    unreadable = admin_state == "unreadable"
+    enabled, enabled_from, enabled_locked = effective_setting(
+        "Projects", "CreateProjectBackups", "True", settings, admin_view,
+        unreadable)
+    interval, interval_from, interval_locked = effective_setting(
+        "Projects", "CreateProjectBackupsIntervalMinutes", "5", settings,
+        admin_view, unreadable)
     limit = cfg(settings, "SaveProProjectLimit")
+
+    def said(source, locked):
+        if locked:
+            return " (locked by the administrator)"
+        if source == "user.config":
+            return ""
+        if source.startswith("admin"):
+            return " (not written in user.config; the administrator's default)"
+        return " (not written in user.config; Esri default)"
+
+    on_from = said(enabled_from, enabled_locked)
+    every_from = said(interval_from, interval_locked)
+    observed = [cfg_line(settings, "CreateProjectBackups"),
+                cfg_line(settings, "CreateProjectBackupsIntervalMinutes"),
+                cfg_line(settings, "SaveProProjectLimit"),
+                "backups in effect = %s  (%s)" % (enabled, enabled_from),
+                "interval in effect = %s  (%s)" % (interval, interval_from),
+                "recent project storage: %s" % home_class,
+                "user.config: %s" % config_path,
+                "administrator settings file: %s" % admin_state]
+    if enabled is None:
+        return dict(
+            cid="DL-03", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the backup setting is not written in "
+                   "user.config, and the administrator's settings file could "
+                   "not be read, so it may be locked there.",
+            observed=observed,
+            expected="A backup setting in user.config, or a readable "
+                     "administrator settings file.",
+            fix="In Pro, open Project > Options > General and look at "
+                "\"Create backups of project\".")
+    on = ("%s" % enabled).strip().lower() == "true"
+    if on and interval is None:
+        return dict(
+            cid="DL-03", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Project backups are on%s. The interval is not written in "
+                   "user.config, and the administrator's settings file could "
+                   "not be read, so the interval is unknown." % on_from,
+            observed=observed,
+            expected="A backup interval in user.config, or a readable "
+                     "administrator settings file.",
+            fix="In Pro, open Project > Options > General and look at "
+                "\"Create backups of project\".")
     try:
-        minutes = int(str(interval).strip())
-    except (TypeError, ValueError):
+        minutes = int(("%s" % interval).strip())
+    except ValueError:
         minutes = 0
     status = "Info"
     # A short interval plus a network home folder is the combination that
     # stalls. Either one alone is a setting, not a finding.
-    if str(enabled) == "True" and 0 < minutes <= 5 and home_class == "NETWORK":
+    if on and 0 < minutes <= 5 and home_class == "NETWORK":
         status = "Warn"
     mm = major_minor(pro_version)
     from_3_8 = bool(mm) and tuple(int(n) for n in mm.split(".")) >= (3, 8)
     if status == "Warn":
-        result = ("Pro backs up the project every %d minutes to a folder "
+        result = ("Pro backs up the project every %d minutes%s to a folder "
                   "on the network share that holds the project, which causes "
-                  "a short freeze each time." % minutes)
+                  "a short freeze each time." % (minutes, every_from))
+        if on_from and on_from != every_from:
+            result += " Backups are on%s." % on_from
         fix = ("In Pro, open Project > Options > General > \"Create "
                "backups of project\". Set the interval to 15 minutes or "
                "more, or turn backups off while the project is on a network "
                "folder. Tell the editor this setting does not "
                "save their edits.")
-    elif str(enabled) == "True":
-        result = "Project backups are on, every %s minutes." % interval
+    elif on:
+        result = ("Project backups are on%s, every %s minutes%s."
+                  % ("" if on_from == every_from else on_from, interval,
+                     every_from))
         if home_class == "ONEDRIVE":
             result += (" The project is in OneDrive, and on Pro 3.8 or "
                        "later the backups stay on this computer and are "
@@ -1625,21 +1703,13 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
                        "stay on this computer is unconfirmed for this "
                        "version of Pro.")
         fix = ""
-    elif enabled is None:
-        result = ("The backup setting is not written in user.config, so Pro "
-                  "is using its default.")
-        fix = ""
     else:
-        result = "Project backups are off."
+        result = "Project backups are off%s." % on_from
         fix = ""
     return dict(
         cid="DL-03", category="ArcGISPro", dataloss=True, status=status,
         title=title, result=result,
-        observed=[cfg_line(settings, "CreateProjectBackups"),
-                  cfg_line(settings, "CreateProjectBackupsIntervalMinutes"),
-                  cfg_line(settings, "SaveProProjectLimit"),
-                  "recent project storage: %s" % home_class,
-                  "user.config: %s" % config_path],
+        observed=observed,
         expected="Understood as a project-file backup only. When the home "
                  "folder is on a network share, the backup folder is on the "
                  "share too (inferred, UNCONFIRMED by Esri), so an interval "
@@ -4386,8 +4456,12 @@ def decide_roaming(roaming_configured, esri_bytes, esri_files,
     container (FSLogix, Citrix), because a container is only a place to look.
     """
     title = "Roaming profile"
-    esri_line = ("Roaming ESRI folder = %s in %d files"
-                 % (format_bytes(esri_bytes), esri_files))
+    if esri_bytes is None:
+        esri_line = ("Roaming ESRI folder: unmeasured, its share did not "
+                     "answer within the share deadline")
+    else:
+        esri_line = ("Roaming ESRI folder = %s in %d files"
+                     % (format_bytes(esri_bytes), esri_files))
     container = []
     if fslogix:
         container.append("FSLogix profile container attached = True")
@@ -4411,7 +4485,8 @@ def decide_roaming(roaming_configured, esri_bytes, esri_files,
         if roaming_configured:
             parts.append("This account uses a roaming profile, and it copies "
                          "Pro's settings folder (%s) at every sign-in and "
-                         "sign-out." % format_bytes(esri_bytes))
+                         "sign-out." % ("size unmeasured" if esri_bytes is None
+                                        else format_bytes(esri_bytes)))
         if redirected:
             parts.append("AppData is on a network path (%s), so Pro reads "
                          "and writes its settings over the network."
@@ -4560,7 +4635,8 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     this computer, None when that could not be told. archives: [(path, size)]
     of the .tar.bz2 files Pro leaves when it upgrades an environment.
     extra_roots: [(folder, [environment names] or None)] for each folder a
-    .condarc names in envs_dirs; None means it could not be listed.
+    .condarc names in envs_dirs; None means it could not be listed, and
+    "stalled" that its share did not answer within the share deadline.
     condarc_notes: sentences about a .condarc that gave no folder.
     """
     title = "Geoprocessing cache and Python setup"
@@ -4623,10 +4699,15 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     observed.append("active environment = %s%s"
                     % (active_env or "<not recorded in the registry>", mark))
     for root, names in extra_roots:
-        shown = ", ".join(names or []) or "<no environments>"
+        if names == "stalled":
+            shown = ("<unmeasured: the share did not answer within the "
+                     "share deadline>")
+        elif names is None:
+            shown = "<not found or unreadable>"
+        else:
+            shown = ", ".join(names) or "<no environments>"
         observed.append("conda environment folder %s (envs_dirs in .condarc): "
-                        "%s" % (root, "<not found or unreadable>"
-                                if names is None else shown))
+                        "%s" % (root, shown))
     observed.extend(condarc_notes)
     for path, size in archives:
         observed.append("%s  upgrade backup archive, %s"
@@ -6402,7 +6483,7 @@ def inside_any(path, roots):
     return any(key == root or key.startswith(root + "\\") for root in roots)
 
 
-def decide_envvars(readable, found, roots, missing):
+def decide_envvars(readable, found, roots, missing, stalled=()):
     """PF-47. GIS and certificate variables that reach every process Pro runs.
 
     A machine-wide PROJ_LIB left by a database installer makes pyproj, rasterio
@@ -6411,7 +6492,8 @@ def decide_envvars(readable, found, roots, missing):
 
     found: [(scope, name, value)] with the value expanded. roots: the folders
     a GIS variable may point into. missing: path_key of each entry that is
-    not a folder on this computer.
+    not a folder on this computer. stalled: path_key of each entry on a share
+    that did not answer in time, so whether it is a folder is unmeasured.
     """
     title = "GIS and certificate environment variables"
     if not readable:
@@ -6433,6 +6515,11 @@ def decide_envvars(readable, found, roots, missing):
             entries = [e.strip() for e in value.split(";") if e.strip()]
             outside = [e for e in entries if not inside_any(e, key_roots)]
             gone = [e for e in entries if path_key(e) in missing]
+            unasked = [e for e in entries if path_key(e) in stalled]
+            if unasked:
+                observed.append("%s: unmeasured, the share did not answer "
+                                "within the share deadline"
+                                % "; ".join(unasked))
             if outside or gone:
                 bad.append("%s (%s) = %s%s%s" % (
                     name, scope, value,
@@ -10982,20 +11069,39 @@ def pro_exe_path(env):
     return candidates[0]
 
 
+def share_aware(env, path, name):
+    """env.<name>, or env.share_<name> when path is on a network share.
+
+    The share_ twin answers None when the share did not answer within the
+    share deadline, and a share that stalled once is not asked again in the
+    run. A redirected AppData, a conda folder or a GIS variable can all sit
+    on a share, and a plain read of a dead one waits for tens of seconds.
+    """
+    if is_network_path(path, env.network_drives()):
+        return getattr(env, "share_" + name)
+    return getattr(env, name)
+
+
 def user_config_path(env):
     """The live Pro user.config for this profile, or None.
 
     The registry points at it; the application-data search is only a fallback
-    for when that value is missing.
+    for when that value is missing. A registry path on a share that did not
+    answer is still returned, so the read fails as unread, not as absent.
     """
     path = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings",
                    "UserConfigLocationRoaming")
-    if path and env.isfile(path):
+    found = share_aware(env, path, "isfile")(path) if path else False
+    if path and found is not False:
         return path
     appdata = env.getenv("APPDATA")
     if not appdata:
         return None
-    entries, _, _ = env.scan(ntpath.join(appdata, "Esri"), depth=4, limit=4000)
+    esri = ntpath.join(appdata, "Esri")
+    listed = share_aware(env, esri, "scan")(esri, depth=4, limit=4000)
+    if listed is None:
+        return None
+    entries = listed[0]
     candidates = [e for e in entries
                   if not e.isdir and e.name.lower() == "user.config"]
     if not candidates:
@@ -11056,7 +11162,7 @@ def read_settings(env, path):
     """
     if not path:
         return None
-    return parse_user_config(env.read_text(path))
+    return parse_user_config(share_aware(env, path, "read_text")(path))
 
 
 SYNC_ENGINE_KEY = r"HKCU\Software\SyncEngines\Providers\OneDrive"
@@ -11137,10 +11243,12 @@ def pro_recent_list(env):
     for config in (user_config_path(env),
                    env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings",
                            "UserConfigLocationLocal")):
-        if not config or config.lower() in seen or not env.isfile(config):
+        if (not config or config.lower() in seen
+                or not share_aware(env, config, "isfile")(config)):
             continue
         seen.add(config.lower())
-        paths.extend(parse_recent_projects(env.read_text(config)))
+        paths.extend(parse_recent_projects(
+            share_aware(env, config, "read_text")(config)))
     return paths
 
 
@@ -11154,7 +11262,9 @@ def shortcut_projects(env):
     if not appdata:
         return []
     folder = ntpath.join(appdata, "Microsoft", "Windows", "Recent")
-    entries, _, _ = env.scan(folder, depth=1, limit=5000)
+    entries, _, _ = (share_aware(env, folder, "scan")(folder, depth=1,
+                                                      limit=5000)
+                     or ([], [], False))
     links = sorted([e for e in entries if not e.isdir
                     and e.name.lower().endswith(".aprx.lnk")],
                    key=lambda e: e.mtime, reverse=True)
@@ -11298,7 +11408,13 @@ def probe_session(env, facts):
     appdata = env.getenv("APPDATA")
     mine = [env.dir_state(ntpath.join(home, suffix))]
     if appdata:
-        mine.append(env.dir_state(ntpath.join(appdata, "ESRI", "ArcGISPro")))
+        folder = ntpath.join(appdata, "ESRI", "ArcGISPro")
+        if is_network_path(folder, env.network_drives()):
+            there = env.share_isdir(folder)
+            mine.append("unreadable" if there is None
+                        else "dir" if there else "absent")
+        else:
+            mine.append(env.dir_state(folder))
     if "dir" in mine:
         current = True
     else:
@@ -11327,9 +11443,12 @@ def probe_backup(env, facts):
     facts["settings"] = settings
     facts["admin"], facts["admin_state"] = admin_settings(env)
     recent = facts.get("recent") or []
-    home = recent[0][2] if recent else "unknown"
+    classes = [cls for _path, _when, cls in recent]
+    home = ("NETWORK" if "NETWORK" in classes
+            else classes[0] if classes else "unknown")
     return decide_backup(path, settings, home,
-                         env.reg(PRO_REG_KEY, "Version"))
+                         env.reg(PRO_REG_KEY, "Version"), facts["admin"],
+                         facts["admin_state"])
 
 
 def probe_storage(env, facts):
@@ -11785,8 +11904,11 @@ def probe_sde_files(env, facts):
     found = []
     index_copies = 0
     seen = set()
+    stalled = 0
     for root in roots:
-        entries, _, _ = env.scan(root, depth=3, limit=2000)
+        listed = share_aware(env, root, "scan")(root, depth=3, limit=2000)
+        stalled += listed is None
+        entries = (listed or ([],))[0]
         for e in entries:
             if e.isdir or not e.name.lower().endswith(".sde"):
                 continue
@@ -11799,7 +11921,8 @@ def probe_sde_files(env, facts):
     found.sort()
     facts["sde_files"] = found
     facts["sde_paths"] = [path for path, _cls in found]
-    return decide_sde_files(found, index_copies)
+    # A favorites folder on a share that did not answer is a skipped folder.
+    return note_unreadable(decide_sde_files(found, index_copies), stalled)
 
 
 def probe_pro_running(env, facts):
@@ -12413,8 +12536,9 @@ def fslogix_attached(env, sid):
 
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
-    entries, unreadable, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4,
-                                      limit=20000)
+    esri = ntpath.join(appdata, "ESRI")
+    listed = share_aware(env, esri, "scan")(esri, depth=4, limit=20000)
+    entries, unreadable, _ = listed or ([], [], False)
     files = [e for e in entries if not e.isdir]
     roaming = None
     mine = None
@@ -12430,8 +12554,9 @@ def probe_roaming(env, facts):
                   or env.reg_subkeys(CITRIX_UPM_KEY))
     # The roaming Pass comes from the registry, not from the walk.
     return note_unreadable(
-        decide_roaming(roaming, sum([e.size for e in files]), len(files),
-                       redirected_profile_folders(env),
+        decide_roaming(roaming,
+                       None if listed is None else sum([e.size for e in files]),
+                       len(files), redirected_profile_folders(env),
                        fslogix_attached(env, mine), citrix),
         len(unreadable), grades_on_walk=False)
 
@@ -12480,12 +12605,16 @@ def conda_envs_dirs(env):
     home = env.getenv("USERPROFILE") or ""
     sources = [ntpath.join(home, ".condarc")] if home else []
     rc = env.getenv("CONDARC")
-    if rc and env.isfile(rc):
+    if rc and share_aware(env, rc, "isfile")(rc) is not False:
         sources.append(rc)
     folders, seen, notes = [], set(), []
     for path in sources:
-        text = env.read_text(path)
+        network = is_network_path(path, env.network_drives())
+        text = share_aware(env, path, "read_text")(path)
         if text is None:
+            if network:
+                notes.append("%s  unmeasured: its share did not answer "
+                             "within the share deadline" % path)
             continue
         found = parse_envs_dirs(text)
         if not found:
@@ -12506,17 +12635,26 @@ def conda_environments(env, roots):
 
     clones is [(name, arcpy release or None)]. archives is [(path, size)] of
     the .tar.bz2 files Pro leaves beside an environment it upgraded. listed
-    maps each root to its environment names, or None when it is not a folder.
+    maps each root to its environment names, None when it is not a folder,
+    or "stalled" when it is on a share that did not answer in time. One
+    listing of the root gives both the environments and the archives.
     """
     clones, archives, listed = [], [], {}
     for root in roots:
-        names = env.subdirs(root)
-        listed[root] = names if env.isdir(root) else None
+        scan = share_aware(env, root, "scan")
+        there = share_aware(env, root, "isdir")(root)
+        found = scan(root, depth=1, limit=5000) if there else ([], [], False)
+        if there is None or found is None:
+            listed[root] = "stalled"
+            continue
+        entries = found[0]
+        names = sorted([e.name for e in entries if e.isdir])
+        listed[root] = names if there else None
         for name in names:
-            meta = ntpath.join(root, name, "conda-meta")
-            entries, _, _ = env.scan(meta, depth=1, limit=5000)
-            clones.append((name, arcpy_version([e.name for e in entries])))
-        entries, _, _ = env.scan(root, depth=1, limit=5000)
+            meta = scan(ntpath.join(root, name, "conda-meta"), depth=1,
+                        limit=5000)
+            clones.append((name, arcpy_version([e.name for e in meta[0]])
+                           if meta else None))
         archives += [(e.path, e.size) for e in entries
                      if not e.isdir and e.name.lower().endswith(".tar.bz2")]
     return clones, archives, listed
@@ -12533,14 +12671,23 @@ def active_env_missing(env, active, roots):
     """
     if not active:
         return None
+
+    def isdir(path):
+        return share_aware(env, path, "isdir")(path)
+
     if ntpath.isabs(active):
-        return not env.isdir(active)
+        found = isdir(active)
+        return None if found is None else not found
     root = pro_reg(env, "PythonCondaRoot")
     pro_envs = ntpath.join(root, "envs") if root else None
     homes = list(roots) + ([pro_envs] if pro_envs else [])
-    if any([env.isdir(ntpath.join(home, active)) for home in homes]):
+    answers = [isdir(ntpath.join(home, active)) for home in homes]
+    if True in answers:
         return False
-    if active.lower() == "arcgispro-py3" and not env.isdir(pro_envs):
+    # A share that did not answer may hold it.
+    if None in answers:
+        return None
+    if active.lower() == "arcgispro-py3" and not isdir(pro_envs):
         return None
     return True
 
@@ -12556,8 +12703,12 @@ def probe_geoprocessing(env, facts):
     if cache_source != "set by administrator":
         cache_source = None
     gp_files = None
-    if cache and env.isdir(cache):
-        entries, unreadable, _ = env.scan(cache, depth=1, limit=30000)
+    # PF-06 already read a cache on a share under the deadline. A share that
+    # stalled there is skipped here, not asked again without one.
+    listed = (share_aware(env, cache, "scan")(cache, depth=1, limit=30000)
+              if cache and share_aware(env, cache, "isdir")(cache) else None)
+    if listed:
+        entries, unreadable, _ = listed
         if not unreadable:
             now = env.now()
             gp_files = [(e.name, e.size, (now - e.mtime) / 86400.0)
@@ -12580,8 +12731,11 @@ def probe_geoprocessing(env, facts):
     history = None
     history_bad = []
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
-    if appdata and env.isdir(folder):
-        entries, history_bad, _ = env.scan(folder, depth=1, limit=100000)
+    listed = (share_aware(env, folder, "scan")(folder, depth=1, limit=100000)
+              if appdata and share_aware(env, folder, "isdir")(folder)
+              else None)
+    if listed:
+        entries, history_bad, _ = listed
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
@@ -12932,7 +13086,7 @@ def probe_runtimes(env, facts):
 
 
 def probe_envvars(env, facts):
-    found, missing = [], set()
+    found, missing, stalled = [], set(), set()
     anchored = False
     for scope, key in ENVIRONMENT_KEYS:
         values = dict([(k.upper(), v) for k, v in env.reg_values(key).items()])
@@ -12944,9 +13098,13 @@ def probe_envvars(env, facts):
                 value = expand_vars(env, "%s" % values[name]).strip()
                 found.append((scope, name, value))
                 if name in GIS_ENV_VARIABLES:
-                    missing.update([path_key(e.strip())
-                                    for e in value.split(";")
-                                    if e.strip() and not env.isdir(e.strip())])
+                    for entry in [e.strip() for e in value.split(";")]:
+                        there = (share_aware(env, entry, "isdir")(entry)
+                                 if entry else True)
+                        if there is None:
+                            stalled.add(path_key(entry))
+                        elif not there:
+                            missing.add(path_key(entry))
     roots = [ntpath.dirname(ntpath.dirname(facts.get("pro_exe")
                                            or pro_exe_path(env)))]
     conda_root = pro_reg(env, "PythonCondaRoot")
@@ -12956,7 +13114,7 @@ def probe_envvars(env, facts):
     if local:
         roots.append(ntpath.join(local, "ESRI", "conda", "envs"))
     return decide_envvars(env.registry_readable() and anchored, found, roots,
-                          missing)
+                          missing, stalled)
 def probe_licensing(env, facts):
     version = (facts.get("pro_release") or pro_reg(env, "RealVersion")
                or pro_reg(env, "Version"))
@@ -17684,9 +17842,10 @@ def _self_test_body():
           "the editor's feature edits, which is the whole reason the check is named that way")
 
     def backup(enabled, minutes, home):
-        return decide_backup("c", {"CreateProjectBackups": enabled,
-                                   "CreateProjectBackupsIntervalMinutes":
-                                   minutes}, home)
+        stored = {"CreateProjectBackups": enabled,
+                  "CreateProjectBackupsIntervalMinutes": minutes}
+        return decide_backup("c", dict([(k, v) for k, v in stored.items()
+                                        if v is not None]), home)
 
     check(backup("True", "5", "NETWORK")["status"] == "Warn"
           and "every 5 minutes" in backup("True", "5", "NETWORK")["result"],
@@ -17706,10 +17865,64 @@ def _self_test_body():
           "an interval of zero or less is not read as a short one")
     off_short = backup("False", "3", "ONEDRIVE")
     check(off_short["status"] == "Info"
-          and off_short["result"] == "Project backups are off."
-          and backup(None, "3", "NETWORK")["status"] == "Info",
-          "backups turned off, or never set, do not warn however short the "
-          "interval and however remote the folder  <-- pinned defect")
+          and off_short["result"] == "Project backups are off.",
+          "backups turned off do not warn however short the interval")
+    # The old assertion here pinned backup(None, "3", "NETWORK") as Info. Esri
+    # documents backups as on by default, so a switch user.config does not
+    # store is on, and a three-minute interval onto a share is the stall.
+    check(backup(None, "3", "NETWORK")["status"] == "Warn"
+          and "every 3 minutes" in backup(None, "3", "NETWORK")["result"],
+          "a backup switch never written in user.config is Esri's default, "
+          "on, so a short interval onto a share warns  <-- pinned defect")
+    defaulted = decide_backup("c", {}, "NETWORK", "3.8")
+    check(defaulted["status"] == "Warn"
+          and "every 5 minutes" in defaulted["result"]
+          and "Esri default" in defaulted["result"]
+          and "Esri default" in _join(defaulted["observed"]),
+          "neither backup key in user.config, with a project on a share, "
+          "is Esri's default of every five minutes and warns, naming the "
+          "source  <-- pinned defect")
+    on_no_interval = decide_backup("c", {"CreateProjectBackups": "True"},
+                                   "LOCAL", "3.8")
+    check("None" not in on_no_interval["result"]
+          and "every 5 minutes" in on_no_interval["result"]
+          and "Esri default" in on_no_interval["result"]
+          and decide_backup("c", {"CreateProjectBackups": "True"},
+                            "NETWORK", "3.8")["status"] == "Warn",
+          "backups on with no interval stored print the resolved five "
+          "minutes and its source, never 'every None minutes'  "
+          "<-- pinned defect")
+    locked_off = decide_backup(
+        "c", {"CreateProjectBackups": "True"}, "NETWORK", "3.8",
+        {("Projects", "CreateBackup"): ("false", True)}, "ok")
+    check(locked_off["status"] == "Info"
+          and locked_off["result"]
+          == "Project backups are off (locked by the administrator).",
+          "an administrator-locked off value wins over user.config and is "
+          "Info, even for a project on a share  <-- pinned defect")
+    admin_three = decide_backup(
+        "c", {}, "NETWORK", "3.8",
+        {("Projects", "BackupIntervalMinutes"): ("3", False)}, "ok")
+    check(admin_three["status"] == "Warn"
+          and "every 3 minutes" in admin_three["result"]
+          and "administrator's default" in admin_three["result"],
+          "an unlocked administrator interval is used when user.config "
+          "stores none, and is named as the administrator's default")
+    admin_unread = decide_backup("c", {}, "NETWORK", "3.8", {},
+                                 "unreadable")
+    check(admin_unread["status"] == "Info"
+          and admin_unread["measured"] is False
+          and "Could not check" in admin_unread["result"],
+          "an unreadable administrator file leaves an unstored backup "
+          "setting unmeasured, because it may be locked there  "
+          "<-- pinned defect")
+    interval_unread = decide_backup("c", {"CreateProjectBackups": "True"},
+                                    "NETWORK", "3.8", {}, "unreadable")
+    check(interval_unread["status"] == "Info"
+          and interval_unread["measured"] is False
+          and "None" not in interval_unread["result"],
+          "and backups on with an interval nobody could read are Info and "
+          "unmeasured, not a guess")
 
     check(decide_storage([])["status"] == "Info",
           "no recent project: where the editor works is undetermined")
@@ -17930,6 +18143,24 @@ def _self_test_body():
     check(probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
           ["status"] == "Warn",
           "while a share home folder still warns")
+    check(probe_backup(backup_env, {"recent": [
+        (b_path, "x", "LOCAL"), (c_path, "x", "NETWORK")]})["status"]
+          == "Warn",
+          "a share project further down the recent list is weighed too, not "
+          "only the newest  <-- pinned defect")
+    backup_env._reg.setdefault(_norm(PRO_SETTINGS_MACHINE), {})[
+        "AdminSettingsPath"] = r"C:\ProAdmin"
+    backup_env._tree[_norm(r"C:\ProAdmin")] = (
+        r"C:\ProAdmin", [(SETTINGS_CONFIG_FILE, 1, 1, 0, False)])
+    backup_env._text[_norm(r"C:\ProAdmin\Pro.settingsConfig")] = (
+        "<ArcGISProSettings xmlns='http://schemas.esri.com/ProSettings'>"
+        "<Projects><CreateBackup isLocked='true'>false</CreateBackup>"
+        "</Projects></ArcGISProSettings>")
+    admin_off = probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
+    check(admin_off["status"] == "Info"
+          and "locked by the administrator" in admin_off["result"],
+          "probe_backup hands the administrator's Pro.settingsConfig to the "
+          "decision, so a locked off value is honoured  <-- pinned defect")
 
     check(decide_kfm(None, None, [])["status"] == "Info",
           "an unreadable Documents path leaves redirection undetermined")
@@ -24435,8 +24666,10 @@ def _self_test_body():
         "unless --no-open is given  <-- pinned defect")
     for told in (" ".join(out.split()), " ".join(__doc__.split())):
         check("an add-in folder, TEMP, the cache, the log folder, the "
-              "administrator settings folder or a start-up configuration "
-              "folder" in told,
+              "administrator settings folder, a start-up configuration "
+              "folder, a redirected AppData folder, a conda environment "
+              "folder or a folder a GIS variable such as GDAL_DATA names"
+              in told,
               "the help and the module docstring name every folder on a share "
               "that is read unasked, not only a project folder  "
               "<-- pinned defect")
@@ -31517,6 +31750,106 @@ def _self_test_body():
           and "<folder not verified>" in gp_run(reg=hklm_root)["observed"],
           "with no folder readable, Pro's own arcgispro-py3 gets the benefit "
           "of the doubt and is flagged as not verified, never warned about")
+
+    # A redirected AppData, a .condarc envs_dirs folder and a GIS variable on
+    # a share that does not answer are read only through the share_* calls,
+    # which on a real Env cost one deadline per share and then skip it. Each
+    # comes back unmeasured, never absent.
+    dead_share = r"\\deadsrv\redir"
+
+    class PlainOnDead(FakeEnv):
+        """Records each plain, unbounded read that reaches the dead share."""
+        def _plain(self, path):
+            if share_root(from_long_path(path or "")) == share_root(
+                    dead_share):
+                self.plain_dead = getattr(self, "plain_dead", []) + [path]
+
+        def isdir(self, path):
+            self._plain(path)
+            return FakeEnv.isdir(self, path)
+
+        def isfile(self, path):
+            self._plain(path)
+            return FakeEnv.isfile(self, path)
+
+        def dir_state(self, path):
+            self._plain(path)
+            return FakeEnv.dir_state(self, path)
+
+        def subdirs(self, path, prefix=""):
+            self._plain(path)
+            return FakeEnv.subdirs(self, path, prefix)
+
+        def scan(self, root, depth=3, limit=5000):
+            self._plain(root)
+            return FakeEnv.scan(self, root, depth, limit)
+
+        def read_text(self, path, limit=None):
+            self._plain(path)
+            return FakeEnv.read_text(self, path, limit)
+
+    def dead_run(setup):
+        env = fake_healthy()
+        env.__class__ = PlainOnDead
+        env._stalled = set([share_root(dead_share)])
+        setup(env)
+        return env, run(env, opts_with())["checks"]
+
+    def on_appdata(env):
+        appdata = dead_share + r"\editor\AppData\Roaming"
+        env._env["APPDATA"] = appdata
+        env._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+            "UserConfigLocationRoaming"] = (
+                appdata + r"\Esri\ArcGISPro.exe_x\3.8.0.0\user.config")
+
+    appdata_env, appdata_checks = dead_run(on_appdata)
+    check(not getattr(appdata_env, "plain_dead", [])
+          and appdata_env.share_dir_reads,
+          "a redirected AppData on a share that does not answer is read only "
+          "under the share deadline: the user.config search and read, Pro's "
+          "recent list, PF-26's walk, the shortcuts and the favorites  "
+          "<-- pinned defect")
+    dead_backup = by_id(appdata_checks, "DL-03")
+    dead_roaming = by_id(appdata_checks, "PF-26")
+    check(dead_backup["status"] == "Info" and dead_backup["measured"] is False
+          and "unmeasured" in dead_roaming["observed"]
+          and "0 B in 0 files" not in dead_roaming["observed"],
+          "and DL-03 and PF-26's folder size are unmeasured, not an empty "
+          "folder  <-- pinned defect")
+
+    def on_condarc(env):
+        env._text[_norm(r"C:\Users\editor\.condarc")] = (
+            "envs_dirs:\n  - " + dead_share + r"\envs")
+        env._env["CONDARC"] = dead_share + r"\rc\.condarc"
+
+    condarc_env, condarc_checks = dead_run(on_condarc)
+    dead_gp = by_id(condarc_checks, "PF-30")
+    check(not getattr(condarc_env, "plain_dead", [])
+          and "<unmeasured: the share did not answer" in dead_gp["observed"]
+          and "<not found or unreadable>" not in dead_gp["observed"]
+          and r"\rc\.condarc  unmeasured" in dead_gp["observed"],
+          "an envs_dirs folder and a CONDARC file on a dead share are read "
+          "under the deadline and reported unmeasured, not missing  "
+          "<-- pinned defect")
+    check(active_env_missing(condarc_env, "clone", [dead_share + r"\envs"])
+          is None
+          and active_env_missing(condarc_env, dead_share + r"\envs\clone",
+                                 [])
+          is None,
+          "and an active environment that may sit on the dead share is not "
+          "verified, never called missing")
+
+    def on_gdal(env):
+        env._reg.setdefault(_norm(machine_env_key), {})["GDAL_DATA"] = (
+            dead_share + r"\gdal;" + dead_share + r"\gdal2")
+
+    gdal_env, gdal_checks = dead_run(on_gdal)
+    dead_vars = by_id(gdal_checks, "PF-47")
+    check(not getattr(gdal_env, "plain_dead", [])
+          and "the share did not answer" in dead_vars["observed"]
+          and "folder missing" not in dead_vars["result"],
+          "a GDAL_DATA folder on a dead share is checked under the deadline "
+          "and reported unmeasured, not missing  <-- pinned defect")
     check(gp_run(folders={pro_root + r"\envs": []}, reg=hklm_root)["status"]
           == "Warn",
           "but with the envs folder readable and arcgispro-py3 not in it, "
@@ -32488,8 +32821,10 @@ def _parse(argv):
                "changes, and without --sde-server or --portal no host is "
                "contacted, apart from reading a folder Pro already uses that "
                "lives on a share (a project, an add-in folder, TEMP, the "
-               "cache, the log folder, the administrator settings folder or "
-               "a start-up configuration folder). Connection files are "
+               "cache, the log folder, the administrator settings folder, a "
+               "start-up configuration folder, a redirected AppData folder, "
+               "a conda environment folder or a folder a GIS variable such "
+               "as GDAL_DATA names). Connection files are "
                "recorded by path and never opened.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
