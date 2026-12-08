@@ -3275,12 +3275,16 @@ def decide_search_index(start, state, local_roots, network_roots, counts,
                                      "excluded from it.",
             impact="")
     if not local_roots and not network_roots:
+        # No recent project means DL-05 found none, not that none exists.
         return dict(
-            cid="PF-43", category="System", status="Pass", title=title,
-            result="No project folder was found for Windows Search to crawl.",
+            cid="PF-43", category="System", status="Info", measured=False,
+            title=title,
+            result="Not checked: no recent project folder was found, so "
+                   "there was no folder to ask Windows Search about.",
             observed=base + ["No recent project folder was found."],
             expected="Project folders excluded from Windows Search.",
-            impact="")
+            impact="Whether Windows is reading every file in the project "
+                   "folders is neither confirmed nor ruled out.")
     if state not in (SERVICE_STOPPED, SERVICE_RUNNING):
         return dict(
             cid="PF-43", category="System", status="Info", measured=False,
@@ -4119,6 +4123,8 @@ def decide_platform(build, installation_type, pro_release, cpu):
         infos.append("The processor reports no AVX2, which tool suggestions "
                      "and semantic search need.")
     gaps = [name for name, value in (("the Windows build", build),
+                                     ("the installation type",
+                                      installation_type),
                                      ("the logical processor count", logical),
                                      ("the architecture", native),
                                      ("AVX", avx), ("AVX2", avx2))
@@ -5178,7 +5184,7 @@ def decide_mapped_drives(drives, elevated, pro_paths, error=None):
 
 
 def decide_bfs(build, share_projects, signing=None, connections=None,
-               bfs_start=None):
+               bfs_start=None, recent_found=True):
     """PF-42. The Windows 11 24H2/25H2 slowdown on network shares.
 
     build: Env.windows_build() as a dict with build, revision,
@@ -5186,7 +5192,8 @@ def decide_bfs(build, share_projects, signing=None, connections=None,
     share_projects: recent projects on a share. signing: RequireSecuritySignature
     from PF-02, or None. connections: [(server, dialect, signed)] when the run
     is elevated, else None. bfs_start: the bfs service Start value, context
-    only, never a gate.
+    only, never a gate. recent_found: False when no recent project was found,
+    so a share count of 0 measured nothing.
 
     The slowdown needs a share host that is not Windows, or is older than
     Server 2019. The client cannot see the host's type, so a Warn is
@@ -5212,6 +5219,16 @@ def decide_bfs(build, share_projects, signing=None, connections=None,
             observed=lines, expected="A readable Windows build number.",
             fix="Run winver to see the build, and compare it with the Esri "
                 "article on slow Pro projects on Windows 11 24H2.")
+    if number >= BFS_FIRST_BUILD and not share_projects and not recent_found:
+        return dict(
+            cid="PF-42", category="Network", status="Info", measured=False,
+            title=title,
+            result="Not checked: no recent project was found, so whether a "
+                   "project is on a network share is not known.",
+            observed=lines + ["No recent project was found."],
+            expected="Windows older than 24H2, or projects on a local disk.",
+            impact="This Windows build can be slow on some network shares. "
+                   "Whether a project here is on one was not measured.")
     if number < BFS_FIRST_BUILD or not share_projects:
         return dict(
             cid="PF-42", category="Network", status="Pass", title=title,
@@ -5602,6 +5619,19 @@ def decide_logs(folder, source, cls, exists, count, total_bytes,
                      "keyboard shortcut.")
     if shortcut_off or fix:
         fix.append(advice)
+    if status == "Pass" and problems:
+        # A cut or partly unreadable listing cannot show that no recent log
+        # exists, only that none was among the entries read.
+        return dict(
+            cid="PF-48", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: not every entry in the Diagnostic "
+                   "Monitor log folder was read, so a recent log may have "
+                   "been missed.",
+            observed=observed + problems[:5],
+            expected="A log folder that can be read in full.",
+            fix="Open %s and sort by date to see the newest log." % folder)
+    observed.extend(problems[:5])
     if status == "Pass":
         parts.append("No Diagnostic Monitor logs were found in %s." % folder
                      if not count else
@@ -12217,9 +12247,11 @@ def probe_logs(env, facts):
         entries, problems, cut = env.scan(folder, depth=1, limit=5000)
         logs = [e for e in entries if not e.isdir
                 and e.name.lower().startswith("arcgisprolog-")]
-        if cut and not logs:
-            problems = problems + ["%s: the listing stopped at 5000 entries "
-                                   "before any log was found" % folder]
+        if cut:
+            problems = problems + [
+                "%s: the listing stopped at 5000 entries %s" % (
+                    folder, "with logs found, so a newer log may not have "
+                    "been seen" if logs else "before any log was found")]
     newest = None
     if logs:
         newest = max(0, (env.now() - max([e.mtime for e in logs])) / 86400.0)
@@ -12569,7 +12601,7 @@ def probe_bfs(env, facts):
                       smb.get("RequireSecuritySignature") if smb else None,
                       connections,
                       env.reg(r"HKLM\SYSTEM\CurrentControlSet\Services\bfs",
-                              "Start"))
+                              "Start"), bool(recent))
 
 
 def probe_route(env, facts, opts):
@@ -17833,9 +17865,11 @@ def _self_test_body():
     check(pf43(start=4, state=None)["status"] == "Pass"
           and "disabled" in pf43(start=4)["result"],
           "a disabled service is a Pass without asking for its state")
-    check(pf43(local_roots=[], counts=None)["status"] == "Pass"
-          and "No project folder" in pf43(local_roots=[])["result"],
-          "no project folder to crawl is a Pass")
+    check(pf43(local_roots=[], counts=None)["status"] == "Info"
+          and pf43(local_roots=[], counts=None)["measured"] is False
+          and "no recent project folder" in pf43(local_roots=[])["result"],
+          "no project folder found is Info and unmeasured, not a Pass: the "
+          "projects were not found, not shown absent  <-- pinned defect")
     stopped = pf43(state=SERVICE_STOPPED, counts=None)
     check(stopped["status"] == "Pass" and "may start later" in stopped["result"]
           and "2 (automatic)" in stopped["result"],
@@ -17928,7 +17962,8 @@ def _self_test_body():
     check(spy.search_queries == [] and rec["status"] == "Pass",
           "with only a share to look at, no query is sent")
     spy, rec = pf43_env(2, SERVICE_RUNNING, [])
-    check(Spy.asked == [] and rec["status"] == "Pass",
+    check(Spy.asked == [] and rec["status"] == "Info"
+          and rec["measured"] is False,
           "with no project folder at all, the service is not asked")
     spy, rec = pf43_env(2, None, recent_rows)
     check(spy.search_queries == [] and rec["measured"] is False,
@@ -18560,6 +18595,11 @@ def _self_test_body():
     check(nothing_read["status"] == "Info"
           and nothing_read["measured"] is False,
           "no reads at all is Info and unmeasured")
+    unread_type = plat(19045, None, pro="3.8")
+    check(unread_type["status"] == "Info" and unread_type["measured"] is False
+          and "the installation type" in unread_type["result"],
+          "Windows 10 with Pro 3.8 and an unread installation type is Info, "
+          "not a Pass that assumed a server  <-- pinned defect")
     check(plat(logical=None)["status"] == "Info"
           and plat(native=None)["status"] == "Info"
           and plat(avx=None)["status"] == "Info",
@@ -24609,6 +24649,13 @@ def _self_test_body():
               and bfs_check(22631, 100)["status"] == "Pass"
               and bfs_check(22631, 100, shares=0)["status"] == "Pass",
               "no share project, or a build before 24H2, passes")
+        no_recent = bfs_check(26100, 1000, shares=0, recent_found=False)
+        check(no_recent["status"] == "Info" and no_recent["measured"] is False
+              and "Not checked" in no_recent["result"]
+              and bfs_check(22631, 100, shares=0,
+                            recent_found=False)["status"] == "Pass",
+              "on 24H2 an empty recent-project list is Info and unmeasured, "
+              "not a Pass for no share project  <-- pinned defect")
         check(bfs_check(26100, 4000, kind="Server")["status"] == "Info"
               and bfs_check(26100, 4000, kind="Server Core")["status"] == "Info",
               "a Server 2025 build, 26100, is Info for both Server and Server Core "
@@ -24673,8 +24720,11 @@ def _self_test_body():
         bfs_env._admin = True
         check(probe_bfs(bfs_env, share_facts)["status"] == "Warn",
               "connections that cannot be read leave the verdict alone")
-        check(probe_bfs(bfs_env, {})["status"] == "Pass",
-              "with no PF-02 and no recent project the probe passes")
+        no_recent_probe = probe_bfs(bfs_env, {})
+        check(no_recent_probe["status"] == "Info"
+              and no_recent_probe["measured"] is False,
+              "with no PF-02 and no recent project the probe is Info and "
+              "unmeasured, not a Pass  <-- pinned defect")
         check(probe_bfs(FakeEnv(), share_facts)["measured"] is False,
               "and the probe reports a machine with no readable build as "
               "unmeasured, not as a traceback")
@@ -27505,6 +27555,26 @@ def _self_test_body():
     check(cut["status"] == "Info" and cut["measured"] is False,
           "a log folder the scan could not open is unmeasured, not clean  "
           "<-- pinned defect")
+    filler = [("note%05d.txt" % n, 1, 90, 0, False) for n in range(5001)]
+    no_log_cut = logs_of(logs_env(tree={local_logs: filler}))
+    check(no_log_cut["status"] == "Info" and no_log_cut["measured"] is False
+          and "before any log was found" in no_log_cut["observed"],
+          "a log folder cut at 5000 entries with no log among them is "
+          "unmeasured, not a Pass for no logs  <-- pinned defect")
+    old_log_cut = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-1~1", 10, 60, 0, False)] + filler}))
+    check(old_log_cut["status"] == "Info"
+          and old_log_cut["measured"] is False
+          and "a newer log may not have been seen" in old_log_cut["observed"],
+          "a cut listing whose logs are all old is unmeasured too: a newer "
+          "log may sit past the cut  <-- pinned defect")
+    new_log_cut = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-1~1", 10, 2, 0, False)] + filler}))
+    check(new_log_cut["status"] == "Info"
+          and new_log_cut["measured"] is True
+          and "in the last 7 days" in new_log_cut["result"],
+          "a cut listing that holds a recent log still reports it: that log "
+          "was measured")
     check(diagnostic_monitor_advice(True) != diagnostic_monitor_advice(False)
           and "Ctrl+Alt+M" not in diagnostic_monitor_advice(True),
           "the advice differs when the shortcut is off")
