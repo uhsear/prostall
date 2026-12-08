@@ -9249,6 +9249,10 @@ class Env(object):
         import tempfile
         folder = tempfile.mkdtemp(prefix="prostall-")
         out_path = os.path.join(folder, "out.json")
+        # mkdtemp's folder grants OWNER RIGHTS only (Python 3.13). A file the
+        # admin helper created would be owned by Administrators and unreadable
+        # here, so this account creates it and the helper only overwrites it.
+        open(out_path, "wb").close()
         # The UAC prompt waits on a person, so it gets its own whole timeout
         # and its wait is not charged to the run's child budget: a slow click
         # must not starve the checks after it, nor a spent budget cut it.
@@ -9263,11 +9267,15 @@ class Env(object):
                 return None, self._why(exc)
             finally:
                 self._child_spent = spent
-            if not os.path.isfile(out_path):
+            try:
+                with open(out_path, "rb") as handle:
+                    raw = handle.read()
+            except OSError as exc:
+                return None, "the admin helper's answer could not be read " \
+                             "(%s)" % self._why(exc)
+            if not raw:
                 return None, "no answer was written"
-            with open(out_path, "rb") as handle:
-                return parse_elevated_defender(
-                    handle.read().decode("utf-8", "replace"))
+            return parse_elevated_defender(raw.decode("utf-8", "replace"))
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 
@@ -25910,6 +25918,43 @@ def _self_test_body():
           "the admin prompt gets its whole timeout even when the run budget "
           "is nearly spent, and the time a person takes to answer it is not "
           "charged to the checks after it  <-- pinned defect")
+
+    class UacReadback(Env):
+        windows = True
+        mode = "write"
+        existed = []
+
+        def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S, env=None):
+            script = base64.b64decode(argv[-1].split("'")[-2]).decode(
+                "utf-16-le")
+            path = script.split("-LiteralPath '")[1].split("' -Encoding")[0]
+            self.existed.append(os.path.isfile(path))
+            if self.mode == "write":
+                handle = open(path, "wb")
+                handle.write(b'{"ExclusionPath": ["C:\\\\GIS"]}')
+                handle.close()
+            elif self.mode == "unreadable":
+                os.remove(path)
+                os.mkdir(path)
+            return 0, "", ""
+
+    import base64
+    readback = UacReadback()
+    wrote = readback.read_defender_elevated()
+    readback.mode = "unreadable"
+    unreadable = readback.read_defender_elevated()
+    readback.mode = "silent"
+    silent = readback.read_defender_elevated()
+    check(readback.existed == [True, True, True]
+          and wrote == ({"ExclusionPath": ["C:\\GIS"]}, None),
+          "this account creates the answer file before the admin helper "
+          "runs, so the helper only overwrites a file this account owns and "
+          "can read back  <-- pinned defect")
+    check(unreadable[0] is None
+          and "answer could not be read" in unreadable[1]
+          and silent == (None, "no answer was written"),
+          "an answer this account cannot read, or an empty one, is a reason "
+          "and never a crash of the check  <-- pinned defect")
 
     class HungChild(Env):
         windows = True
