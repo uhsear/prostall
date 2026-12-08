@@ -196,6 +196,7 @@ CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
 CACHE_STALE_RATIO = 0.8
+CACHE_STALE_MIN_FILES = 10
 CRASH_RECENT_DAYS = 45
 PROTEMP_MANY = 25
 INDEX_MANY_CONNECTIONS = 10
@@ -1472,11 +1473,14 @@ def cache_triggers(total_bytes, files, cache_files, stale_files):
     state the check's own Expected text calls the failure. It is proportional
     now. An age backstop on the single oldest file was removed: any folder
     older than three months holds one old file, so it fired on nearly every
-    machine and printed "mostly old files (0%)".
+    machine and printed "mostly old files (0%)". Staleness also requires at
+    least CACHE_STALE_MIN_FILES cache files, so a single old file must not
+    Warn.
     """
     big = (total_bytes >= CACHE_BIG_BYTES or files >= CACHE_BIG_FILES)
     ratio = (float(stale_files) / float(cache_files)) if cache_files else 0.0
-    stale = stale_files > 0 and ratio >= CACHE_STALE_RATIO
+    stale = (stale_files > 0 and cache_files >= CACHE_STALE_MIN_FILES
+             and ratio >= CACHE_STALE_RATIO)
     return big, stale, ratio
 
 
@@ -3285,8 +3289,8 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
             why.append("is large (%s in %d files)"
                        % (format_bytes(total_bytes), files))
         if stale:
-            why.append("is mostly old cache files Pro no longer uses (%d of "
-                       "%d, %.0f%%, are older than %d days)"
+            why.append("has mostly old cache files (%d of %d, %.0f%%, older "
+                       "than %d days)"
                        % (stale_files, cache_files, ratio * 100.0,
                           CACHE_STALE_DAYS))
         parts.append("The local cache %s." % " and ".join(why))
@@ -17557,6 +17561,14 @@ def _self_test_body():
           "<-- pinned defect")
     check(cache_triggers(0, 100, 0, 0)[1] is False,
           "a folder with no cache files in it is not stale")
+    check(cache_triggers(0, 1, 1, 1)[1] is False,
+          "pf-06 ignores a single old cache file  <-- pinned defect")
+    check(cache_triggers(0, 9, 9, 9)[1] is False,
+          "nine stale cache files are still below the minimum population  "
+          "<-- pinned defect")
+    check(cache_triggers(0, 10, 10, 10)[1] is True,
+          "ten stale cache files still warn at the minimum population  "
+          "<-- pinned defect")
     check(cache_triggers(2 * 1024 ** 3, 1, 1, 0)[0] is True,
           "two gigabytes is big by size")
     check(cache_triggers(2 * 1024 ** 3 - 1, 1, 1, 0)[0] is False,
@@ -19107,6 +19119,12 @@ def _self_test_body():
           and "mostly old" not in sparse_stale["result"],
           "a thousand files with twenty stale passes, and its text never says "
           "'mostly old'  <-- pinned defect")
+    single = decide_caches("p", True, 1000, 3, "s", 1, 1)
+    check(single["status"] == "Pass"
+          and "mostly old" not in single["result"]
+          and single["autofixable"] is False,
+          "one stale cache file of one passes and offers no rename fix  "
+          "<-- pinned defect")
     big_only = decide_caches("p", True, 3 * 1024 ** 3, 10, "s", 10, 0)
     check(big_only["status"] == "Warn" and "is large" in big_only["result"]
           and "mostly old" not in big_only["result"],
