@@ -2472,45 +2472,86 @@ def decide_platform(build, installation_type, pro_release, cpu):
             "for IT, so prostall does not touch it.")
 
 
-def decide_roaming(roaming_configured, esri_bytes, esri_files):
-    """PF-26. A roaming profile carrying the ESRI settings folder.
+def decide_roaming(roaming_configured, esri_bytes, esri_files,
+                   redirected=(), fslogix=False, citrix=False):
+    """PF-26. Pro's settings folder kept on a profile that lives off this disk.
 
-    Copied down at logon and up at logoff, which adds to both the logon time
-    and the first-launch delay, and is one of the quieter reasons a machine is
-    slow only in the morning.
+    A roaming profile is copied down at logon and up at logoff, which adds to
+    both the logon time and the first-launch delay. A redirected AppData folder
+    (redirected is a list of "source = path" lines) puts every settings write
+    on the network. Both are Warn, and a Warn beats the Info for a profile
+    container (FSLogix, Citrix), because a container is only a place to look.
     """
     title = "Roaming profile"
-    if roaming_configured is None:
+    esri_line = ("Roaming ESRI folder = %s in %d files"
+                 % (format_bytes(esri_bytes), esri_files))
+    container = []
+    if fslogix:
+        container.append("FSLogix profile container attached = True")
+    if citrix:
+        container.append("Citrix Profile Management policy present = True")
+    if roaming_configured is None and not redirected:
         return dict(
             cid="PF-26", category="System", status="Info", measured=False,
             title=title,
             result="Could not check whether this account uses a roaming "
                    "profile.",
             observed=["The roaming profile state could not be read.",
-                      "Roaming ESRI folder = %s in %d files"
-                      % (format_bytes(esri_bytes), esri_files)],
+                      esri_line] + container,
             expected="The roaming ESRI folder excluded from the roaming "
                      "profile, or a local profile.",
             fix="Ask IT whether this account uses a roaming profile.")
+    expected = ("The roaming ESRI folder excluded from the roaming profile, "
+                "or a local profile, and AppData on the local disk.")
+    if roaming_configured or redirected:
+        parts = []
+        if roaming_configured:
+            parts.append("This account uses a roaming profile, and it copies "
+                         "Pro's settings folder (%s) at every sign-in and "
+                         "sign-out." % format_bytes(esri_bytes))
+        if redirected:
+            parts.append("AppData is on a network path (%s), so Pro reads "
+                         "and writes its settings over the network."
+                         % ", ".join([r.split(" = ")[0] for r in redirected]))
+        return dict(
+            cid="PF-26", category="System", status="Warn", title=title,
+            result=" ".join(parts),
+            observed=["RoamingConfigured = %s"
+                      % ("unknown" if roaming_configured is None
+                         else roaming_configured)]
+                     + list(redirected) + [esri_line] + container,
+            expected=expected,
+            impact="Sign-in and the first Pro start of the day are slower, "
+                   "because the folder is copied down from the server first."
+                   if roaming_configured else
+                   "Pro's settings, history and favorites are read and "
+                   "written over the network, so a slow share slows every "
+                   "start and save.",
+            fix="Ask IT to exclude the ESRI folders (in AppData\\Roaming and "
+                "AppData\\Local) from the roaming profile and from folder "
+                "redirection, so they stay on the local disk.")
+    if container:
+        return dict(
+            cid="PF-26", category="System", status="Info", title=title,
+            result=" ".join(
+                (["FSLogix has attached a profile container for this "
+                  "account (profile container stored over SMB)."]
+                 if fslogix else [])
+                + (["A Citrix Profile Management policy is set, so profile "
+                    "sync may be in use."] if citrix else [])),
+            observed=["RoamingConfigured = False", esri_line] + container,
+            expected=expected,
+            impact="If the profile store is slow, Pro's settings and the "
+                   "sign-in that loads them are slower too.",
+            fix="Ask IT whether the ESRI folders are excluded from the "
+                "profile container or sync. prostall does not change it.")
     return dict(
-        cid="PF-26", category="System",
-        status="Warn" if roaming_configured else "Pass",
-        title=title,
-        result=("This account uses a roaming profile, and it copies Pro's "
-                "settings folder (%s) at every sign-in and sign-out."
-                % format_bytes(esri_bytes) if roaming_configured else
-                "This account does not use a roaming profile."),
-        observed=["RoamingConfigured = %s" % roaming_configured,
-                  "Roaming ESRI folder = %s in %d files"
-                  % (format_bytes(esri_bytes), esri_files)],
-        expected="The roaming ESRI folder excluded from the roaming profile, "
-                 "or a local profile.",
-        impact="" if not roaming_configured else
-               "Sign-in and the first Pro start of the day are slower, "
-               "because the folder is copied down from the server first.",
-        fix="" if not roaming_configured else
-            "Ask IT to exclude the ESRI folders (in AppData\\Roaming and "
-            "AppData\\Local) from the roaming profile.")
+        cid="PF-26", category="System", status="Pass", title=title,
+        result="This account does not use a roaming profile, and AppData is "
+               "on the local disk.",
+        observed=["RoamingConfigured = False",
+                  "AppData redirected to a network path = False", esri_line],
+        expected=expected)
 
 
 def decide_symbology(feature_caching):
@@ -5943,19 +5984,71 @@ def probe_portal(env, facts, opts):
         flag="--portal")
 
 
+PROFILE_LIST_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+USER_SHELL_FOLDERS_KEY = (r"HKCU\Software\Microsoft\Windows\CurrentVersion"
+                          r"\Explorer\User Shell Folders")
+FSLOGIX_KEYS = (r"HKLM\SOFTWARE\FSLogix\Profiles",
+                r"HKLM\SOFTWARE\Policies\FSLogix\Profiles")
+CITRIX_UPM_KEY = r"HKLM\SOFTWARE\Policies\Citrix\UserProfileManager"
+
+
+def redirected_profile_folders(env):
+    """The AppData sources that point at a network path, as "source = path".
+
+    The network drives are passed in: a folder redirected to a mapped Z: has
+    no UNC prefix, so it is missed without them. An absent User Shell Folders
+    value is the Windows default and is no finding.
+    """
+    drives = env.network_drives()
+    found = []
+    for label, path in (
+            ("APPDATA", env.getenv("APPDATA")),
+            ("LOCALAPPDATA", env.getenv("LOCALAPPDATA")),
+            ("User Shell Folders AppData",
+             expand_vars(env, env.reg(USER_SHELL_FOLDERS_KEY, "AppData"))),
+            ("User Shell Folders Local AppData",
+             expand_vars(env, env.reg(USER_SHELL_FOLDERS_KEY, "Local AppData"))),
+            ("Pro user.config", user_config_path(env))):
+        if is_network_path(path, drives):
+            found.append("%s = %s" % (label, path))
+    return found
+
+
+def fslogix_attached(env, sid):
+    """True when FSLogix is enabled and attached a container to this session.
+
+    Enabled alone is not enough: the Sessions key exists for every logon, and
+    Reason says why no container was attached (3 = a local profile exists, 1
+    and 2 = group membership). Status 0 with Reason 0 is "profile attached".
+    A missing key or value reads as not attached. Whether a standard user can
+    read the Sessions key is UNCONFIRMED.
+    """
+    if not sid or not any([env.reg(k, "Enabled") == 1 for k in FSLOGIX_KEYS]):
+        return False
+    session = "%s\\Sessions\\%s" % (FSLOGIX_KEYS[0], sid)
+    return (env.reg(session, "Status") == 0
+            and env.reg(session, "Reason") == 0)
+
+
 def probe_roaming(env, facts):
     appdata = env.getenv("APPDATA") or ""
     entries, _, _ = env.scan(ntpath.join(appdata, "ESRI"), depth=4, limit=20000)
     files = [e for e in entries if not e.isdir]
     roaming = None
+    mine = None
     profile = (env.getenv("USERPROFILE") or "").rstrip("\\/").lower()
-    root = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
-    for sid in env.reg_subkeys(root):
-        image = env.reg("%s\\%s" % (root, sid), "ProfileImagePath")
+    for sid in env.reg_subkeys(PROFILE_LIST_KEY):
+        image = env.reg("%s\\%s" % (PROFILE_LIST_KEY, sid), "ProfileImagePath")
         if image and expand_vars(env, image).rstrip("\\/").lower() == profile:
-            roaming = bool(env.reg("%s\\%s" % (root, sid), "CentralProfile"))
+            roaming = bool(env.reg("%s\\%s" % (PROFILE_LIST_KEY, sid),
+                                   "CentralProfile"))
+            mine = sid
             break
-    return decide_roaming(roaming, sum([e.size for e in files]), len(files))
+    citrix = bool(env.reg_values(CITRIX_UPM_KEY)
+                  or env.reg_subkeys(CITRIX_UPM_KEY))
+    return decide_roaming(roaming, sum([e.size for e in files]), len(files),
+                          redirected_profile_folders(env),
+                          fslogix_attached(env, mine), citrix)
 
 
 def probe_symbology(env, facts):
@@ -9971,6 +10064,157 @@ def _self_test_body():
     check(decide_roaming(True, 100, 2)["status"] == "Warn",
           "a roaming profile carrying the settings folder warns")
 
+    # PF-26 across profile redirection and profile containers
+    shell_key = (r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer"
+                 r"\User Shell Folders")
+    fslogix_key = r"HKLM\SOFTWARE\FSLogix\Profiles"
+    fslogix_policy = r"HKLM\SOFTWARE\Policies\FSLogix\Profiles"
+    session_key = fslogix_key + r"\Sessions\S-1-5-21-1"
+
+    def roaming_for(setup=None):
+        env = fake_healthy()
+        if setup:
+            setup(env)
+        return probe_roaming(env, {})
+
+    def set_var(name, value):
+        def setup(env):
+            env._env[name] = value
+        return setup
+
+    def set_reg(key, **values):
+        def setup(env):
+            env._reg.setdefault(_norm(key), {}).update(values)
+        return setup
+
+    def several(*setups):
+        def setup(env):
+            for each in setups:
+                each(env)
+        return setup
+
+    check(roaming_for()["status"] == "Pass"
+          and "local disk" in roaming_for()["result"],
+          "a local profile with local AppData passes")
+    check(decide_roaming(False, 100, 2, ["APPDATA = \\\\fs01\\x"])["status"]
+          == "Warn" and decide_roaming(None, 0, 0, ["APPDATA = \\\\fs01\\x"])
+          ["status"] == "Warn",
+          "a redirected folder warns even when the roaming flag is unreadable")
+    redirected = roaming_for(set_var(
+        "APPDATA", r"\\fs01\redir$\editor\AppData\Roaming"))
+    check(redirected["status"] == "Warn"
+          and "APPDATA" in redirected["result"],
+          "APPDATA on a UNC path warns, where it used to pass  "
+          "<-- pinned defect")
+    check(roaming_for(set_var("LOCALAPPDATA", r"\\fs01\redir$\editor\Local"))
+          ["status"] == "Warn",
+          "LOCALAPPDATA on a UNC path warns")
+    check(roaming_for(set_reg(shell_key, AppData=r"\\fs01\redir$\editor"))
+          ["status"] == "Warn"
+          and roaming_for(set_reg(shell_key, **{
+              "Local AppData": r"\\fs01\redir$\editor\Local"}))["status"]
+          == "Warn",
+          "a User Shell Folders AppData or Local AppData on a UNC path warns")
+    on_z = fake_healthy()
+    on_z._reg[_norm(shell_key)]["AppData"] = r"Z:\editor\AppData\Roaming"
+    check(probe_roaming(on_z, {})["status"] == "Pass",
+          "a drive letter is local until it is known to be mapped")
+    on_z._netdrives = ["Z:"]
+    mapped = probe_roaming(on_z, {})
+    check(mapped["status"] == "Warn"
+          and "User Shell Folders AppData = Z:" in "\n".join(mapped["observed"]),
+          "User Shell Folders AppData on a mapped Z: warns, which needs the "
+          "network drives passed in")
+    homeshare = fake_healthy()
+    homeshare._env["HOMESHARE"] = r"\\fs01\home\editor"
+    homeshare._reg[_norm(shell_key)]["AppData"] = r"%HOMESHARE%\AppData"
+    check(probe_roaming(homeshare, {})["status"] == "Warn",
+          "a User Shell Folders value is expanded before it is judged, so a "
+          "%HOMESHARE% redirect is seen")
+    on_z._reg[_norm(shell_key)]["AppData"] = r"%USERPROFILE%\AppData\Roaming"
+    check(probe_roaming(on_z, {})["status"] == "Pass",
+          "an expanded User Shell Folders value on the local disk passes")
+    on_z._reg.pop(_norm(shell_key))
+    check(probe_roaming(on_z, {})["status"] == "Pass",
+          "an absent User Shell Folders value is the Windows default, not a "
+          "finding")
+    unc_config = fake_healthy()
+    unc_config._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "UserConfigLocationRoaming"] = r"\\fs01\settings\user.config"
+    unc_config._tree[_norm(r"\\fs01\settings")] = (
+        r"\\fs01\settings", [("user.config", 900, 1, 0, False)])
+    check(probe_roaming(unc_config, {})["status"] == "Warn"
+          and "Pro user.config" in probe_roaming(unc_config, {})["result"],
+          "a user.config on a UNC path warns")
+
+    attached = set_reg(fslogix_key, Enabled=1)
+    session_ok = set_reg(session_key, Status=0, Reason=0)
+    container = roaming_for(several(attached, session_ok))
+    check(container["status"] == "Info"
+          and "profile container stored over SMB" in container["result"],
+          "FSLogix enabled with an attached session is Info")
+    check(roaming_for(several(set_reg(fslogix_policy, Enabled=1), session_ok))
+          ["status"] == "Info",
+          "the FSLogix policy key enables it as well")
+    check(roaming_for(several(attached, set_reg(session_key, Status=0,
+                                                Reason=3)))["status"] == "Pass",
+          "an FSLogix session with Reason 3 (a local profile exists) is not "
+          "attached, so no Info  <-- pinned defect")
+    check(roaming_for(several(attached, set_reg(session_key, Status=1,
+                                                Reason=0)))["status"] == "Pass",
+          "an FSLogix session with a non-zero Status is not attached")
+    check(roaming_for(attached)["status"] == "Pass",
+          "FSLogix enabled without a session key is no Info")
+    check(roaming_for(several(set_reg(fslogix_key, Enabled=0), session_ok))
+          ["status"] == "Pass",
+          "FSLogix disabled with a session key left behind is no Info")
+    check(roaming_for(set_reg(session_key, Status=0, Reason=0))["status"]
+          == "Pass",
+          "a session key without FSLogix enabled is no Info")
+    stale = fake_healthy()
+    stale._reg[_norm(
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
+        r"\S-1-5-21-1")]["ProfileImagePath"] = r"C:\Users\other"
+    attached(stale)
+    session_ok(stale)
+    check(probe_roaming(stale, {})["status"] == "Info"
+          and probe_roaming(stale, {}).get("measured") is False,
+          "with no profile matched, FSLogix cannot be tied to this account")
+
+    citrix = fake_healthy()
+    citrix._reg[_norm(CITRIX_UPM_KEY)] = {"PathToUserStore": "x"}
+    upm = probe_roaming(citrix, {})
+    check(upm["status"] == "Info" and "may be in use" in upm["result"]
+          and "every write" not in upm["result"],
+          "a Citrix Profile Management policy is Info, worded as may be in "
+          "use")
+    citrix_subkey = fake_healthy()
+    citrix_subkey._subkeys[_norm(CITRIX_UPM_KEY)] = ["Child"]
+    check(probe_roaming(citrix_subkey, {})["status"] == "Info",
+          "a Citrix policy key holding only a subkey counts as present")
+    both = fake_healthy()
+    attached(both)
+    session_ok(both)
+    both._reg[_norm(CITRIX_UPM_KEY)] = {"PathToUserStore": "x"}
+    check("FSLogix" in probe_roaming(both, {})["result"]
+          and "Citrix" in probe_roaming(both, {})["result"],
+          "both containers are named when both are present")
+    warn_and_container = fake_healthy()
+    warn_and_container._env["APPDATA"] = r"\\fs01\editor\Roaming"
+    attached(warn_and_container)
+    session_ok(warn_and_container)
+    result = probe_roaming(warn_and_container, {})
+    check(result["status"] == "Warn"
+          and "FSLogix profile container attached = True"
+          in "\n".join(result["observed"]),
+          "a Warn beats the container Info, and still lists the container")
+    check(decide_roaming(None, 0, 0, (), True, False).get("measured") is False,
+          "an unreadable roaming state stays unmeasured even with a container")
+    mixed = decide_roaming(True, 100, 2, ["APPDATA = \\\\fs01\\x"])
+    check("roaming profile" in mixed["result"]
+          and "AppData is on a network path" in mixed["result"],
+          "a roaming profile and a redirected folder are both named")
+
     check(decide_symbology(None)["status"] == "Info",
           "the symbology check is always Info: no client setting was found "
           "that governs it, and none is invented here  <-- pinned defect")
@@ -12146,6 +12390,10 @@ def _self_test_body():
           "the report names every change that was made")
     check("To undo: reg delete" in applied_text,
           "and prints the undo for each one beside it")
+    applied_html = render_html(applied_run)
+    check("Changed by --apply:" in applied_html
+          and "To undo:" in applied_html and 'data-label="Copy"' in applied_html,
+          "the web page lists each change with its undo and a copy button")
     check(applying.isdir(cache_record["result"].split(" -> ")[1]),
           "the renamed folder is still there afterwards, with its contents")
     check(not applying.isdir(cache_record["result"].split(" -> ")[0]),
@@ -15143,6 +15391,94 @@ def _self_test_body():
         check("no desktop" in (quiet.open_file(target) or ""),
               "off Windows with no desktop it declines rather than start a "
               "text browser in the terminal")
+        check(quiet.reg_values(r"HKCU\Environment") == {},
+              "and off Windows the registry has no values to read")
+
+        # open_file starts the viewer on each platform, with the starters
+        # stubbed so that no window or process opens during the test.
+        import subprocess
+        starts = []
+        absent = object()
+        real_startfile = getattr(os, "startfile", absent)
+        real_popen = subprocess.Popen
+        real_platform = sys.platform
+        os.startfile = lambda path: starts.append(("startfile", path))
+        subprocess.Popen = lambda argv, **kw: starts.append(("popen", argv))
+        try:
+            opener = Env()
+            opener.windows = True
+            opened_ok = opener.open_file(target)
+            opener.windows = False
+            sys.platform = "darwin"
+            mac_ok = opener.open_file(target)
+            sys.platform = "linux"
+            opener.getenv = lambda name: "x" if name == "DISPLAY" else None
+            linux_ok = opener.open_file(target)
+
+            def refuse(path):
+                raise OSError("the viewer is missing")
+
+            os.startfile = refuse
+            opener.windows = True
+            refused_why = opener.open_file(target)
+        finally:
+            sys.platform = real_platform
+            subprocess.Popen = real_popen
+            if real_startfile is absent:
+                del os.startfile
+            else:
+                os.startfile = real_startfile
+        check(opened_ok is None and starts[0] == ("startfile",
+                                                  os.path.abspath(target)),
+              "on Windows the page opens through the shell association")
+        check(mac_ok is None and starts[1][1][0] == "open"
+              and linux_ok is None and starts[2][1][0] == "xdg-open",
+              "on macOS it uses open, and on Linux with a display xdg-open")
+        check("viewer is missing" in (refused_why or ""),
+              "a viewer that cannot start is reported, not raised")
+
+        # resolve returns every address once, or the reason it failed.
+        def repeated_address(*args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.1", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.1", 0)),
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+                     ("10.0.0.2", 0))]
+
+        def no_such_host(*args, **kwargs):
+            raise socket.gaierror(11001, "getaddrinfo failed")
+
+        real_lookup = socket.getaddrinfo
+        socket.getaddrinfo = repeated_address
+        try:
+            found_addresses = Env().resolve("twice.example")
+            socket.getaddrinfo = no_such_host
+            lost_name = Env().resolve("nowhere.example")
+        finally:
+            socket.getaddrinfo = real_lookup
+        check(found_addresses[0] == ["10.0.0.1", "10.0.0.2"]
+              and found_addresses[2] is None,
+              "a name that resolves lists each address once")
+        check(lost_name[0] is None and "getaddrinfo failed" in lost_name[2],
+              "and one that does not gives the reason and no addresses")
+
+        bad_target = os.path.join(target, "inside", "report.html")
+        code, out, err = with_env(fake_healthy, ["--html", bad_target])
+        check(code == USAGE_ERROR and "could not write the HTML report" in err,
+              "a page that cannot be written is exit 64 with the reason, "
+              "not a traceback")
+
+        def no_browser():
+            stand_in = fake_healthy()
+            stand_in.open_file = lambda path: "no browser is installed"
+            return stand_in
+
+        code, out, err = with_env(no_browser, ["--html", target])
+        check("Could not open the web page automatically" in out
+              and "no browser is installed" in out,
+              "when the page cannot be opened the report says so and names "
+              "the file to open by hand")
         code, out, err = with_env(fake_healthy, ["--json", "--html", target])
         check(json.loads(out)["prostall"] == 2 and "web page" in err,
               "with --json the page is still written and stdout stays one "
