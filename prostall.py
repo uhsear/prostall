@@ -2868,7 +2868,7 @@ def decide_pro_running(processes, elsewhere=None, account=None):
         expected="Pro closed.")
 
 
-def decide_protemp(folders, temp_root):
+def decide_protemp(folders, temp_root, cut=()):
     """PF-07. Leftover session folders, read as a recovery lead.
 
     folders: (name, when, bytes, project_files, non_empty_tables) newest first.
@@ -2894,6 +2894,10 @@ def decide_protemp(folders, temp_root):
     with_work = []
     total = 0
     for name, when, size, projects, tables in folders:
+    cut: names of folders whose listing stopped at the entry limit. A project
+    file or table past that point was not seen, so such a folder is never
+    called empty. Its name goes in the detail, which keeps the move script
+    from renaming it aside.
         total += size
         works = (projects > 0 or tables > 0)
         if works:
@@ -2933,6 +2937,11 @@ def decide_protemp(folders, temp_root):
         title=title, result=result,
         observed=observed,
         expected="One per live session. Pro does not clean these up, so the "
+    cut = [name for name, _, _, _, _ in folders if name in cut]
+    if cut:
+        observed.append("Listing stopped at %d entries in: %s. A project or "
+                        "scratch table past that point was not seen."
+                        % (PROTEMP_SCAN_LIMIT, ", ".join(cut)))
                  "count is a rough session history and not a crash count - but "
                  "a folder from a session that died can still hold the scratch "
                  "project that session never saved.",
@@ -2940,11 +2949,16 @@ def decide_protemp(folders, temp_root):
                "project that was never saved. It may be the only copy of the "
                "lost work.",
         fix=fix,
-        detail=("Inspect first: " + "; ".join(with_work)) if with_work
+        detail=("Inspect first: " + "; ".join(with_work + cut))
+               if with_work or cut
                else "No folder holds a project file or a non-empty scratch "
                     "table.")
 
 
+    elif cut:
+        result = ("%d leftover session folders. %d of them were only partly "
+                  "listed, so they may hold work." % (len(folders), len(cut)))
+        fix = ("Open the partly listed folders before deleting anything.")
 # ------------------------------------------------------- performance section
 
 def pro_release(real, version, exe_version):
@@ -12305,7 +12319,8 @@ def probe_protemp(env, facts):
         if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
         root = ntpath.join(temp, name)
-        entries, bad, _ = env.scan(root, depth=4, limit=4000)
+        entries, bad, truncated = env.scan(root, depth=4,
+                                           limit=PROTEMP_SCAN_LIMIT)
         unreadable += len(bad)
         size = 0
         newest = 0.0
@@ -12325,7 +12340,8 @@ def probe_protemp(env, facts):
         folders.append((name, stamp(newest or env.now()), size, projects,
                         tables))
     folders.sort(key=lambda row: row[1], reverse=True)
-    return note_unreadable(decide_protemp(folders, temp or "<TEMP unset>"),
+    return note_unreadable(decide_protemp(folders, temp or "<TEMP unset>",
+                                         cut),
                            unreadable)
 
 
@@ -12337,6 +12353,7 @@ def probe_pro_version(env, facts):
     version = pro_reg(env, "Version")
     real = pro_reg(env, "RealVersion")
     facts["pro_release"] = pro_release(real, version, exe_version)
+    cut = []
     updates_key = PRO_REG_KEY + r"\Updates"
     updates = [(name, env.reg(updates_key + "\\" + name, "Name"),
                 env.reg(updates_key + "\\" + name, "QFE_ID"))
@@ -12358,6 +12375,8 @@ def cache_locations(env, facts=None):
     PF-06, PF-30, AP-01 and the cache scripts all take the folder from here,
     so they measure and move the same folder. The administrator's
     LocalCacheFolderPath in Pro.settingsConfig comes first, then "Cache
+        if truncated:
+            cut.append(name)
     Path", the one registry value Esri documents for it, then the default.
     Any %VAR% is expanded, because Esri says the path may be typed with
     variables; an unexpanded one reads as a folder that does not exist. A
@@ -18958,6 +18977,22 @@ def _self_test_body():
                                    "3.8.2.1", [p38_update])
     check("Patch" not in p38_newer["result"]
           and "patch 2 but the newest Updates key for it is patch 1"
+    cut_temp = r"C:\Users\editor\AppData\Local\Temp"
+    cut_root = cut_temp + r"\ArcGISProTemp777\scratch.gdb"
+    cut_env = FakeEnv(
+        envvars={"TEMP": cut_temp},
+        tree={cut_temp: [("ArcGISProTemp777", 0, 1, 0, True)],
+              cut_temp + r"\ArcGISProTemp777": [("scratch.gdb", 0, 1, 0, True)],
+              cut_root: [("%05d.txt" % n, 1, 1, 0, False)
+                         for n in range(4500)]
+                        + [("a00000001.gdbtable", 100000, 1, 0, False)]})
+    cut_check = probe_protemp(cut_env, {})
+    check("none holding work" not in cut_check["result"]
+          and "ArcGISProTemp777" in cut_check["detail"]
+          and "stopped at 4000 entries" in _join(cut_check["observed"]),
+          "a session folder listing cut at the limit is not called empty, "
+          "and its name is in the detail so the move script keeps it  "
+          "<-- pinned defect")
           in _join(p38_newer["observed"]),
           "an executable newer than the newest Updates key is said to "
           "disagree, and no patch is claimed")

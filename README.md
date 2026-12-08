@@ -473,7 +473,7 @@ silent edit loss outranks every performance finding.
 | DL-14 | Whether Controlled Folder Access, a Defender setting, has blocked Pro from writing in the last 14 days. A logged block of a Pro process under block mode is `Fail`. With no block logged, it is `Warn` only when a project folder is protected and Pro is not shown as allowed, worded as "might". Off, audit-only, and Defender not being the active scanner are `Pass` or `Info`. |
 | DL-15 | OneDrive conflict copies: files in a OneDrive project folder, or inside its `.gdb` folders, named `<name>-<this computer>` (with an optional `-<number>`). Only this computer's name can be matched. |
 | DL-16 | Whether a OneDrive project is in a setup Esri supports: Pro 3.8 or later, a work or school account, and protected access turned on (`OptInOneDrive` in `Pro.settingsConfig`). |
-| PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. |
+| PF-07 | Leftover session folders, and which of them still hold a project file or a scratch table with rows in it. A folder with more than 4000 entries is read only in part. It is named as partly listed and never called empty. |
 
 **Performance**
 
