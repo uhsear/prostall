@@ -39,6 +39,12 @@ asked again in the run.
     python prostall.py --offline
     python prostall.py --report C:\Temp\properf
     python prostall.py --apply
+    python prostall.py --no-elevate
+
+Defender hides its exclusions from a normal user, so PF-17 starts ONE helper
+through the Windows admin prompt (UAC) that only runs Get-MpPreference and
+writes the exclusions to a temporary file. The rest of prostall stays a normal
+user. Decline the prompt, or give --no-elevate, and PF-17 stays Info.
 
 Exit codes: 0 nothing to act on, 1 performance findings only, 2 at least one
 finding bearing on lost edits, 3 no finding but nothing was determined either,
@@ -250,6 +256,7 @@ SHARE_IO_TIMEOUT_MS = 5000
 
 # A child process that has not answered by now is reported as unread.
 SUBPROCESS_TIMEOUT_S = 30
+ELEVATE_TIMEOUT_S = 120   # how long PF-17 waits for the admin prompt (UAC)
 # All child processes of one run share this many seconds. About 20 children
 # at 30 seconds each could hold a sick machine for ten minutes. Past the
 # budget a child is not started and its read is unread.
@@ -9230,6 +9237,33 @@ class Env(object):
         """
         return self.windows
 
+    # Set by main from --no-elevate. Off here, so the self-test and any other
+    # caller never reach the admin prompt.
+    allow_elevate = False
+
+    def read_defender_elevated(self):
+        """(exclusion fields, None) or (None, reason), read by one helper that
+        UAC starts as administrator. Declined, failed and timed out all come
+        back as a reason, never as an empty answer."""
+        import shutil
+        import tempfile
+        folder = tempfile.mkdtemp(prefix="prostall-")
+        out_path = os.path.join(folder, "out.json")
+        try:
+            try:
+                self._run(elevated_defender_argv(self.powershell, out_path),
+                          timeout=ELEVATE_TIMEOUT_S,
+                          env=without_psmodulepath(os.environ))
+            except Exception as exc:
+                return None, self._why(exc)
+            if not os.path.isfile(out_path):
+                return None, "no answer was written"
+            with open(out_path, "rb") as handle:
+                return parse_elevated_defender(
+                    handle.read().decode("utf-8", "replace"))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
     def elevated(self):
         if not self.windows:
             return False
@@ -13663,6 +13697,44 @@ def defender_system_env(env):
     return out
 
 
+def elevated_defender_script(out_path):
+    """The one fixed command the admin helper runs. out_path is quoted as a
+    PowerShell single-quoted literal, with each single quote doubled."""
+    return ("Get-MpPreference | Select-Object ExclusionPath,ExclusionProcess,"
+            "ExclusionExtension | ConvertTo-Json | Set-Content -LiteralPath "
+            "'%s' -Encoding UTF8" % out_path.replace("'", "''"))
+
+
+def elevated_defender_argv(powershell, out_path):
+    """The argument list (no shell) that asks UAC for one hidden helper. The
+    helper's command travels as -EncodedCommand, so no quote in the path can
+    break out of it."""
+    import base64
+    encoded = base64.b64encode(
+        elevated_defender_script(out_path).encode("utf-16-le")).decode("ascii")
+    return [powershell, "-NoProfile", "-NonInteractive", "-Command",
+            "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden "
+            "-ArgumentList '-NoProfile','-EncodedCommand','%s'" % encoded]
+
+
+def parse_elevated_defender(text):
+    """(exclusion fields, None) or (None, reason) from the helper's file."""
+    try:
+        data = json.loads(text.lstrip(u"\ufeff").strip())
+    except ValueError:
+        return None, "the admin helper wrote something that is not JSON"
+    if not isinstance(data, dict) or "ExclusionPath" not in data:
+        return None, "the admin helper did not write the exclusion lists"
+    return data, None
+
+
+def exclusions_hidden(prefs):
+    """True when Defender put its not-an-administrator text in a list."""
+    return any(DEFENDER_SENTINEL.search("%s" % item)
+               for key in ("ExclusionPath", "ExclusionProcess")
+               for item in as_list(prefs.get(key)))
+
+
 def defender_read(env, facts):
     """The one Defender read of the run, shared by DL-14 and PF-17."""
     if "defender" not in facts:
@@ -13674,8 +13746,31 @@ def defender_read(env, facts):
     return prefs, error
 
 
+def defender_elevated_prefs(env, facts, prefs):
+    """(prefs, note). Replaces hidden exclusion lists with the admin helper's
+    read. Never asks while elevated, off Windows or under --no-elevate."""
+    if (not env.windows or not env.allow_elevate or env.elevated()
+            or not exclusions_hidden(prefs)):
+        return prefs, None
+    if "defender_elevated" not in facts:
+        facts["defender_elevated"] = env.read_defender_elevated()
+    data, reason = facts["defender_elevated"]
+    if data is None:
+        return prefs, ("The admin prompt was declined or unavailable (%s), "
+                       "so the exclusions were not read. Run prostall again "
+                       "and accept the prompt, or run it from an elevated "
+                       "window." % reason)
+    merged = dict(prefs)
+    for key in ("ExclusionPath", "ExclusionProcess", "ExclusionExtension"):
+        merged[key] = data.get(key)
+    return merged, None
+
+
 def probe_defender(env, facts):
     prefs, error = defender_read(env, facts)
+    note = None
+    if prefs is not None:
+        prefs, note = defender_elevated_prefs(env, facts, prefs)
     exe = facts.get("pro_exe") or pro_exe_path(env)
     base = [ntpath.dirname(ntpath.dirname(exe))]
     for name in ("LOCALAPPDATA", "APPDATA"):
@@ -13691,8 +13786,13 @@ def probe_defender(env, facts):
         if defender_mode(prefs)[0] == "unread":
             error = powershell_reason(env, "Get-MpComputerStatus failed (%s)"
                                       % prefs["Errors"]["status"])
-    return decide_defender(prefs, error, base, exe, defender_system_env(env),
-                           products)
+    result = decide_defender(prefs, error, base, exe,
+                             defender_system_env(env), products)
+    if note:
+        observed = result["observed"]
+        result["observed"] = (observed + [note] if isinstance(observed, list)
+                              else "%s %s" % (observed, note))
+    return result
 
 
 def probe_cfa(env, facts):
@@ -16110,6 +16210,10 @@ class FakeEnv(Env):
 
     def defender_preferences(self):
         return self._answer("defender")
+
+    def read_defender_elevated(self):
+        self.asked.append(("read_defender_elevated",))
+        return self._answer("defender_elevated")
 
     def nic_power(self):
         return self._answer("nic")
@@ -19369,7 +19473,7 @@ def _self_test_body():
           "a running service is asked once, for the local folders only, with "
           "a nested folder folded into its parent and the share left out")
     spy, rec = pf43_env(2, SERVICE_RUNNING, recent_rows,
-                        (None, "TimeoutExpired"))
+                        (None, "did not finish"))
     check(spy.search_queries and rec["status"] == "Info"
           and rec["measured"] is False,
           "a query that fails is Info and not measured")
@@ -20744,6 +20848,103 @@ def _self_test_body():
           "<-- pinned defect")
     check(DEFENDER_SENTINEL.search("must be an ADMINISTRATOR to view"),
           "the sentinel is matched whatever its case")
+    # PF-17 admin helper: one UAC read of the exclusions, routed through Env
+    listed_all = {"ExclusionPath": [base[0], base[1], base[2]],
+                  "ExclusionProcess": [exe], "ExclusionExtension": None}
+
+    def elevate_case(answer, admin=False, allow=True, windows=True):
+        fake = FakeEnv(admin=admin, envvars={
+            "SystemRoot": r"C:\Windows", "ProgramFiles": r"C:\Program Files",
+            "LOCALAPPDATA": base[1].rsplit("\\ESRI", 1)[0],
+            "APPDATA": base[2].rsplit("\\ESRI", 1)[0]},
+            ps={"defender": (dict(sentinel), None),
+                "defender_elevated": answer})
+        fake.allow_elevate = allow
+        fake.windows = windows
+        record = probe_defender(fake, {"pro_exe": exe})
+        return record, [a for a in fake.asked
+                        if a[0] == "read_defender_elevated"]
+
+    accepted, asks = elevate_case((listed_all, None))
+    check(accepted["status"] == "Pass" and len(asks) == 1,
+          "an accepted admin prompt feeds the exclusions into the verdict, "
+          "asked once  <-- pinned defect")
+    refused, asks = elevate_case((None, "no answer was written"))
+    check(refused["status"] == "Info" and refused["measured"] is False
+          and "declined or unavailable" in _join(refused["observed"]),
+          "a declined prompt stays Info and says the prompt was declined  "
+          "<-- pinned defect")
+    check(elevate_case((None, "run budget used up"))[0]["status"] == "Info"
+          and "run budget used up" in _join(
+              elevate_case((None, "run budget used up"))[0]["observed"]),
+          "a timeout or failure gives the same Info and names the reason")
+    check(elevate_case(parse_elevated_defender("{not json"))[0]["status"]
+          == "Info",
+          "an answer that is not JSON stays Info")
+    check(parse_elevated_defender("{}")[0] is None
+          and parse_elevated_defender("[1]")[0] is None
+          and parse_elevated_defender(u"\ufeff{\"ExclusionPath\": null}")[0]
+          == {"ExclusionPath": None},
+          "the helper's file must hold the lists, and a BOM is skipped")
+    check(elevate_case((None, "x"), allow=False)[1] == []
+          and elevate_case((None, "x"), admin=True)[1] == []
+          and elevate_case((None, "x"), windows=False)[1] == [],
+          "--no-elevate, an elevated run and a non-Windows run never ask  "
+          "<-- pinned defect")
+    check(Env.allow_elevate is False and FakeEnv().allow_elevate is False,
+          "no Env asks for the admin prompt unless main turns it on  "
+          "<-- pinned defect")
+    visible = FakeEnv(ps={"defender": (dict(listed_all), None)})
+    visible.allow_elevate = True
+    probe_defender(visible, {"pro_exe": exe})
+    check(visible.asked == [],
+          "readable exclusions need no admin prompt")
+    quoted = elevated_defender_script(r"C:\Users\O'Brien\t\out.json")
+    check("-LiteralPath 'C:\\Users\\O''Brien\\t\\out.json'" in quoted
+          and quoted.startswith("Get-MpPreference | Select-Object "
+                                "ExclusionPath,ExclusionProcess,"
+                                "ExclusionExtension"),
+          "the output path is a single-quoted literal with each quote "
+          "doubled  <-- pinned defect")
+    import base64 as _b64
+    argv = elevated_defender_argv("powershell.exe", r"C:\t\out.json")
+    inner = _b64.b64decode(argv[-1].split("'")[-2]).decode("utf-16-le")
+    check(isinstance(argv, list) and "-Verb RunAs" in argv[-1]
+          and "-Wait" in argv[-1] and "Hidden" in argv[-1]
+          and inner == elevated_defender_script(r"C:\t\out.json"),
+          "the helper is an argument list with RunAs, Wait and a hidden "
+          "window, and its fixed command survives the encoding")
+
+    class HelperEnv(Env):
+        windows = True
+        mode = "accept"
+        folder = None
+
+        def _run(self, argv, timeout=0, env=None):
+            import subprocess
+            text = _b64.b64decode(argv[-1].split("'")[-2]).decode("utf-16-le")
+            out_path = text.split("-LiteralPath '", 1)[1].split("'")[0]
+            HelperEnv.folder = os.path.dirname(out_path)
+            check(timeout == ELEVATE_TIMEOUT_S == 120,
+                  "the helper is bounded by 120 seconds")
+            if self.mode == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if self.mode != "decline":
+                with open(out_path, "w") as handle:
+                    handle.write("{\"ExclusionPath\": [\"D:/x\"]}"
+                                 if self.mode == "accept" else "{oops")
+            return 0, "", ""
+
+    for mode, want in (("accept", "ok"), ("decline", "no answer"),
+                       ("timeout", "did not finish"), ("junk", "not JSON")):
+        helper = HelperEnv()
+        helper.mode = mode
+        data, why = helper.read_defender_elevated()
+        check((data is not None) == (mode == "accept")
+              and (want == "ok" or want in why.replace("JSON", "JSON"))
+              and not os.path.exists(HelperEnv.folder),
+              "the real helper read: %s, and its temp folder is deleted  "
+              "<-- pinned defect" % mode)
     check(decide_defender(None, "cmdlet missing", base, exe,
                           sysenv)["status"] == "Info",
           "unreadable Defender preferences are Info")
@@ -33552,6 +33753,11 @@ def _parse(argv):
                          "browser unless --no-open is given.")
     ap.add_argument("--no-open", dest="no_open", action="store_true",
                     help="write the HTML report but do not open it")
+    ap.add_argument("--no-elevate", dest="no_elevate", action="store_true",
+                    help="do not ask for the Windows admin prompt (UAC) that "
+                         "lets PF-17 read Defender's exclusions. Without it "
+                         "one helper asks once, only reads, and prostall "
+                         "stays a normal user.")
     ap.add_argument("--sde-server", dest="sde_server", metavar="HOST",
                     default=SDE_SERVER,
                     help="TCP-probe this enterprise geodatabase host. Connect "
@@ -33655,6 +33861,7 @@ def _main(argv):
     make_output_safe(sys.stdout)
 
     env = Env()
+    env.allow_elevate = not args.no_elevate
     if not args.json:
         # stderr, so the notes never land in the report on stdout or a file
         def note(title):
