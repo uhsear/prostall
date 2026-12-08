@@ -13921,6 +13921,10 @@ _CACHE_GUARD = (
     "                return \"it is, or holds, $s\"\n"
     "            }\n"
     "        }\n"
+    # An absent folder holds nothing to protect. The walk would report the
+    # missing path itself as an unread folder, so each script says instead
+    # that the folder is not there.
+    "        if (-not (Test-Path -LiteralPath $p)) { return }\n"
     "        $held = Get-ChildItem -LiteralPath $p -Recurse -Depth %d -Force "
     "-ErrorAction SilentlyContinue -ErrorVariable walkErr |\n"
     "                Where-Object { $_.Name -match "
@@ -14017,7 +14021,9 @@ def _everything_script(cache=None):
             + "    $failed = 0\n"
             + "    if ($why) { Write-Warning \"Not touching $cache because "
               "$why.\"; $failed++ }\n"
-              "    elseif ($cache -and -not (& $aside $cache)) { $failed++ }\n"
+              # _CACHE_LOCAL set $cache to $null and said why
+              "    elseif (-not $cache) { $failed++ }\n"
+              "    elseif (-not (& $aside $cache)) { $failed++ }\n"
             + "".join(["    if (-not (& $aside (%s))) { $failed++ }\n"
                        % exprs[f] for f in ("index", "addins", "history")])
             + "    if ($failed) {\n"
@@ -27176,8 +27182,11 @@ def _self_test_body():
           "many actually moved, not how many it meant to  <-- pinned defect")
     check(0 < everything.find("if ($failed)") < everything.find("Write-Host "
                                                                 "'Done.")
-          and everything.count("$failed++") == 5,
-          "the all-at-once script says Done only when every folder moved")
+          and everything.count("$failed++") == 6
+          and "elseif (-not $cache) { $failed++ }" in everything,
+          "the all-at-once script says Done only when every folder moved, "
+          "and a cache it leaves alone on a share or in OneDrive counts as "
+          "not moved  <-- pinned defect")
     check(0 < reset.find("if ($failed)") < reset.find("reg export")
           < reset.find("if ($LASTEXITCODE -ne 0")
           < reset.find("Rename-Item -LiteralPath $key")
@@ -27190,7 +27199,7 @@ def _self_test_body():
     # asserted on a host with no powershell.exe, and the skip is printed.
     ps_exe = shutil.which("powershell") if os.name == "nt" else None
     if not ps_exe:
-        skip(9, "the generated PowerShell is parsed and run only where "
+        skip(14, "the generated PowerShell is parsed and run only where "
                 "powershell.exe is found")
     else:
         import subprocess
@@ -27295,9 +27304,83 @@ def _self_test_body():
                   "rebuilt aside before it puts the old one back, so the "
                   "rebuilt one is kept and nothing is overwritten  "
                   "<-- pinned defect")
+            # The cache guard itself, run on folders made here.
+            def guard_says(folder):
+                code = ("& {\n    $cache = %s\n" % _ps_quote(folder)
+                        + _CACHE_GUARD + "    Write-Output \"WHY=$why\"\n}")
+                done = subprocess.run(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                     code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    universal_newlines=True, timeout=120)
+                return done.stdout.strip()
+            absent = os.path.join(box, "no such cache")
+            check(guard_says(absent) == "WHY=",
+                  "run in PowerShell, the cache guard lets an absent folder "
+                  "through, so the script can say it is not there instead of "
+                  "calling it an unread folder  <-- pinned defect")
+            check("drive or share root" in guard_says("C:\\"),
+                  "the guard refuses a drive root")
+            held = os.path.join(box, "held")
+            os.makedirs(os.path.join(held, "d0", "d1", "d2", "x.gdb"))
+            held_says = guard_says(held)
+            check(held_says.startswith("WHY=it holds ")
+                  and "x.gdb" in held_says,
+                  "the guard refuses a cache that holds a geodatabase four "
+                  "levels down")
+            locked = os.path.join(box, "locked")
+            shut = os.path.join(locked, "shut")
+            os.makedirs(shut)
+            who = os.environ.get("USERNAME", "")
+            denied = subprocess.run(
+                ["icacls", shut, "/deny", "%s:(OI)(CI)(RX)" % who],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=60)
+            try:
+                if denied.returncode == 0 and who:
+                    check("could not be read" in guard_says(locked),
+                          "the guard refuses a cache with a folder it cannot "
+                          "read")
+                else:
+                    skip(1, "icacls could not deny this account a folder")
+            finally:
+                subprocess.run(["icacls", shut, "/remove:d", who],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               timeout=60)
+            # The all-at-once script, with a cache on a share, run with
+            # LOCALAPPDATA and APPDATA pointed into the sandbox and the
+            # Pro-running guard left out. It must not touch the real folders,
+            # so it stops unless both variables point into the sandbox.
+            local = os.path.join(box, "local")
+            roaming = os.path.join(box, "roaming")
+            for folder in (os.path.join(local, "ESRI", "Index"),
+                           os.path.join(local, "ESRI", "ArcGISPro",
+                                        "AssemblyCache"),
+                           os.path.join(roaming, "ESRI", "ArcGISPro",
+                                        "ArcToolbox", "History")):
+                os.makedirs(folder)
+            sandboxed = dict(os.environ, LOCALAPPDATA=local, APPDATA=roaming)
+            every = (("if ($env:LOCALAPPDATA -ne %s -or $env:APPDATA -ne %s) "
+                      "{ 'UNSAFE'; exit 3 }\n" % (_ps_quote(local),
+                                                  _ps_quote(roaming)))
+                     + _everything_script(r"\\srv\share\cache").replace(
+                         _PRO_CLOSED, ""))
+            every_run = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", every],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=120, env=sandboxed)
+            every_out = every_run.stdout + every_run.stderr
+            check("UNSAFE" not in every_out
+                  and "leaves it alone" in every_out
+                  and "1 folder(s) could not be moved" in every_out
+                  and "Done." not in every_out
+                  and not os.path.exists(os.path.join(local, "ESRI",
+                                                      "Index")),
+                  "run in PowerShell, the all-at-once script with the cache "
+                  "on a share moves the other folders and says one was not "
+                  "moved, never Done  <-- pinned defect")
         finally:
             shutil.rmtree(box, ignore_errors=True)
-        ran(ps_start, 9, "the PowerShell script block")
+        ran(ps_start, 14, "the PowerShell script block")
 
     # ------------------------------ Pro 3.8 settings: names and sources
     print("-" * 70)

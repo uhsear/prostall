@@ -825,7 +825,7 @@ command that undoes them.
 
 | Id | Acts on | What it does |
 |---|---|---|
-| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. Also refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). A listing that stops at 30000 entries, or meets a folder it cannot open, is refused too, because a project there would go unseen. PF-06 still warns about such a folder but offers no fix. |
+| AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and for a cache on a share or in OneDrive. Also refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`) within four folder levels of the cache. One deeper than that is not seen, and the undo puts the folder back. A listing that stops at 30000 entries, or meets a folder it cannot open, is refused too, because a project there would go unseen. PF-06 still warns about such a folder but offers no fix. |
 | AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro, keeping any other flag already in the value, such as `SwapEffectUpgradeEnable=1;`. Refused when Pro's exe is not on disk. |
 
 Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
@@ -954,7 +954,7 @@ each card. In "What to do next", each step also has:
 |---|---|---|
 | Leftover session folders (PF-07) | List the session folders with size and project count | No |
 | Leftover session folders (PF-07) | Move session folders older than 7 days aside | Previews first; `$Preview = $false` renames them to `<name>.aside-<time>` and prints the undo. Keeps any folder with a project file and any the report flagged. They still take their disk space until you remove them yourself |
-| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01, and is not offered for a cache on a share or in OneDrive |
+| Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01, with the same four-level look for projects, and is not offered for a cache on a share or in OneDrive |
 | ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
 | Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop, with the same event queries the check runs | Only writes the CSV |
 | Online-only OneDrive files (DL-07) | "Always keep on this device" for each project folder prostall inspected | Downloads the files. Never offered for a folder above `ArcGIS\Projects`. Reports a missing folder or a failed `attrib`, and prints the `attrib -P` undo |
@@ -990,7 +990,8 @@ Pro's files checks that Pro is closed first.
 
 Every step that changes something stops on its own error and says what failed. A rename or move
 that fails never prints "Moved aside" or an undo, and the all-at-once script prints "Done" only when
-every folder moved. The soft reset checks that `reg export` wrote its backup before it renames the
+every folder moved or was not there. A cache it leaves alone, on a share or in OneDrive, counts as
+not moved. The soft reset checks that `reg export` wrote its backup before it renames the
 registry key. The undo lines are built while the script runs, and double any apostrophe in a path,
 so a profile called `o'brien` still gives a line that parses.
 
