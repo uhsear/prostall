@@ -412,7 +412,8 @@ recovery lead for the lost work into the performance section and out of the act-
   absent value is the default mode and not an error. `PowerThrottlingOff` is shown and not graded.
 - **PF-46, Windows and processor.** The Windows 10 warning applies from Pro 3.8, the release whose
   system requirements page was read, and only to client builds below 22000: Windows Server 2019
-  and 2022 are older than that and are listed. AVX and AVX2 are trusted only from build 14393,
+  and 2022 are older than that and are listed. When the Pro release is unknown or older than 3.8,
+  the Windows list is not applied, and a Pass says so instead of claiming the build meets it. AVX and AVX2 are trusted only from build 14393,
   because an older system answers 0 for a feature it does not know. The 4 logical processor floor
   is this tool's reading of Esri's "2 cores with SMT". A hypervisor can hide AVX from a virtual
   machine. An unread core count is shown as unread and is not guessed from the logical count.

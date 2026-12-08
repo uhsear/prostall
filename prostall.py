@@ -1763,7 +1763,8 @@ def decide_platform(build, installation_type, pro_release, cpu):
                      for v in (avx, avx2)]),
             "Native architecture = %s"
             % (("0x%X" % native) if native is not None else "<not read>")]
-    if pro_tuple is not None and pro_tuple >= PRO_OS_RELEASE and build is not None:
+    os_listed = pro_tuple is not None and pro_tuple >= PRO_OS_RELEASE
+    if os_listed and build is not None:
         if installation_type == "Client" and build < MIN_CLIENT_BUILD:
             warns.append("Windows build %s is Windows 10, which Pro %s does "
                          "not list. Pro needs Windows 11." % (build, release))
@@ -1806,11 +1807,20 @@ def decide_platform(build, installation_type, pro_release, cpu):
         outcome, result = "Info", " ".join(infos)
     else:
         outcome = "Pass"
-        result = ("Windows build %s, %d logical processors and %s meet the "
-                  "published requirements." % (
-                      build, logical,
-                      "an x64 processor"
-                      if native == MACHINE_AMD64 else "this architecture"))
+        arch = ("an x64 processor"
+                if native == MACHINE_AMD64 else "this architecture")
+        if os_listed:
+            result = ("Windows build %s, %d logical processors and %s meet "
+                      "the published requirements." % (build, logical, arch))
+        else:
+            result = ("%d logical processors and %s meet the published "
+                      "requirements. The Windows build was not checked "
+                      "against the Windows list, because %s."
+                      % (logical, arch,
+                         "the Pro release is unknown" if pro_tuple is None
+                         else "that list was read for Pro %d.%d and later"
+                         % PRO_OS_RELEASE))
+            seen.append("The Windows list was not applied.")
     return dict(
         cid="PF-46", category="Hardware", status=outcome, title=title,
         measured=outcome == "Warn" or not gaps, result=result, observed=seen,
@@ -6920,10 +6930,20 @@ def self_test():
     check(plat(19045)["status"] == "Warn" and "Windows 11" in
           plat(19045)["result"],
           "Windows 10 build 19045 with Pro 3.8 warns  <-- pinned defect")
+    unknown_pro = plat(19045, pro=None)
     check(plat(19045, pro="3.6.2")["status"] == "Pass"
-          and plat(19045, pro=None)["status"] == "Pass",
+          and unknown_pro["status"] == "Pass",
           "and the same build with Pro 3.6, or an unknown Pro, has no OS "
           "verdict: the list was read for 3.8")
+    check("Windows build 19045" not in unknown_pro["result"]
+          and "Pro release is unknown" in unknown_pro["result"]
+          and "The Windows list was not applied." in unknown_pro["observed"]
+          and "Windows build 26100" in plat()["result"]
+          and "The Windows list was not applied."
+          not in plat()["observed"]
+          and "Pro 3.8 and later" in plat(19045, pro="3.6.2")["result"],
+          "a Pass that skipped the Windows list does not claim the build "
+          "meets the requirements  <-- pinned defect")
     check(plat(21999)["status"] == "Warn" and plat(22000)["status"] == "Pass",
           "the client floor is build 22000")
     check(plat(17763, "Server")["status"] == "Pass"
