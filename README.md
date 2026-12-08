@@ -934,8 +934,8 @@ each card. In "What to do next", each step also has:
 | Leftover session folders (PF-07) | Move session folders older than 7 days aside | Previews first; `$Preview = $false` renames them to `<name>.aside-<time>` and prints the undo. Keeps any folder with a project file and any the report flagged. They still take their disk space until you remove them yourself |
 | Pro local cache (PF-06) | Move the cache aside, as `--apply` does | Renames the folder and prints the undo. Refuses the same folders as AP-01, and is not offered for a cache on a share or in OneDrive |
 | ArcGIS Pro crash files (DL-09) | Zip the crash files onto the Desktop for a support case | Only writes the zip |
-| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop | Only writes the CSV |
-| Online-only OneDrive files (DL-07) | "Always keep on this device" for each project folder prostall inspected | Downloads the files. Never offered for a folder above `ArcGIS\Projects` |
+| Crashes and freezes (DL-13) | Save the events to a CSV on the Desktop, with the same event queries the check runs | Only writes the CSV |
+| Online-only OneDrive files (DL-07) | "Always keep on this device" for each project folder prostall inspected | Downloads the files. Never offered for a folder above `ArcGIS\Projects`. Reports a missing folder or a failed `attrib`, and prints the `attrib -P` undo |
 | Power plan (PF-15) | Switch to High performance | Yes, and prints the command to switch back |
 | Free disk space (PF-13) | List the biggest folders in the profile; open Storage Sense | No |
 | Graphics card (PF-11) | Open Windows graphics settings | No |

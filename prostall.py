@@ -14202,22 +14202,30 @@ def cleanup_scripts(check):
             "$zip\"\n"
             "}"))
     elif cid == "DL-13":
+        # The same queries the check runs, so the CSV holds every event DL-13
+        # can warn on. Application events are kept only when they name Pro.
         out.append((
             "Save these events to a spreadsheet",
-            "Read-only. Saves the Pro crash and freeze events and unexpected "
-            "shutdowns from the last %d days to a CSV file on the Desktop, "
-            "for a support case." % EVENT_WINDOW_DAYS,
+            "Read-only. Saves the events this check reads (Pro crashes and "
+            "freezes, unexpected shutdowns, display, memory and disk errors) "
+            "from the last %d days to a CSV file on the Desktop, for a "
+            "support case." % EVENT_WINDOW_DAYS,
             "& {\n"
-            "    $since = (Get-Date).AddDays(-%d)\n"
             "    $csv = Join-Path ([Environment]::GetFolderPath('Desktop')) "
             "('ArcGISPro-events-{0:yyyyMMdd}.csv' -f (Get-Date))\n"
-            "    $app = Get-WinEvent -FilterHashtable @{LogName='Application'; "
-            "Id=1000,1002; StartTime=$since} -ErrorAction SilentlyContinue |\n"
-            "        Where-Object { $_.Message -match 'ArcGISPro' }\n"
-            "    $sys = Get-WinEvent -FilterHashtable @{LogName='System'; "
-            "Id=41,6008; StartTime=$since} -ErrorAction SilentlyContinue\n"
+            "    $queries = @(\n"
+            + "".join(["        @{Log=%s; XPath=%s}\n"
+                       % (_ps_quote(log), _ps_quote(query))
+                       for log, query in event_queries()]) +
+            "    )\n"
+            "    $events = foreach ($query in $queries) {\n"
+            "        Get-WinEvent -LogName $query.Log -FilterXPath "
+            "$query.XPath -ErrorAction SilentlyContinue |\n"
+            "            Where-Object { $_.LogName -ne 'Application' -or "
+            "$_.Message -match 'ArcGISPro' }\n"
+            "    }\n"
             "    try {\n"
-            "        @($app) + @($sys) | Sort-Object TimeCreated -Descending |\n"
+            "        @($events) | Sort-Object TimeCreated -Descending |\n"
             "            Select-Object TimeCreated, LogName, Id, ProviderName,\n"
             "                @{n='Message'; e={ ($_.Message -split "
             "\"`r?`n\")[0] }} |\n"
@@ -14228,7 +14236,7 @@ def cleanup_scripts(check):
             "$($_.Exception.Message)\"; return\n"
             "    }\n"
             "    Write-Host \"Saved to $csv\"\n"
-            "}" % EVENT_WINDOW_DAYS))
+            "}"))
     elif cid == "DL-07" and [p for p in paths if is_projects_root(p)]:
         # Only the project folders the check measured, quoted whole. A
         # shallower folder would pin every file in the profile.
@@ -14239,16 +14247,34 @@ def cleanup_scripts(check):
             "keep it here, the same as right-clicking it and choosing "
             "\"Always keep on this device\". A stopgap until the projects "
             "move out of OneDrive.",
-            "& {\n"
+            "& {\n" + _QUOTE +
             "    foreach ($Folder in @(%s)) {\n"
             "        if ($Folder -notmatch '\\\\ArcGIS\\\\Projects(\\\\|$)') {\n"
             "            Write-Warning \"$Folder is not a project folder, so it "
             "was not pinned.\"; continue\n"
             "        }\n"
+            "        if (-not (Test-Path -LiteralPath $Folder -PathType "
+            "Container)) {\n"
+            "            Write-Warning \"There is no folder at $Folder, so "
+            "nothing was pinned.\"; continue\n"
+            "        }\n"
             "        attrib +P -U \"$Folder\"\n"
+            "        $top = $LASTEXITCODE\n"
             "        attrib +P -U \"$Folder\\*\" /S /D\n"
-            "        Write-Host \"OneDrive will download and keep everything "
-            "under $Folder.\"\n"
+            "        $under = $LASTEXITCODE\n"
+            "        $undo = 'attrib -P ' + (& $q $Folder) + '; attrib -P ' + "
+            "(& $q ($Folder + '\\*')) + ' /S /D'\n"
+            "        if ($top -ne 0 -or $under -ne 0) {\n"
+            "            Write-Warning \"attrib could not pin everything under "
+            "$Folder (exit codes $top and $under), so some files may still "
+            "be online-only.\"\n"
+            "        } else {\n"
+            "            Write-Host \"OneDrive will download and keep "
+            "everything under $Folder.\"\n"
+            "        }\n"
+            # Clearing the pin keeps the files on disk; OneDrive may free up
+            # their space again later, as it did before.
+            "        Write-Host \"  To undo, run: $undo\"\n"
             "    }\n"
             "}" % ", ".join([_ps_quote(p) for p in roots])))
     elif cid == "PF-15":
@@ -14679,8 +14705,8 @@ def render_html(document):
     if any([cleanup_scripts(c) for n, c in steps]):
         out.append('<p class="tip">To run a script: open Windows PowerShell '
                    'from the Start menu (not as administrator), paste it, '
-                   'and press Enter. Scripts that change anything check that '
-                   'ArcGIS Pro is closed first.</p>')
+                   'and press Enter. Scripts that move Pro\'s folders check '
+                   'that ArcGIS Pro is closed first.</p>')
 
     offered = offered_fixes(document)
     if offered:
@@ -26121,15 +26147,28 @@ def _self_test_body():
           "when there are none, zips them and moves nothing")
     events = script_of("DL-13", "events")
     check(events is not None and "Get-WinEvent" in events
-          and "LogName='Application'" in events
-          and "LogName='System'" in events
-          and "AddDays(-%d)" % EVENT_WINDOW_DAYS in events
+          and all(["@{Log=%s; XPath=%s}" % (_ps_quote(log), _ps_quote(query))
+                   in events for log, query in event_queries()])
           and "Export-Csv" in events and changes_nothing(events),
-          "the events script reads the Application and System logs over the "
-          "same window the check reports, writes a CSV and changes nothing")
+          "the events script runs every query the check runs, over the same "
+          "window, writes a CSV and changes nothing  <-- pinned defect")
+    check(events is not None
+          and all(["EventID=%d" % n in events
+                   for n in (1000, 1002, 1026, 41, 6008, 4101,
+                             LOW_VM_EVENT_ID, 55, 98, 129)
+                   + tuple(DISK_EVENT_IDS)]),
+          "every event id DL-13 can warn on is in the export, so a Warn from "
+          "a disk or display event is not left out of the CSV  "
+          "<-- pinned defect")
     check("Scripts that can help" in sick_html
           and "Scripts that can help" not in healthy_html,
           "scripts are offered only for steps, so a healthy machine gets none")
+    check("Scripts that change anything check" not in sick_html
+          and "Scripts that move Pro's folders check that ArcGIS Pro is "
+          "closed first" in sick_html,
+          "the report claims the Pro-closed check only for the scripts that "
+          "move Pro's folders, which are the ones that make it  "
+          "<-- pinned defect")
     optional = optional_scripts()
     check("Optional clean-up" in healthy_html
           and "Optional clean-up" in sick_html,
@@ -26218,6 +26257,60 @@ def _self_test_body():
     check("O''Brien" in cleanup_scripts(pin_record)[0][2],
           "an apostrophe in the folder name is doubled inside the script's "
           "quotes")
+    pin_code = cleanup_scripts(pin_record)[0][2]
+    check(in_order(pin_code, "Test-Path -LiteralPath $Folder",
+                   'attrib +P -U "$Folder"', "$top = $LASTEXITCODE",
+                   'attrib +P -U "$Folder\\*"', "$under = $LASTEXITCODE",
+                   "if ($top -ne 0 -or $under -ne 0)",
+                   "could not pin everything", "OneDrive will download",
+                   "To undo, run"),
+          "the pin script tests the folder, checks each attrib exit code "
+          "before it reports success, and prints the undo  <-- pinned defect")
+    pin_ps = shutil.which("powershell") if os.name == "nt" else None
+    if not pin_ps:
+        skip(2, "the pin script is run only where powershell.exe is found")
+    else:
+        import subprocess
+        pin_box = tempfile.mkdtemp(prefix="prostall-pin-")
+        try:
+            real_root = os.path.join(pin_box, "ArcGIS", "Projects")
+            os.makedirs(os.path.join(real_root, "Roads"))
+            with io.open(os.path.join(real_root, "Roads", "a.txt"),
+                         "w") as handle:
+                handle.write(u"x")
+            gone_root = os.path.join(pin_box, "gone", "ArcGIS", "Projects")
+            pin_run = cleanup_scripts(make_check(**decide_placeholders(
+                [gone_root, real_root], 9, ["x"])))[0][2]
+            ran_pin = subprocess.run(
+                [pin_ps, "-NoProfile", "-NonInteractive", "-Command", pin_run],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=120)
+            said = ran_pin.stdout + ran_pin.stderr
+            check("There is no folder at %s" % gone_root in said
+                  and "everything under %s" % gone_root not in said,
+                  "run against a folder that is not there, the pin script "
+                  "says so and claims nothing  <-- pinned defect")
+            undo_line = [line.split("To undo, run: ", 1)[1]
+                         for line in ran_pin.stdout.splitlines()
+                         if "To undo, run: " in line]
+            pinned = lambda p: bool(getattr(os.stat(p), "st_file_attributes",
+                                            0) & 0x80000)
+            if not pinned(real_root):
+                skip(1, "attrib +P did not set the pinned bit here (%s)"
+                        % said.strip().replace("\n", " | "))
+            else:
+                subprocess.run(
+                    [pin_ps, "-NoProfile", "-NonInteractive", "-Command",
+                     undo_line[0] if undo_line else "exit 1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    universal_newlines=True, timeout=120)
+                check(len(undo_line) == 1
+                      and not pinned(real_root)
+                      and not pinned(os.path.join(real_root, "Roads", "a.txt")),
+                      "and against a real folder it pins it and prints an "
+                      "undo that clears the pin on the folder and its files")
+        finally:
+            shutil.rmtree(pin_box, ignore_errors=True)
 
     deep_root = r"D:\Parcels 2024\St. Lucie\Acme, Inc\ArcGIS\Projects"
     two_roots = make_check(**decide_placeholders(
