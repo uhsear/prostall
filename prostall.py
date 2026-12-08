@@ -33076,7 +33076,7 @@ def _self_test_body():
               "folders searched, not a 'not checked'  <-- pinned defect"
               % cid)
     gone = sde_machine({"g.sde": sde_bytes("gone1", "sde:sqlserver:gone1")})
-    del gone._blobs[_norm(fav + "\g.sde")]
+    del gone._blobs[_norm(fav + "\\g.sde")]
     gone_rec = by_id(run(gone, opts_with(offline=False))["checks"], "DL-10")
     check(gone_rec["measured"] is False
           and "g.sde could not be read" in _join(gone_rec["observed"]),
