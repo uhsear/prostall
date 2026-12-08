@@ -1959,7 +1959,7 @@ def storage_sense_lines(sense):
 
 
 def decide_placeholders(roots, inspected, placeholders, truncated=False,
-                        sense=None):
+                        sense=None, missed=()):
     """DL-07. Dehydrated Files-On-Demand items under the project tree.
 
     A geodatabase whose component files are split between cloud-only
@@ -1974,8 +1974,14 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
     can dehydrate a project on the system drive, that is a finding of its own:
     the files are local today, and Storage Sense turns them online-only later,
     so a clean placeholder scan must not read as Pass.
+
+    roots are the folders scanned: the default Projects folder and the
+    folder of each recent OneDrive project. missed are project folders that
+    could not be opened. A clean scan with one missed is not a Pass.
     """
     title = "Online-only OneDrive files in project folders"
+    missed_lines = ["Not scanned, the folder could not be opened: %s" % m
+                    for m in missed]
     risk = storage_sense_warns(sense)
     sense_lines = storage_sense_lines(sense)
     sense_impact = ("Storage Sense can turn files that have not been opened "
@@ -2023,7 +2029,7 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
                       + list(placeholders[:15])
                       + (["The scan stopped at its %d-entry limit, so more "
                           "may exist." % inspected] if truncated else [])
-                      + sense_lines),
+                      + missed_lines + sense_lines),
             expected="No dehydrated item anywhere Pro reads a project or a "
                      "geodatabase.",
             impact="Pro freezes while each file downloads, and OneDrive can "
@@ -2061,7 +2067,7 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
                     if truncated else
                     "No online-only files today, but Storage Sense can turn "
                     "files in a OneDrive project online-only."),
-            observed=sense_lines + [scanned],
+            observed=sense_lines + [scanned] + missed_lines,
             expected="No dehydrated items, and no policy that dehydrates a "
                      "project on the system drive.",
             impact=sense_impact, fix=sense_fix, paths=folders or list(roots))
@@ -2078,10 +2084,25 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False,
             fix="In File Explorer, look in the project folders for files with "
                 "a cloud icon (\"available when online\").",
             paths=list(roots))
+    if missed:
+        return dict(
+            cid="DL-07", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check every project folder: %d could not be "
+                   "opened. None of the %d entries inspected under %s was "
+                   "online-only." % (len(missed), inspected,
+                                     "; ".join(roots)),
+            observed=[scanned] + missed_lines + sense_lines,
+            expected="Any project folder fully local, with no Files-On-Demand "
+                     "placeholders.",
+            fix="In File Explorer, look in the folders named above for files "
+                "with a cloud icon (\"available when online\").",
+            paths=list(roots))
     return dict(
         cid="DL-07", category="Storage", dataloss=True, status="Pass",
         title=title,
-        result="No online-only files in the project folders.",
+        result="No online-only files under %s, two folder levels down."
+               % "; ".join(roots),
         observed=[scanned] + sense_lines,
         expected="No dehydrated items.", paths=list(roots))
 
@@ -11272,6 +11293,17 @@ def probe_placeholders(env, facts):
         candidate = ntpath.join(docs, "ArcGIS", "Projects")
         if env.isdir(candidate):
             roots.append(candidate)
+    # The folder of each OneDrive project DL-05 found, as DL-15 scans: a
+    # project in another library or tenant never sits in the default folder.
+    missed = []
+    for path in onedrive_projects(facts) or []:
+        folder = ntpath.dirname(path.replace("/", "\\")).rstrip("\\")
+        # A root's scan reaches the files of each folder directly in it.
+        if not folder or [r for r in roots + missed
+                          if path_within(folder, r) and folder.count("\\")
+                          - r.rstrip("\\").count("\\") <= 1]:
+            continue
+        (roots if env.isdir(folder) else missed).append(folder)
     inspected = 0
     found = []
     truncated = False
@@ -11294,13 +11326,13 @@ def probe_placeholders(env, facts):
             truncated = truncated or cut
         inspected += len(entries)
         for e in entries:
-            if e.attrs & PLACEHOLDER_ATTRS:
+            if e.attrs & PLACEHOLDER_ATTRS and e.path not in found:
                 found.append(e.path)
         for line in unreadable:
             found.append("%s  [unreadable, so its contents were not measured]"
                          % line)
     return decide_placeholders(roots, inspected, found, truncated,
-                               storage_sense_facts(env, facts))
+                               storage_sense_facts(env, facts), missed)
 
 
 def computer_names(env):
@@ -21259,6 +21291,9 @@ def _self_test_body():
         if user is not None:
             reg[ss_user] = user
         tree = {ss_projects: []} if scanned else {}
+        if project and scanned:
+            # DL-07 scans a OneDrive project's own folder too
+            tree[ntpath.dirname(project)] = []
         env = FakeEnv(envvars={"SystemDrive": drive}, reg=reg, tree=tree)
         path = project or ss_projects + r"\Roads\Roads.aprx"
         facts = {"recent": [(path, "x", "ONEDRIVE")]}
@@ -25533,6 +25568,54 @@ def _self_test_body():
     check(probe_placeholders(capped, {})["status"] == "Info",
           "several geodatabases that together overflow the shared budget "
           "are Info, with the later ones left unlisted  <-- pinned defect")
+    # A OneDrive project outside the default folder, as DL-05 lists it: its
+    # own folder is scanned too, as DL-15 scans it.
+    tenant_dir = r"C:\Users\editor\OneDrive - Fabrikam\GIS\Projects"
+    tenant_gdb = tenant_dir + r"\Roads.gdb"
+
+    def tenant_env(attrs):
+        env = fake_healthy()
+        env._tree[_norm(tenant_dir)] = (tenant_dir, [
+            ("Roads.aprx", 900, 1, 0, False), ("Roads.gdb", 0, 1, 0, True)])
+        env._tree[_norm(tenant_gdb)] = (tenant_gdb, [
+            ("a00000001.gdbtable", 4096, 1, attrs, False)])
+        return env
+    tenant_facts = {"recent": [(tenant_dir + r"\Roads.aprx", "t", "ONEDRIVE")]}
+    tenant_record = probe_placeholders(
+        tenant_env(FILE_ATTRIBUTE_RECALL_ON_OPEN), tenant_facts)
+    check(tenant_record["status"] == "Warn"
+          and "a00000001.gdbtable" in _join(tenant_record["observed"])
+          and tenant_dir in tenant_record["paths"],
+          "a dehydrated .gdb file in a recent OneDrive project outside "
+          "Documents\\ArcGIS\\Projects warns, where DL-07 used to pass after "
+          "scanning only the default folder  <-- pinned defect")
+    tenant_clean = probe_placeholders(tenant_env(0), tenant_facts)
+    check(tenant_clean["status"] == "Pass"
+          and tenant_dir in tenant_clean["result"]
+          and projects_dir in tenant_clean["result"],
+          "a clean scan names every folder it scanned in the result")
+    gone_facts = {"recent": [(r"C:\Users\editor\OneDrive - Fabrikam\Gone"
+                              r"\a.aprx", "t", "ONEDRIVE")]}
+    gone_record = probe_placeholders(fake_healthy(), gone_facts)
+    check(gone_record["status"] == "Info"
+          and gone_record["measured"] is False
+          and "Gone" in _join(gone_record["observed"]),
+          "a recent OneDrive project folder that cannot be opened makes a "
+          "clean scan Info, not Pass, and is named")
+    nested = fake_healthy()
+    deep = projects_dir + r"\Roads\Phase2"
+    nested._tree[_norm(projects_dir)][1].append(("Roads", 0, 1, 0, True))
+    nested._tree[_norm(projects_dir + r"\Roads")] = (
+        projects_dir + r"\Roads", [("Phase2", 0, 1, 0, True)])
+    nested._tree[_norm(deep)] = (deep, [
+        ("b.gdbtable", 10, 1, FILE_ATTRIBUTE_RECALL_ON_OPEN, False)])
+    nested_record = probe_placeholders(nested, {"recent": [
+        (projects_dir + r"\Roads\r.aprx", "t", "ONEDRIVE"),
+        (deep + r"\p.aprx", "t", "ONEDRIVE")]})
+    check(nested_record["status"] == "Warn"
+          and nested_record["paths"] == [projects_dir, deep],
+          "a project folder the default scan already covers is not scanned "
+          "twice, and one below its reach is scanned on its own")
     walk = with_project(fake_healthy(), "Roads", [("t", 1, 1, 0, False)])
     all_entries, _, whole = walk.scan(projects_dir, depth=2, limit=500)
     cut_entries, _, cut = walk.scan(projects_dir, depth=2,
