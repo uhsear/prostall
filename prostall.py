@@ -24,14 +24,14 @@ or the one --portal names), the revocation hosts its certificate names (PF-40),
 a PAC script address if Windows has one (PF-35), and up to three database
 servers named in your .sde connection files (only SERVER and INSTANCE are read,
 never a credential). --offline contacts no host.
-The one exception is a folder Pro already uses that lives on a share: a
-project, an add-in folder, TEMP, the cache, the log folder, the administrator
-settings folder, a start-up configuration folder, a redirected AppData folder,
-a conda environment folder or a folder a GIS variable such as GDAL_DATA names.
-Reading it crosses the network, as Pro does, and PF-03 times one listing of a
-project folder there.
-Each such read has a 5-second deadline, and a share that missed it is not
-asked again in the run.
+The one exception is a folder Pro already uses that lives on a share. These
+folders are a project, an add-in folder, TEMP, the cache, the log folder, the
+administrator settings folder, a start-up configuration folder, a redirected
+AppData folder, a conda environment folder or a folder a GIS variable such as
+GDAL_DATA names. Reading one crosses the network, as Pro does. PF-03 times one
+listing of a project folder there.
+Each such read has a 5-second deadline. A share that missed it is not asked
+again in the run.
 
     python prostall.py --self-test
     python prostall.py
@@ -6902,6 +6902,8 @@ def decide_remote_session(session, counts, real_gpus):
         impact="Without a GPU, a remote desktop draws maps on the CPU, and "
                "several Pro sessions on one server compete for it.",
         fix=" ".join([f[2] for f in findings if f[2]]))
+
+
 def _lic_get(values, name):
     """One Licensing value as text, or None when it is absent. Names are not
     case-sensitive in the registry, so they are not here either."""
@@ -13493,6 +13495,8 @@ def probe_envvars(env, facts):
         roots.append(ntpath.join(local, "ESRI", "conda", "envs"))
     return decide_envvars(env.registry_readable() and anchored, found, roots,
                           missing, stalled)
+
+
 def probe_licensing(env, facts):
     version = (facts.get("pro_release") or pro_reg(env, "RealVersion")
                or pro_reg(env, "Version"))
@@ -18822,6 +18826,13 @@ def _self_test_body():
           "a connection file on a share warns")
     check(decide_sde_files([(r"C:\c.sde", "LOCAL")], 12)["status"] == "Warn",
           "and so does a search index caching a dozen copies of them")
+    local_one = [(r"C:\c.sde", "LOCAL")]
+    check(decide_sde_files(local_one, INDEX_MANY_CONNECTIONS)["status"]
+          == "Warn"
+          and decide_sde_files(local_one, INDEX_MANY_CONNECTIONS - 1)["status"]
+          == "Info",
+          "the search index warns at exactly ten cached connection files and "
+          "not at nine  <-- pinned defect")
     off_box = decide_sde_files([(r"\\s\c.sde", "NETWORK")], 0)
     check("more than needed" not in off_box["result"]
           and "1 stored off this computer" in off_box["result"],
@@ -20115,6 +20126,12 @@ def _self_test_body():
     check(plat(19045)["status"] == "Warn" and "Windows 11" in
           plat(19045)["result"],
           "Windows 10 build 19045 with Pro 3.8 warns  <-- pinned defect")
+    check(plat(MIN_AVX_BUILD, pro=None, avx=False)["status"] == "Warn"
+          and plat(MIN_AVX_BUILD - 1, pro=None, avx=False)["status"]
+          == "Info",
+          "a missing AVX is believed from Windows build 14393 on and not "
+          "below it, where the processor read is not trusted  "
+          "<-- pinned defect")
     unknown_pro = plat(19045, pro=None)
     check(plat(19045, pro="3.6.2")["status"] == "Pass"
           and unknown_pro["status"] == "Pass",
@@ -23304,6 +23321,14 @@ def _self_test_body():
     check(len(pro_exe_candidates(both_keys))
           == len(set([c.lower() for c in pro_exe_candidates(both_keys)])),
           "and no candidate path is listed twice")
+    folders_env = FakeEnv(envvars={"ProgramFiles": r"D:\Apps",
+                                   "LOCALAPPDATA": r"C:\Users\e\AppData\Local"},
+                          tree={})
+    check(pro_exe_candidates(folders_env) == [
+        DEFAULT_PRO_EXE, r"D:\Apps\ArcGIS\Pro\bin\ArcGISPro.exe",
+        r"C:\Users\e\AppData\Local\Programs\ArcGIS\Pro\bin\ArcGISPro.exe"],
+          "the exe search tries the default path, then the program files "
+          "folder, then the per-user programs folder  <-- pinned defect")
     absent_pro = FakeEnv(envvars={}, tree={})
     check(pro_exe_path(absent_pro) == DEFAULT_PRO_EXE,
           "with no key and no file, the default path is the one named in the "
@@ -25304,6 +25329,14 @@ def _self_test_body():
         out.split()) and "--no-open" in out,
         "the --report help says --html writes too, and that the page opens "
         "unless --no-open is given  <-- pinned defect")
+    flat_help = " ".join(out.split())
+    check("found a problem (Warn or Fail)" in flat_help
+          and "actually failed" not in flat_help,
+          "the --apply help says a Warn is let through, not only a Fail  "
+          "<-- pinned defect")
+    check("1 to 65535" in flat_help and "at least 1" in flat_help,
+          "the help gives the --sde-port and --timeout ranges that exit 64 "
+          "enforces  <-- pinned defect")
     for told in (" ".join(out.split()), " ".join(__doc__.split())):
         check("an add-in folder, TEMP, the cache, the log folder, the "
               "administrator settings folder, a start-up configuration "
@@ -28010,6 +28043,19 @@ def _self_test_body():
                               run_name="prostall_imported")
     check(callable(imported["main"]),
           "importing the file defines the tool and runs nothing")
+    with open(os.path.abspath(__file__), encoding="utf-8") as own:
+        source_lines = own.read().splitlines()
+
+    def spaced(n):
+        above, before = source_lines[n - 1], source_lines[n - 2]
+        return (above.startswith(("#", "@"))
+                or (above == "" and (before == "" or before.startswith("#"))))
+    crowded = [n + 1 for n, line in enumerate(source_lines)
+               if n > 2 and re.match(r"(def|class) ", line) and not spaced(n)]
+    check(crowded == [],
+          "every top-level def or class has two blank lines above it, or "
+          "follows a banner comment  [lines %s]  <-- pinned defect"
+          % crowded[:5])
 
     # ------------------------------------------ boundaries and defaults, pinned
     print("-" * 70)
@@ -30139,6 +30185,15 @@ def _self_test_body():
           in older["impact"],
           "a log written three days ago in a local folder is Info, and the "
           "cost named applies only while the monitor is open and logging")
+    def log_age(days, size=0):
+        return decide_logs(local_logs, "Documents", "LOCAL", True, 1, size,
+                           days, False, [], [])["status"]
+    check(log_age(LOG_RECENT_DAYS - 1) == "Info"
+          and log_age(LOG_RECENT_DAYS) == "Pass"
+          and log_age(LOG_RECENT_DAYS, LOG_BIG_BYTES) == "Pass"
+          and log_age(LOG_RECENT_DAYS, LOG_BIG_BYTES + 1) == "Info",
+          "a log is recent below seven days old and not at seven, and a "
+          "total is big above the limit and not at it  <-- pinned defect")
     in_onedrive = logs_of(logs_env(
         envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
         docs=r"C:\Users\editor\OneDrive\Documents",
@@ -33466,7 +33521,7 @@ def _self_test_body():
     readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "README.md")
     if not os.path.isfile(readme_path):
-        skip(5, "README.md is not beside this copy of prostall.py")
+        skip(9, "README.md is not beside this copy of prostall.py")
     else:
         readme_start = tally()
         handle = open(readme_path, "rb")
@@ -33508,7 +33563,42 @@ def _self_test_body():
               "the README bounds a TCP connect at four times --timeout in the "
               "intro, the --timeout row and the DL-10 row, and says PF-57 "
               "looks up only the portal host again  <-- pinned defect")
-        ran(readme_start, 5, "the README block")
+        flat = " ".join(readme.split())
+        with_paths = sorted(set(
+            c["id"] for c in run(fake_sick(), opts_with())["checks"]
+            if c["paths"]))
+        documented = ["DL-07", "DL-09", "PF-06", "PF-30"]
+        check(set(with_paths) <= set(documented)
+              and "DL-07, DL-09, PF-06 and PF-30 fill it" in flat
+              and "except for DL-07, DL-09, PF-06 and PF-30" in flat,
+              "the README names every check that fills paths, and a check "
+              "that fills it without being named fails  [%s]  "
+              "<-- pinned defect" % ", ".join(with_paths))
+        check("Run it unelevated by default" in flat
+              and "under the editor's own account" in flat
+              and flat.index("Account being checked [DL-00]")
+              < flat.index("Where projects are stored [DL-05]"),
+              "the README says when to run elevated and with which account, "
+              "and its sample report lists DL-00 before DL-05  "
+              "<-- pinned defect")
+        check("found a problem (`Warn` or `Fail`)" in flat
+              and "1 to 65535" in flat and "at least 1" in flat
+              and "less than 32 GB free, or less than 10% free" in flat
+              and "ARCTMPDIR, the registry TEMP and TMP values" in flat
+              and "then Esri's default (backups on, every 5 minutes)" in flat
+              and "`%ProgramFiles%\\ArcGIS\\Pro`" in flat
+              and "twenty gigabyte" not in flat,
+              "the README rows state the --apply gate, both option ranges, "
+              "the PF-13 either-or rule and volumes, the DL-03 default and "
+              "the Pro search folders  <-- pinned defect")
+        check("all %d checks" % len(check_ids()) in flat
+              and "other forty checks" not in flat
+              and "characters further down" not in flat
+              and readme.count("GDAL_DATA names") == 1,
+              "the README states the real check count, no stale intro "
+              "wording, and lists the folders read on a share once  "
+              "<-- pinned defect")
+        ran(readme_start, 9, "the README block")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
@@ -33889,11 +33979,12 @@ def _parse(argv):
                "servers named in your .sde connection files (up to three; "
                "only SERVER and INSTANCE are read, never a credential). "
                "--offline contacts no host. Prostall also reads a folder "
-               "Pro already uses that lives on a share (a project, an "
+               "Pro already uses that lives on a share. These folders are "
+               "a project, an "
                "add-in folder, TEMP, the cache, the log folder, the "
                "administrator settings folder, a start-up configuration "
                "folder, a redirected AppData folder, a conda environment "
-               "folder or a folder a GIS variable such as GDAL_DATA names). "
+               "folder or a folder a GIS variable such as GDAL_DATA names. "
                "On Windows without administrator rights it asks Windows "
                "once (a UAC prompt) to read Defender's exclusion list, and "
                "--no-elevate skips that prompt.")
@@ -33928,8 +34019,8 @@ def _parse(argv):
                          "servers named in your .sde connection files.")
     ap.add_argument("--sde-port", dest="sde_port", type=int, default=SDE_PORT,
                     metavar="PORT",
-                    help="port for the geodatabase probe (default %d)"
-                         % SDE_PORT)
+                    help="port for the geodatabase probe, 1 to 65535 "
+                         "(default %d)" % SDE_PORT)
     ap.add_argument("--portal", metavar="HOST", default=PORTAL,
                     help="TCP-probe this portal host on 443, check the hosts "
                          "its certificate names for revocation (PF-40), and "
@@ -33941,12 +34032,13 @@ def _parse(argv):
                          "revocation host. The checks that need one are "
                          "reported as not checked.")
     ap.add_argument("--timeout", type=int, default=TIMEOUT_MS, metavar="MS",
-                    help="bound on each network probe in milliseconds "
-                         "(default %d)" % TIMEOUT_MS)
+                    help="bound on each network probe in milliseconds, at "
+                         "least 1 (default %d)" % TIMEOUT_MS)
     ap.add_argument("--apply", action="store_true",
                     help="run the gated fixes. Off by default. Each one is "
-                         "refused unless its check actually failed, prints its "
-                         "own undo, and never deletes anything.")
+                         "refused unless its check found a problem (Warn or "
+                         "Fail), prints its own undo, and never deletes "
+                         "anything.")
     return ap.parse_args(argv)
 
 
