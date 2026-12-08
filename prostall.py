@@ -602,7 +602,9 @@ def parse_recent_projects(text):
 
     Pro stores the list in user.config as an array of "path|" strings. Anything
     after the bar is ignored and anything that is not an .aprx path is dropped.
-    Malformed XML is an empty list, as in parse_user_config.
+    Malformed XML is an empty list, as in parse_user_config. Esri does not
+    document the setting, so it is internal and may change, and older Pro
+    releases never wrote one: absent is an empty list.
     """
     from xml.etree import ElementTree
 
@@ -839,14 +841,21 @@ def decide_session(me, profile, current_has_data, others, unreadable,
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
 
-def decide_backup(config_path, settings, home_class):
+def decide_backup(config_path, settings, home_class, pro_version=None):
     """DL-03. The project backup interval, and what it does not protect.
 
     Editors read "Create backups of project" as an autosave for their edits; it
     backs up the project file and nothing else, so a stranded version state is
-    stranded regardless of this setting. On a network or synced home folder a
-    short interval is also a recurring multi-second stall, which is the pause
-    the editor calls "the refresh".
+    stranded regardless of this setting. On a network home folder a short
+    interval is also a recurring multi-second stall, which is the pause the
+    editor calls "the refresh". That is inferred, not stated by Esri: the
+    .backups folder sits in the project's home folder, so it lands on the
+    share (UNCONFIRMED).
+
+    A OneDrive home folder does not warn. Esri's save-a-project page says the
+    backup of a OneDrive project stays on this computer and is not synced. The
+    page is stamped "latest", which is 3.8, so that is assumed from Pro 3.8 and
+    reported as unconfirmed for an older or unreadable version.
     """
     title = "Project backup setting"
     if not config_path:
@@ -880,22 +889,30 @@ def decide_backup(config_path, settings, home_class):
     except (TypeError, ValueError):
         minutes = 0
     status = "Info"
-    # A short interval plus a remote home folder is the combination that
+    # A short interval plus a network home folder is the combination that
     # stalls. Either one alone is a setting, not a finding.
-    if (str(enabled) == "True" and 0 < minutes <= 5
-            and home_class in ("NETWORK", "ONEDRIVE")):
+    if str(enabled) == "True" and 0 < minutes <= 5 and home_class == "NETWORK":
         status = "Warn"
+    mm = major_minor(pro_version)
+    from_3_8 = bool(mm) and tuple(int(n) for n in mm.split(".")) >= (3, 8)
     if status == "Warn":
         result = ("Pro backs up the project every %d minutes to a folder "
-                  "that is not on this computer, which causes a short "
-                  "freeze each time." % minutes)
+                  "on the network share that holds the project, which causes "
+                  "a short freeze each time." % minutes)
         fix = ("In Pro, open Project > Options > General > \"Create "
                "backups of project\". Set the interval to 15 minutes or "
                "more, or turn backups off while the project is on a network "
-               "or OneDrive folder. Tell the editor this setting does not "
+               "folder. Tell the editor this setting does not "
                "save their edits.")
     elif str(enabled) == "True":
         result = "Project backups are on, every %s minutes." % interval
+        if home_class == "ONEDRIVE":
+            result += (" The project is in OneDrive, and on Pro 3.8 or "
+                       "later the backups stay on this computer and are "
+                       "not synced." if from_3_8 else
+                       " The project is in OneDrive. Whether the backups "
+                       "stay on this computer is unconfirmed for this "
+                       "version of Pro.")
         fix = ""
     elif enabled is None:
         result = ("The backup setting is not written in user.config, so Pro "
@@ -912,11 +929,14 @@ def decide_backup(config_path, settings, home_class):
                   cfg_line(settings, "SaveProProjectLimit"),
                   "recent project storage: %s" % home_class,
                   "user.config: %s" % config_path],
-        expected="Understood as a project-file backup only. On a network or "
-                 "synced home folder an interval of five minutes or less is a "
-                 "recurring multi-second stall.",
-        impact="This backup copies the project file only. It does not protect "
-               "the edits themselves, so it will not bring back lost edits.",
+        expected="Understood as a project-file backup only. When the home "
+                 "folder is on a network share, the backup folder is on the "
+                 "share too (inferred, UNCONFIRMED by Esri), so an interval "
+                 "of five minutes or less is a recurring multi-second stall.",
+        impact="This backup copies the project file only, with no spatial "
+               "data edits, and none is made for a read-only project. It "
+               "does not protect the edits themselves, so it will not bring "
+               "back lost edits.",
         fix=fix,
         detail="Read-only parse. Hand-editing user.config is unsupported and "
                "is overwritten the next time Pro saves settings.")
@@ -3306,10 +3326,15 @@ class Env(object):
 
     def stat_file(self, path):
         """(mtime, attributes) of a file, or None. Never reads its contents,
-        so it does not download an online-only file."""
+        so it does not download an online-only file. A folder is None, and so
+        is a path os.stat rejects (an embedded NUL raises ValueError). A dead
+        share can still block the stat: callers cap how many paths they ask
+        about."""
         try:
             st = os.stat(path)
-        except OSError:
+        except (OSError, ValueError):
+            return None
+        if (st.st_mode & 0o170000) == 0o040000:
             return None
         return st.st_mtime, getattr(st, "st_file_attributes", 0)
 
@@ -3741,6 +3766,11 @@ def cache_problem(env, path, names):
     return cache_target_problem(path, protected_folders(env), names)
 
 
+# The most paths recent_projects will stat. Pro's list held 22 on the machine
+# this was written on. A dead share can stall one stat for many seconds, so the
+# budget bounds the worst case; paths past it are not looked at.
+RECENT_STAT_BUDGET = 24
+
 SOURCE_PRO = "Pro's recent-project list"
 SOURCE_LINKS = "Windows shortcuts"
 SOURCE_FOLDER = "a scan of the default project folder"
@@ -3802,7 +3832,9 @@ def recent_projects(env, limit=12):
     missing: the project was deleted, or its drive letter is no longer
     mapped. Nothing was measured about it, so it is left out of the entries
     and named in info["missing"]. Otherwise it would count as a local
-    project and take one of the slots PF-22 reads.
+    project and take one of the slots PF-22 reads. Stats stop once limit
+    entries are kept, and after RECENT_STAT_BUDGET stats, so a long list of
+    dead paths cannot stall the run.
 
     Ranked in three tiers. A project with a shortcut comes first, by the
     shortcut's time. A project only in Pro's list follows, in Pro's own order,
@@ -3844,16 +3876,6 @@ def recent_projects(env, limit=12):
         for e in entries:
             if not e.isdir and e.name.lower().endswith(".aprx"):
                 add(e.path, None, e.mtime, e.attrs, SOURCE_FOLDER)
-    missing = []
-    for key, item in list(merged.items()):
-        if (item["attrs"] is None
-                and path_class(item["path"], onedrive, network) != "NETWORK"):
-            seen = env.stat_file(item["path"])
-            if seen:
-                item["mtime"], item["attrs"] = seen
-            else:
-                missing.append(item["path"])
-                del merged[key]
     position = {}
     for index, path in enumerate(pro_list):
         position.setdefault(ntpath.normcase(path), index)
@@ -3865,7 +3887,26 @@ def recent_projects(env, limit=12):
             return (0, -item["opened"])
         return (1, position.get(ntpath.normcase(item["path"]), len(position)))
 
-    ranked = sorted(merged.values(), key=rank)[:limit]
+    # Only a folder-scan entry's rank uses mtime, and it already has one, so
+    # the order is known before any stat. Stats stop at the limit and at
+    # RECENT_STAT_BUDGET; an entry past the budget is not looked at at all.
+    missing = []
+    ranked = []
+    stats = 0
+    for item in sorted(merged.values(), key=rank):
+        if len(ranked) >= limit:
+            break
+        if (item["attrs"] is None
+                and path_class(item["path"], onedrive, network) != "NETWORK"):
+            if stats >= RECENT_STAT_BUDGET:
+                continue
+            stats += 1
+            seen = env.stat_file(item["path"])
+            if not seen:
+                missing.append(item["path"])
+                continue
+            item["mtime"], item["attrs"] = seen
+        ranked.append(item)
     entries = []
     for item in ranked:
         when = item["opened"] or item["mtime"]
@@ -3928,7 +3969,8 @@ def probe_backup(env, facts):
     facts["settings"] = settings
     recent = facts.get("recent") or []
     home = recent[0][2] if recent else "unknown"
-    return decide_backup(path, settings, home)
+    return decide_backup(path, settings, home,
+                         env.reg(PRO_REG_KEY, "Version"))
 
 
 def probe_storage(env, facts):
@@ -6219,6 +6261,7 @@ class FakeEnv(Env):
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
         self.zip_reads = []
+        self.stat_calls = []
         self.written = []
 
     def now(self):
@@ -6306,6 +6349,7 @@ class FakeEnv(Env):
     def stat_file(self, path):
         parent = _norm(ntpath.dirname(path.replace("/", "\\")))
         leaf = ntpath.basename(path.replace("/", "\\")).lower()
+        self.stat_calls.append(path)
         for name, _size, age_days, attrs, is_dir in self._tree.get(
                 parent, ("", []))[1]:
             if name.lower() == leaf and not is_dir:
@@ -7222,9 +7266,58 @@ def _self_test_body():
           "no settings file: the backup interval is undetermined, not healthy")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
-                        "ONEDRIVE")["status"] == "Warn",
-          "a three-minute backup onto synced storage is the stall the editor "
+                        "NETWORK")["status"] == "Warn",
+          "a three-minute backup onto a share is the stall the editor "
           "calls a refresh")
+    five_minutes = {"CreateProjectBackups": "True",
+                    "CreateProjectBackupsIntervalMinutes": "5"}
+    onedrive_38 = decide_backup("c", five_minutes, "ONEDRIVE", "3.8")
+    check(onedrive_38["status"] == "Info"
+          and "stay on this computer and are not synced"
+          in onedrive_38["result"],
+          "a five-minute backup of a OneDrive project on Pro 3.8 does not "
+          "warn, because Esri says that backup stays local  "
+          "<-- pinned defect")
+    check(all(decide_backup("c", five_minutes, "ONEDRIVE", v)["status"]
+              == "Info" and "stay on this computer and are not synced"
+              in decide_backup("c", five_minutes, "ONEDRIVE", v)["result"]
+              for v in ("3.8.0.4371", "3.10", "4.0")),
+          "and a later release, and a full version string, count as 3.8")
+    for version in ("3.6", None, "not a version"):
+        onedrive_old = decide_backup("c", five_minutes, "ONEDRIVE", version)
+        check(onedrive_old["status"] == "Info"
+              and "unconfirmed for this version" in onedrive_old["result"]
+              and "not synced" not in onedrive_old["result"],
+              "OneDrive with Pro %r is Info and says the location is "
+              "unconfirmed for this version, not a claim either way"
+              % (version,))
+    check(decide_backup("c", five_minutes, "NETWORK", "3.8")["status"]
+          == "Warn"
+          and decide_backup("c", five_minutes, "NETWORK", "3.6")["status"]
+          == "Warn"
+          and decide_backup("c", five_minutes, "NETWORK")["status"] == "Warn",
+          "a share home folder still warns on every version, including an "
+          "unknown one")
+    check(decide_backup("c", five_minutes, "LOCAL", "3.8")["status"] == "Info"
+          and decide_backup("c", five_minutes, "LOCAL")["status"] == "Info"
+          and "unconfirmed" not in decide_backup("c", five_minutes, "LOCAL",
+                                                 "3.8")["result"],
+          "a local home folder is Info, as before, and carries no OneDrive "
+          "note")
+    off_in_onedrive = decide_backup("c", {"CreateProjectBackups": "False"},
+                                    "ONEDRIVE", "3.8")
+    check(off_in_onedrive["result"] == "Project backups are off.",
+          "backups off in a OneDrive project say only that they are off")
+    check("read-only" in onedrive_38["impact"]
+          and "spatial data edits" in onedrive_38["impact"],
+          "the impact line carries Esri's two limits: no spatial data edits, "
+          "and none for a read-only project")
+    check("network or" not in decide_backup("c", five_minutes,
+                                            "NETWORK")["fix"]
+          and "OneDrive" not in decide_backup("c", five_minutes,
+                                              "NETWORK")["fix"],
+          "and the fix no longer tells the editor to leave OneDrive for a "
+          "backup that stays local")
     check(decide_backup("c", {"CreateProjectBackups": "True",
                               "CreateProjectBackupsIntervalMinutes": "3"},
                         "LOCAL")["status"] == "Info",
@@ -7242,8 +7335,8 @@ def _self_test_body():
                                    "CreateProjectBackupsIntervalMinutes":
                                    minutes}, home)
 
-    check(backup("True", "5", "ONEDRIVE")["status"] == "Warn"
-          and "every 5 minutes" in backup("True", "5", "ONEDRIVE")["result"],
+    check(backup("True", "5", "NETWORK")["status"] == "Warn"
+          and "every 5 minutes" in backup("True", "5", "NETWORK")["result"],
           "five minutes is still the stall: the interval is inclusive  "
           "<-- pinned defect")
     check(backup("True", "6", "ONEDRIVE")["status"] == "Info"
@@ -7277,6 +7370,191 @@ def _self_test_body():
                              (r"C:\GIS\b.aprx", "2026-01-01 00:00", "LOCAL")])
     check(remote["status"] == "Fail", "one project on a share fails the check")
     check("remote=1 of 2" in remote["detail"], "and the detail counts them")
+
+    # DL-05: Pro's own RecentProjects list, merged with the Documents scan.
+    config_xml = (
+        '<?xml version="1.0" encoding="utf-8"?><configuration><userSettings>'
+        '<ArcGIS.Desktop.Settings>'
+        '<setting name="RecentProjects" serializeAs="Xml"><value>'
+        '<ArrayOfString xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+        ' xmlns:xsd="http://www.w3.org/2001/XMLSchema">%s</ArrayOfString>'
+        '</value></setting></ArcGIS.Desktop.Settings></userSettings>'
+        '</configuration>')
+
+    def recent_env(strings, extra=()):
+        stand_in = fake_healthy()
+        stand_in._text[_norm(r"C:\Users\editor\user.config")] = (
+            config_xml % "".join("<string>%s</string>" % s for s in strings))
+        for folder, children in extra:
+            stand_in._tree[_norm(folder)] = (folder, children)
+        return stand_in
+
+    a_path = r"C:\GIS_Work\a.aprx"
+    b_path = r"C:\Users\editor\OneDrive - Contoso\P\b.aprx"
+    c_path = r"\\fs01\gis\c.aprx"
+    roads = r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx"
+    disk = [(r"C:\Users\editor\OneDrive - Contoso\P",
+             [("b.aprx", 1000, 5, 0, False)]),
+            (r"\\fs01\gis", [("c.aprx", 1000, 1, 0, False)])]
+    pro_env = recent_env([a_path + "|", b_path + "|", c_path + "|"], disk)
+    found, found_info = recent_projects(pro_env)
+    missing = found_info["missing"]
+    check([p for p, _w, _c in found] == [b_path, c_path, roads]
+          and [c for _p, _w, c in found] == ["ONEDRIVE", "NETWORK", "LOCAL"],
+          "Pro's list comes first and in its own order, then the Documents "
+          "project it does not list, whatever the file times say  "
+          "<-- pinned defect")
+    check(missing == [a_path],
+          "a listed project that is not a file is returned as missing, "
+          "not dropped and not counted")
+    facts = {}
+    storage = probe_storage(pro_env, facts)
+    check(facts["recent"] == found
+          and a_path not in [p for p, _w, _c in facts["recent"]],
+          "the probe keeps on-disk entries as three-part tuples, which the "
+          "other checks unpack, and the missing ones apart from them")
+    check(storage["status"] == "Fail" and "remote=2 of 3" in storage["detail"]
+          and storage["result"].startswith("2 of 3 recent project(s)")
+          and "file not found or drive not connected" in _join(
+              storage["observed"])
+          and a_path in _join(storage["observed"]),
+          "DL-05 judges the share and the OneDrive project the Documents "
+          "scan never saw, counts only what is on disk, and lists the "
+          "missing one  <-- pinned defect")
+    pro_env.zip_reads[:] = []
+    probe_aprx(pro_env, {"recent": found, "pro_running": False})
+    check(a_path not in pro_env.zip_reads and len(pro_env.zip_reads) == 3,
+          "the project file of a missing entry is never opened")
+
+    dup_env = recent_env([roads.upper() + "|",
+                          roads.replace("\\", "/") + "|", roads + "|"])
+    dup_found, dup_info = recent_projects(dup_env)
+    check(len(dup_found) == 1 and dup_info["missing"] == []
+          and dup_env.stat_calls == [],
+          "a project listed three times, in other case and with forward "
+          "slashes, and also found by the Documents scan, is counted once "
+          "and not stat'ed, because the scan already measured it  "
+          "<-- pinned defect")
+    bare_env = recent_env([c_path], disk)
+    check([p for p, _w, _c in recent_projects(bare_env)[0]][:1] == [c_path],
+          "a string with no '|' is still a project")
+    check(parse_recent_projects(config_xml % (
+              "<string>%s|2026</string><string>%s</string>"
+              "<string>C:\\notes.txt|</string><string></string>"
+              % (a_path, b_path))) == [a_path, b_path],
+          "the suffix after '|' is dropped, and an entry that is not an "
+          ".aprx or is empty is left out")
+    check(parse_recent_projects(None) == [] and parse_recent_projects("") == []
+          and parse_recent_projects(USER_CONFIG_XML % ("a", "b", "c", "d"))
+          == [],
+          "no text, or a user.config with no RecentProjects (an older Pro), "
+          "is an empty list")
+    check(parse_recent_projects(config_xml % "") == []
+          and parse_recent_projects(config_xml % "<string/>") == [],
+          "an empty array, or a string with no text, is an empty list")
+    check(parse_recent_projects('<?xml version="1.0"?><configuration>'
+                                '&undefined;</configuration>') == []
+          and parse_recent_projects("<configuration><setting") == [],
+          "an undefined entity or truncated XML is an empty list, not a "
+          "traceback  <-- pinned defect")
+    twice = (config_xml % ("<string>%s|</string>" % a_path)).replace(
+        "</ArcGIS.Desktop.Settings>",
+        '<setting name="RecentProjects"><value><ArrayOfString><string>%s|'
+        '</string></ArrayOfString></value></setting>'
+        '</ArcGIS.Desktop.Settings>' % b_path)
+    check(parse_recent_projects(twice) == [a_path],
+          "when the setting appears twice the first one wins")
+    entity_env = recent_env([a_path])
+    entity_env._text[_norm(r"C:\Users\editor\user.config")] = (
+        '<?xml version="1.0"?><configuration>&undefined;</configuration>')
+    check(recent_projects(entity_env)[1]["missing"] == []
+          and [p for p, _w, _c in recent_projects(entity_env)[0]] == [roads],
+          "a user.config that does not parse leaves the Documents scan "
+          "alone")
+    older = fake_healthy()
+    check(recent_projects(older)[0] == recent_projects(fake_healthy())[0]
+          and recent_projects(older)[1]["missing"] == []
+          and [p for p, _w, _c in recent_projects(older)[0]] == [roads],
+          "a Pro with no RecentProjects setting behaves as before")
+    no_config = fake_healthy()
+    no_config._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")].pop(
+        "UserConfigLocationRoaming")
+    no_config._env.pop("APPDATA")
+    check([p for p, _w, _c in recent_projects(no_config)[0]] == [roads],
+          "with no user.config at all the Documents scan still answers")
+
+    only_missing_env = recent_env([a_path + "|"],
+                                  [(r"C:\Users\editor\Documents\ArcGIS"
+                                    r"\Projects", [])])
+    om_found, om_info = recent_projects(only_missing_env)
+    only_missing = decide_storage(om_found, om_info)
+    check(om_found == [] and om_info["missing"] == [a_path]
+          and only_missing["status"] == "Info"
+          and only_missing["measured"] is False
+          and "file not found or drive not connected" in _join(
+              only_missing["observed"])
+          and "no recently opened project" not in only_missing["result"],
+          "when everything Pro lists is gone the check is Info and "
+          "unmeasured, and says so instead of 'none found'")
+    nothing = decide_storage([], {"missing": []})
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "no recently opened project was found" in nothing["result"],
+          "'none found' only when both lists are empty")
+    mixed = decide_storage([(r"C:\GIS\a.aprx", "2026-01-01 00:00", "LOCAL")],
+                           {"missing": [a_path]})
+    check(mixed["status"] == "Pass" and "could not be found" in mixed["result"]
+          and "file not found or drive not connected" in _join(
+              mixed["observed"]),
+          "a local project plus a missing one is a Pass that mentions the "
+          "missing one")
+
+    many = ["C:\\GIS\\p%d.aprx|" % n for n in range(15)]
+    capped = recent_env(many, [("C:\\GIS", [("p%d.aprx" % n, 10, n, 0, False)
+                                            for n in range(15)])])
+    check(len(recent_projects(capped)[0]) == 12 and len(capped.stat_calls)
+          == 12,
+          "the list is cut at the limit of 12, and no path past it is "
+          "stat'ed")
+    ghosts = recent_env(["C:\\gone\\g%d.aprx|" % n for n in range(40)])
+    ghost_missing = recent_projects(ghosts)[1]["missing"]
+    check(len(ghosts.stat_calls) == RECENT_STAT_BUDGET
+          and len(ghost_missing) == RECENT_STAT_BUDGET,
+          "a long list of dead paths costs at most RECENT_STAT_BUDGET stats, "
+          "because one dead share can stall a stat for many seconds")
+    folder_env = recent_env([r"C:\GIS\sub.aprx|"],
+                            [(r"C:\GIS", [("sub.aprx", 0, 1, 0, True)])])
+    check(recent_projects(folder_env)[1]["missing"] == [r"C:\GIS\sub.aprx"],
+          "a listed path that is a folder is not a project on disk")
+
+    real = Env()
+    here = os.path.abspath(__file__)
+    check(isinstance(real.stat_file(here)[0], float)
+          and real.stat_file(os.path.dirname(here)) is None
+          and real.stat_file(here + ".nowhere") is None
+          and real.stat_file("bad\0name") is None,
+          "the real stat answers a time for a file, and None for a folder, "
+          "a missing path and a path the OS refuses")
+
+    # DL-03 reads the Pro version for itself, from the registry.
+    backup_env = fake_sick()
+    backup_facts = {"recent": [(b_path, "2026-01-01 00:00", "ONEDRIVE")]}
+    backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.8"
+    in_38 = probe_backup(backup_env, backup_facts)
+    check(in_38["status"] == "Info"
+          and "stay on this computer and are not synced" in in_38["result"],
+          "probe_backup hands the registry's Pro version to the decision: "
+          "3.8 and OneDrive is no warning  <-- pinned defect")
+    backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.4"
+    check("unconfirmed for this version"
+          in probe_backup(backup_env, backup_facts)["result"],
+          "and 3.4 is unconfirmed")
+    backup_env._reg[_norm(PRO_REG_KEY)].pop("Version")
+    check("unconfirmed for this version"
+          in probe_backup(backup_env, backup_facts)["result"],
+          "and an unreadable version is unconfirmed, not a claim")
+    check(probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
+          ["status"] == "Warn",
+          "while a share home folder still warns")
 
     check(decide_kfm(None, None, [])["status"] == "Info",
           "an unreadable Documents path leaves redirection undetermined")
@@ -8399,7 +8677,7 @@ def _self_test_body():
     document = run(env, opts)
     got = dict([(c["id"], c["status"]) for c in document["checks"]])
     expected_run = {
-        "DL-00": "Pass", "DL-03": "Warn", "DL-05": "Fail", "DL-06": "Fail",
+        "DL-00": "Pass", "DL-03": "Info", "DL-05": "Fail", "DL-06": "Fail",
         "DL-07": "Warn", "DL-08": "Warn", "DL-09": "Warn", "DL-10": "Fail",
         "DL-11": "Warn", "DL-12": "Warn", "PF-04": "Info", "PF-05": "Warn",
         "PF-06": "Warn", "PF-07": "Warn", "PF-08": "Warn", "PF-11": "Warn",

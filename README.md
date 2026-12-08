@@ -344,8 +344,8 @@ silent edit loss outranks every performance finding.
 | Id | What it measures |
 |---|---|
 | DL-00 | Whether the tool is running as the account that actually edits. The running profile is the folder `USERPROFILE` names, not the user name, so `jsmith.CORP` and `jsmith.000` are handled. It fails only when another profile carries the Pro data and the running one does not. Two profiles with Pro data, or a profile this account could not read, is `Info`. |
-| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. |
-| DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. |
+| DL-05 | Where the recently opened projects live: local disk, a share, or a synced folder. It reads Pro's recent-project list, the Windows `.aprx` shortcuts and the default project folder. A listed project that is not on disk is shown as not checked and left out of the counts. |
+| DL-03 | The project backup interval, and that it is not an edit autosave. It copies the project file, never the edit session. It warns only for a share. A OneDrive project's backups stay on the computer from Pro 3.8, which is Esri's statement and is reported as unconfirmed for older or unreadable versions. |
 | DL-04 | Whether Windows may turn off each physical network adapter that is up, to save power. |
 | DL-06 | Whether Documents is redirected into OneDrive by Known Folder Move. |
 | DL-07 | Dehydrated Files-On-Demand placeholders anywhere under the project tree, read from the recall attribute bits, including the component files inside each `.gdb`. A junction or symbolic link is not a placeholder. A scan that reaches its 3000-entry limit is `Info`, never `Pass`. |
@@ -691,15 +691,18 @@ so a profile called `o'brien` still gives a line that parses.
   wrong elapsed time.
 - It finds recently opened projects from three places: Pro's own `RecentProjects` list in
   `user.config`, the `.aprx` shortcuts in `%APPDATA%\Microsoft\Windows\Recent`, and a scan of
-  `Documents\ArcGIS\Projects`. Pro keeps no list in the registry. A project that appears in none
-  of them is not seen. When only the folder scan found projects, DL-05 is `Info` and says which
-  folder it scanned instead of passing. A project file that OneDrive has not downloaded is listed
-  but never opened, so PF-22 reports it as online-only and unread. Projects with a shortcut rank
-  first, by the shortcut's time. Projects only in Pro's list follow in Pro's own order, because a
-  share path is never stat-ed and has no time. Projects only the folder scan found rank last, so
-  they never push a listed project past the limit of 12. A listed project whose file cannot be found
-  (deleted, or on a drive letter that is no longer mapped) is left out of the ranking. DL-05 names it
-  as not checked and passes only for the projects it measured, so it cannot fill a PF-22 slot.
+  `Documents\ArcGIS\Projects`. Pro keeps no list in the registry. Esri does not document
+  `RecentProjects`, so it can change, and an older Pro that does not write it gives an empty list.
+  A project that appears in none of them is not seen. When only the folder scan found projects,
+  DL-05 is `Info` and says which folder it scanned instead of passing. A project file that OneDrive
+  has not downloaded is listed but never opened, so PF-22 reports it as online-only and unread.
+  Projects with a shortcut rank first, by the shortcut's time. Projects only in Pro's list follow in
+  Pro's own order, because a share path is never stat-ed and has no time. Projects only the folder
+  scan found rank last, so they never push a listed project past the limit of 12. Each listed path
+  is checked with one file stat, at most 24 of them, and never opened. A listed project whose file
+  cannot be found (deleted, or on a drive letter that is no longer mapped) is left out of the
+  ranking. DL-05 names it as not checked and passes only for the projects it measured, so it cannot
+  fill a PF-22 slot.
 - It does not diagnose a network. `DL-10` says the host answered in so many milliseconds, and PF-03
   says how long a share took to list a folder. Why it was slow is somebody else's tool.
 - Branch coverage of the self-test is 100% on Windows (Python 3.13, `coverage run --branch`). The
