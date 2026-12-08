@@ -344,6 +344,26 @@ from a command prompt with Pro closed. To add options to every run, such as `--s
 Options typed after it on a command line are passed through, for example
 `prostall.bat --no-open`.
 
+From PowerShell, use **`prostall.ps1`**. It does the same as `prostall.bat`: it finds the same
+Python in the same order, refuses `--apply`, writes the reports to
+`%LOCALAPPDATA%\prostall\reports` and prints the same one-line result. It does not wait for a key.
+It runs in Windows PowerShell 5.1 and PowerShell 7, from a 32-bit PowerShell, and under Constrained
+Language Mode.
+
+If `prostall.py` is not in the same folder, `prostall.ps1` downloads it from this repository into
+`%LOCALAPPDATA%\prostall` and runs that copy. So you need only this one file. To get it and run it
+in one step, paste this into PowerShell:
+
+```
+$f = "$env:TEMP\prostall.ps1"
+Invoke-WebRequest https://raw.githubusercontent.com/uhsear/prostall/main/prostall.ps1 -OutFile $f -UseBasicParsing
+powershell -NoProfile -ExecutionPolicy Bypass -File $f
+```
+
+Read the script before you run it, as you would any script from the internet. To download from
+another branch or tag, set `PROSTALL_REF` first, for example `$env:PROSTALL_REF = 'v2.0'`. Options
+after the file name go to `prostall.py`, for example `-File $f --no-open`.
+
 From a command prompt:
 
 ```
@@ -1134,6 +1154,12 @@ not asked again. Under Constrained Language Mode the UTF-8 output setting is
   configuration block to turn that off for every run.
 - `prostall.bat` must keep Windows line endings (`.gitattributes` makes git keep them). Saved with
   Unix line endings, cmd.exe can fail to find its labels.
+- `prostall.ps1` must stay ASCII. Windows PowerShell 5.1 reads a script without a byte order mark
+  in the system code page, so a non-ASCII character can change meaning. The self-test checks this
+  and runs a copy of `prostall.ps1` the same way it runs `prostall.bat`.
+- A `prostall.py` that `prostall.ps1` downloads is not checked against a hash. It comes over HTTPS
+  from this repository's `main` branch, or from `PROSTALL_REF`. For a pinned copy, keep
+  `prostall.py` beside `prostall.ps1`, and the launcher then never downloads.
 - On Windows the self-test also runs a copy of `prostall.bat` in a temporary folder, beside a
   stand-in `prostall.py` that only prints and exits with a code it is given. That checks every exit
   branch of the launcher and its refusal of `--apply` without diagnosing anything. The launcher

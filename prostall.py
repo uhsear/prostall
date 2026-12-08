@@ -31055,6 +31055,190 @@ def _self_test_body():
             shutil.rmtree(bat_dir, ignore_errors=True)
         ran(bat_start, 31, "the launcher block")
 
+    # The PowerShell launcher, run for real the same way: a copy of the shipped
+    # prostall.ps1 beside the same stand-in prostall.py.
+    ps_launcher = os.path.join(launcher_dir, "prostall.ps1")
+    powershell = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
+                              "System32", "WindowsPowerShell", "v1.0",
+                              "powershell.exe")
+    if not (os.name == "nt" and os.path.isfile(ps_launcher)
+            and os.path.isfile(powershell)):
+        skip(31, "the PowerShell launcher runs only on Windows, beside "
+                 "prostall.ps1")
+    else:
+        ps_start = tally()
+        ps_dir = tempfile.mkdtemp(prefix="prostall ps1 ")
+        try:
+            handle = open(ps_launcher, "rb")
+            try:
+                raw = handle.read()
+            finally:
+                handle.close()
+            check(max(bytearray(raw) or [0]) < 128
+                  and b"\n" not in raw.replace(b"\r\n", b""),
+                  "prostall.ps1 is ASCII with Windows line endings, which "
+                  "Windows PowerShell 5.1 reads the same on every code page  "
+                  "<-- pinned defect")
+            shutil.copy(ps_launcher, os.path.join(ps_dir, "prostall.ps1"))
+            handle = io.open(os.path.join(ps_dir, "prostall.py"), "w")
+            handle.write(u"import os, sys\n"
+                         u"print('STUB RAN isolated=%d args=%s' % "
+                         u"(sys.flags.isolated, ' '.join(sys.argv[1:])))\n"
+                         u"sys.exit(int(os.environ['STUB_EXIT']))\n")
+            handle.close()
+
+            def ps_launch(args, code=0, ps1="prostall.ps1", path=None,
+                          where=None, shell=powershell, extra=None):
+                """(exit code, output) of the PowerShell launcher."""
+                env = dict(os.environ, STUB_EXIT=str(code))
+                env.update(extra or {})
+                env["PATH"] = path if path is not None else (
+                    os.path.dirname(sys.executable) + os.pathsep
+                    + env.get("PATH", ""))
+                done = subprocess.run(
+                    [shell, "-NoProfile", "-NonInteractive",
+                     "-ExecutionPolicy", "Bypass", "-File",
+                     os.path.join(where or ps_dir, ps1)] + args,
+                    cwd=where or ps_dir, env=env, stdin=subprocess.DEVNULL,
+                    timeout=120, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, universal_newlines=True)
+                return done.returncode, done.stdout
+
+            def ps_variant(name, *swaps):
+                """Write a copy of prostall.ps1 with each (old, new) swapped."""
+                text = raw.decode("ascii")
+                for old, new in swaps:
+                    check(old in text, "prostall.ps1 still holds %r, which "
+                          "the variant runs rewrite" % old)
+                    text = text.replace(old, new)
+                handle = open(os.path.join(ps_dir, name), "wb")
+                try:
+                    handle.write(text.encode("ascii"))
+                finally:
+                    handle.close()
+
+            code, shown = ps_launch([])
+            check(code == 0 and "STUB RAN" in shown,
+                  "the PowerShell launcher finds a Python 3.9 or later and "
+                  "runs the script beside it")
+            check("isolated=1" in shown,
+                  "and starts Python isolated (-I)  <-- pinned defect")
+            for want, text in ((0, "nothing needs fixing"),
+                               (1, "some things are slowing"),
+                               (2, "at least one problem can cause lost"),
+                               (3, "almost nothing could be checked")):
+                code, shown = ps_launch([], want)
+                check(code == want and "Result: " + text in shown
+                      and "Reports are saved in" in shown,
+                      "prostall.ps1: exit code %d prints its result and the "
+                      "report folder, and passes the code on" % want)
+            for want in (64, 70, 9, 255):
+                code, shown = ps_launch([], want)
+                check(code == want and "Reports are saved" not in shown
+                      and "nothing needs fixing" not in shown
+                      and "slowing ArcGIS Pro" not in shown,
+                      "prostall.ps1: exit code %d is not read as a diagnostic "
+                      "result  <-- pinned defect" % want)
+            code, shown = ps_launch([], 9)
+            check("stopped unexpectedly, with code 9" in shown,
+                  "prostall.ps1: an unknown code says the run stopped "
+                  "unexpectedly")
+            code, shown = ps_launch(["--apply"])
+            check(code == 64 and "STUB RAN" not in shown
+                  and "only checks" in shown,
+                  "prostall.ps1 refuses --apply before Python starts  <-- "
+                  "pinned defect")
+            code, shown = ps_launch(["--no-open", "--APPLY"])
+            check(code == 64 and "STUB RAN" not in shown,
+                  "in any letter case")
+            code, shown = ps_launch(["--self-test"], 1)
+            check(code == 1 and "Result:" not in shown
+                  and "not a workstation check" in shown
+                  and "Checking this workstation" not in shown,
+                  "prostall.ps1: a self-test is not reported as a finding  "
+                  "<-- pinned defect")
+            code, shown = ps_launch(["--help"])
+            check(code == 0 and "nothing needs fixing" not in shown,
+                  "prostall.ps1: --help is not reported as a healthy machine")
+            code, shown = ps_launch(["--report", "X", "--no-open"], 1)
+            check("args=--report X --no-open" in shown
+                  and "where --report pointed" in shown
+                  and "Reports are saved in" not in shown,
+                  "prostall.ps1 passes options on, and adds no --report of "
+                  "its own when one is given  <-- pinned defect")
+            code, shown = ps_launch(["--no-open"], 0)
+            check("args=--report " in shown
+                  and "prostall\\reports --no-open" in shown,
+                  "prostall.ps1 writes the reports under LOCALAPPDATA by "
+                  "default, outside OneDrive")
+
+            bare = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
+                                "System32")
+            no_pro = (("SOFTWARE\\ESRI\\ArcGISPro", "SOFTWARE\\prostall-none"),
+                      ("ArcGIS\\Pro\\bin\\Python",
+                       "prostall-none\\bin\\Python"))
+            ps_variant("gate.ps1", ("(3, 9)", "(99, 0)"))
+            code, shown = ps_launch([], ps1="gate.ps1")
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "STUB RAN" not in shown,
+                  "prostall.ps1: a Python older than 3.9 is refused by the "
+                  "version gate  <-- pinned defect")
+            ps_variant("nopython.ps1", *no_pro)
+            code, shown = ps_launch([], ps1="nopython.ps1", path=bare)
+            check(code == 64 and "Install ArcGIS Pro or Python" in shown
+                  and "STUB RAN" not in shown,
+                  "prostall.ps1: with no Pro and no Python it says so and "
+                  "exits 64  <-- pinned defect")
+            ps_variant("registry.ps1", no_pro[1],
+                       ('& reg.exe query "$Hive\\SOFTWARE\\ESRI\\ArcGISPro" '
+                        '/v InstallDir /reg:64 2> $null',
+                        "'    InstallDir    REG_SZ    %s'"
+                        % os.path.dirname(sys.executable)),
+                       ("'bin\\Python\\envs\\arcgispro-py3\\python.exe'",
+                        "'%s'" % os.path.basename(sys.executable)))
+            code, shown = ps_launch([], ps1="registry.ps1", path=bare)
+            check(code == 0 and "STUB RAN" in shown,
+                  "prostall.ps1: the Python is found through the registry "
+                  "InstallDir alone, with nothing on the PATH  <-- pinned "
+                  "defect")
+            # Only on a machine with 64-bit Pro: a 32-bit PowerShell sees the
+            # 32-bit registry, where Pro's key is not, unless reg.exe asks for
+            # the 64-bit view.
+            wow_ps = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
+                                  "SysWOW64", "WindowsPowerShell", "v1.0",
+                                  "powershell.exe")
+            pro_default = os.path.join(
+                os.environ.get("ProgramW6432", ""), "ArcGIS", "Pro", "bin",
+                "Python", "envs", "arcgispro-py3", "python.exe")
+            if os.path.isfile(pro_default) and os.path.isfile(wow_ps):
+                code, shown = ps_launch([], path=bare, shell=wow_ps)
+                check(code == 0 and "STUB RAN" in shown,
+                      "a 32-bit PowerShell finds Pro's Python through the "
+                      "64-bit registry view  <-- pinned defect")
+            else:
+                skip(1, "no 64-bit Pro or no 32-bit PowerShell here")
+            # Alone in a folder, it downloads prostall.py. A download that
+            # fails says so, exits 64 and leaves no prostall.py behind.
+            alone = os.path.join(ps_dir, "alone")
+            os.mkdir(alone)
+            ps_variant(os.path.join("alone", "prostall.ps1"),
+                       ("https://raw.githubusercontent.com/uhsear/prostall/"
+                        "$Ref/prostall.py",
+                        "http://127.0.0.1:9/prostall-none/prostall.py"))
+            local = os.path.join(ps_dir, "localappdata")
+            code, shown = ps_launch([], where=alone,
+                                    extra={"LOCALAPPDATA": local})
+            check(code == 64 and "The download failed" in shown
+                  and "STUB RAN" not in shown
+                  and not os.path.exists(os.path.join(local, "prostall",
+                                                      "prostall.py")),
+                  "prostall.ps1 alone in a folder tries the download, and a "
+                  "failed one exits 64 with no half-written prostall.py  "
+                  "<-- pinned defect")
+        finally:
+            shutil.rmtree(ps_dir, ignore_errors=True)
+        ran(ps_start, 31, "the PowerShell launcher block")
+
     # ----------------------------------- reads and renders the main run skips
     print("-" * 70)
     print("the rest of the reading layer and the report, one branch at a time")
