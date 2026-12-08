@@ -1667,8 +1667,15 @@ def decide_storage(entries, info=None):
     placeholders = set(ntpath.normcase(p)
                        for p in info.get("placeholders") or [])
     missing = info.get("missing") or []
-    gone = ["Not checked, file not found or drive not connected: %s" % p
+    gone = [("Not checked, could not be opened (a path of %d characters, at "
+             "Windows' 260-character limit): %s" % (len(p), p))
+            if len(p) >= LONG_PATH_FROM else
+            "Not checked, file not found or drive not connected: %s" % p
             for p in missing]
+    # A missing project that may still exist somewhere that matters: a long
+    # path, or a OneDrive folder. A plain local path that is gone is a
+    # deleted project and leaves the verdict alone.
+    unmeasured = info.get("unmeasured") or []
     title = "Where projects are stored"
     if not entries:
         if missing:
@@ -1751,6 +1758,19 @@ def decide_storage(entries, info=None):
             expected="Projects used for active editing on a local disk.",
             fix="Ask the editor to open their project, then look at Project "
                 "> Options > General > Current Settings > Home Folder.")
+    if unmeasured:
+        return dict(
+            cid="DL-05", category="Storage", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="The %d recent project(s) that could be checked are on "
+                   "this computer, but %d listed project(s) could not be "
+                   "opened and may be stored elsewhere, so no verdict is "
+                   "given." % (len(entries), len(unmeasured)),
+            observed=lines,
+            expected="Projects used for active editing on a local disk.",
+            fix="Open the projects listed as not checked and look at "
+                "Project > Options > General > Current Settings > Home "
+                "Folder.")
     return dict(
         cid="DL-05", category="Storage", dataloss=True, status="Pass",
         title=title,
@@ -8621,6 +8641,11 @@ LONG_PATH_PREFIX = "\\\\?\\"
 LONG_UNC_PREFIX = "\\\\?\\UNC\\"
 
 
+# A path this long, or longer, is read through the extended-length prefix:
+# 260 less the 12 characters Windows keeps back for an 8.3 name in a folder.
+LONG_PATH_FROM = 248
+
+
 def to_long_path(path):
     """The extended-length form of an absolute Windows path.
 
@@ -9031,10 +9056,18 @@ class Env(object):
 
     # -- filesystem --------------------------------------------------------
 
+    def _long(self, path):
+        """path, with the extended-length prefix when it is long enough to
+        hit Windows' 260-character limit. LongPathsEnabled is off on a
+        default install, and a plain path past the limit reads as absent."""
+        if os.name == "nt" and path and len(path) >= LONG_PATH_FROM:
+            return to_long_path(path)
+        return path
+
     def isdir(self, path):
         try:
-            return bool(path) and os.path.isdir(path)
-        except OSError:
+            return bool(path) and os.path.isdir(self._long(path))
+        except (OSError, ValueError):
             return False
 
     def dir_state(self, path):
@@ -9044,7 +9077,8 @@ class Env(object):
         unreadable folder is not an empty one.
         """
         try:
-            return "dir" if stat.S_ISDIR(os.stat(path).st_mode) else "absent"
+            return ("dir" if stat.S_ISDIR(os.stat(self._long(path)).st_mode)
+                    else "absent")
         except (FileNotFoundError, NotADirectoryError):
             return "absent"
         except (OSError, ValueError):
@@ -9052,8 +9086,8 @@ class Env(object):
 
     def isfile(self, path):
         try:
-            return bool(path) and os.path.isfile(path)
-        except OSError:
+            return bool(path) and os.path.isfile(self._long(path))
+        except (OSError, ValueError):
             return False
 
     def file_version(self, path):
@@ -9188,7 +9222,7 @@ class Env(object):
     def read_bytes(self, path, limit):
         """At most limit bytes of a file, or None."""
         try:
-            with open(path, "rb") as handle:
+            with open(self._long(path), "rb") as handle:
                 return handle.read(limit)
         except (OSError, IOError):
             return None
@@ -9200,7 +9234,7 @@ class Env(object):
         share can still block the stat: callers cap how many paths they ask
         about."""
         try:
-            st = os.stat(path)
+            st = os.stat(self._long(path))
         except (OSError, ValueError):
             return None
         if (st.st_mode & 0o170000) == 0o040000:
@@ -9214,7 +9248,7 @@ class Env(object):
         expects is refused without being loaded.
         """
         try:
-            handle = open(path, "rb")
+            handle = open(self._long(path), "rb")
         except (OSError, IOError):
             return None
         try:
@@ -10647,7 +10681,7 @@ class Env(object):
         truncated = False
         total = 0
         try:
-            archive = zipfile.ZipFile(path)
+            archive = zipfile.ZipFile(self._long(path))
         except (OSError, IOError, zipfile.BadZipfile) as exc:
             return [], False, "%s" % exc
         try:
@@ -10994,6 +11028,9 @@ def recent_projects(env, limit=12):
     info = {
         "scanned": scanned,
         "missing": missing,
+        "unmeasured": [p for p in missing
+                       if len(p) >= LONG_PATH_FROM
+                       or path_class(p, onedrive, network) == "ONEDRIVE"],
         "listed": len([i for i in ranked
                        if i["sources"] != [SOURCE_FOLDER]]),
         "sources": [name for name in (SOURCE_PRO, SOURCE_LINKS, SOURCE_FOLDER)
@@ -17208,6 +17245,28 @@ def _self_test_body():
           "DL-05 judges the share and the OneDrive project the Documents "
           "scan never saw, counts only what is on disk, and lists the "
           "missing one  <-- pinned defect")
+    tenant = r"C:\Users\editor\OneDrive - Department of Planning and Development"
+    long_project = (tenant + "\\" + "Parcel Reconciliation Master Project "
+                    * 6).rstrip() + ".aprx"
+    long_env = recent_env([long_project + "|"])
+    long_found, long_info = recent_projects(long_env)
+    long_storage = make_check(**decide_storage(long_found, long_info))
+    check(len(long_project) > 260 and long_info["unmeasured"] == [long_project]
+          and long_storage["status"] == "Info"
+          and long_storage["measured"] is False
+          and "could not be opened (a path of %d characters"
+          % len(long_project) in long_storage["observed"]
+          and "file not found" not in long_storage["observed"],
+          "a listed project past 260 characters that could not be stat-ed is "
+          "named as unopened, not missing, and DL-05 gives no Pass  "
+          "<-- pinned defect")
+    gone_cloud = recent_env([roads + "|", b_path + "|"])
+    gone_found, gone_info = recent_projects(gone_cloud)
+    check(decide_storage(gone_found, gone_info)["status"] == "Info"
+          and decide_storage(*recent_projects(recent_env(
+              [roads + "|", a_path + "|"])))["status"] == "Pass",
+          "a OneDrive project that could not be found is no Pass either, "
+          "while a deleted local one leaves the Pass alone")
     pro_env.zip_reads[:] = []
     probe_aprx(pro_env, {"recent": found, "pro_running": False})
     check(a_path not in pro_env.zip_reads and len(pro_env.zip_reads) == 3,
@@ -22970,6 +23029,25 @@ def _self_test_body():
                 check(live.read_text(deep_file) == "deep",
                       "a file past 260 characters is read through the "
                       "prefix  <-- pinned defect")
+                import zipfile
+                deep_zip = os.path.join(leaf, "Parcel Reconciliation.aprx")
+                with zipfile.ZipFile(to_long_path(deep_zip), "w") as archive:
+                    archive.writestr("GISProject.json",
+                                     '{"defaultFolder": "."}')
+                check(live.isfile(deep_file) and live.isdir(leaf)
+                      and live.dir_state(leaf) == "dir"
+                      and live.stat_file(deep_file) is not None,
+                      "a file and a folder past 260 characters are found and "
+                      "stat-ed, not reported as absent  <-- pinned defect")
+                check(live.read_bytes(deep_file, 10) == b"deep"
+                      and live.read_text_capped(deep_file, 10)
+                      == ("deep", False),
+                      "and read whole through the capped readers  "
+                      "<-- pinned defect")
+                check(live.read_zip_json(deep_zip)[0]
+                      == [("GISProject.json", '{"defaultFolder": "."}')],
+                      "and a project file past 260 characters is opened  "
+                      "<-- pinned defect")
                 check(live.scan(to_long_path(long_root), depth=10)[0][0].path
                       .startswith("\\\\?\\"),
                       "a root that already carries the prefix keeps it in "
@@ -22980,9 +23058,9 @@ def _self_test_body():
                       "the prefix")
             finally:
                 shutil.rmtree(to_long_path(long_root), ignore_errors=True)
-            ran(long_start, 7, "the long-path block")
+            ran(long_start, 10, "the long-path block")
         else:
-            skip(7, "the long-path walk is Windows only")
+            skip(10, "the long-path walk is Windows only")
 
         live.rename(sub, sub + "-aside")
         check(live.isdir(sub + "-aside") and not live.isdir(sub),
