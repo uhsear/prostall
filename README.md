@@ -299,7 +299,7 @@ That adds two bounded TCP probes and writes the report as text and as JSON.
 | `--no-open` | off | Write the HTML report but do not open it. |
 | `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. A URL, a path or a space in the value is refused with exit 64. |
 | `--sde-port PORT` | `1433` | Port for that probe. |
-| `--portal HOST` | none | TCP-probe this portal host on 443. Without it the probe is skipped. Refused like `--sde-server`. |
+| `--portal HOST` | none | TCP-probe this portal host on 443 (PF-19). With it, PF-40 also makes a TLS handshake with the portal and a TCP connect to each revocation host it names, and PF-35 fetches a PAC script if Windows has one. Without it all three are skipped. Refused like `--sde-server`. |
 | `--timeout MS` | `4000` | Bound on each network probe. |
 | `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
 
@@ -340,7 +340,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Thirty-four checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -376,14 +376,16 @@ silent edit loss outranks every performance finding.
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`. |
-| PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
+| PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. The connect is direct: it does not use the Windows proxy or PAC script that PF-35 reports. |
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. A project on a share that PF-03 found not answering is not opened. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
 | PF-27 | Symbology that does not refresh after a field calculation. |
 | PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, and Pro pointed at a conda environment cloned under an older release. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
-| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. Only with `--sde-server`. |
+| PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times, with the DNS suffix search list and the DNS Client timeout events (1014) beside it. It reports the first lookup, the one DL-10 made, because a second lookup is answered by the Windows DNS cache. The lookup time needs `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. A folder on a share that does not answer within 5 seconds counts as unreachable. |
+| PF-35 | The Windows proxy settings Pro takes its proxy from: a manual proxy, a PAC script, auto-detect (WPAD). With `--portal`, a PAC script is fetched and timed. |
+| PF-40 | With `--portal`: whether the revocation and issuer hosts named in the portal's TLS certificate accept a TCP connection. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -403,8 +405,30 @@ recovery lead for the lost work into the performance section and out of the act-
 - **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a
   second installed version. With no supported driver, the check is `Info` unless a host was given
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
-- **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
-  allowance is this tool's.
+- **PF-32, name lookup.** The lookup is skipped without `--sde-server`, so no lookup is made
+  unasked. The 200 ms allowance is this tool's. The DNS suffix search list is read from the
+  registry (a Group Policy list wins over the Tcpip one). Its count is a lower bound, because
+  per-adapter lists, the primary suffix and devolution add more. More than 10 suffixes is `Info`,
+  and only for a host name with no dot. Event 1014 in the System log counts toward a host only when
+  its `QueryName` is that host or a name under it, because a machine logs 1014 for unrelated public
+  names. With no host, more than 10 events in 7 days is `Info`. An unreadable System log is
+  reported as unread, never as zero events. What event 1014 means is UNCONFIRMED by a Microsoft page.
+- **PF-35, proxy.** The flags come from the `DefaultConnectionSettings` registry value, laid out as
+  Microsoft's .NET reference source reads it, or from the machine's copy when the
+  `ProxySettingsPerUser` policy is 0. A value that is too short, or whose struct size is under 60,
+  is `Info` and unmeasured, and it is not read as auto-detect the way .NET reads it. Only a direct
+  connection is `Pass`. A manual proxy, a PAC script or auto-detect is `Info`, because none of them
+  is a fault by itself. Only with `--portal` is the PAC script fetched, with the system proxy
+  ignored, only over http or https, and at most 1 MiB is read. A fetch that fails, or takes over
+  1000 ms (this tool's allowance), is `Warn`. Only the PAC host is printed, never a user name or a
+  query string. Programs built on WinHTTP use a separate setting that this check does not read.
+- **PF-40, revocation hosts.** Skipped without `--portal`. The portal's certificate is read from a
+  verified TLS handshake, and each distinct `http://` host in its CRL, OCSP and CA-issuer
+  addresses gets one TCP connect, at most six. `ldap://` and `https://` addresses are skipped. `Pass`
+  means the hosts are reachable. It does not mean a revocation check succeeds, because no HTTP
+  request is sent. A network that sends all web traffic through a proxy can show a false `Warn`.
+  A handshake that fails is `Info` and unmeasured, because PF-19 owns plain reachability. Whether a
+  blocked revocation host slows Pro is a hypothesis, UNCONFIRMED.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -675,7 +699,8 @@ so a profile called `o'brien` still gives a line that parses.
 ## Limits
 
 - It reads a workstation. It does not read a server. Nothing here opens a geodatabase, runs a
-  query, or signs in to a portal, and the two network probes are TCP connects that send nothing.
+  query, or signs in to a portal. The two network probes are TCP connects that send nothing. With
+  `--portal`, PF-40 also makes a TLS handshake, and PF-35 fetches a PAC script if Windows has one.
   With `--sde-server`, PF-32 also times the name lookup for that host, which asks the DNS server and
   sends nothing to the host.
 - Off Windows almost every check reports `Info` or `Skipped`, and the run exits 3. That is correct
