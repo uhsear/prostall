@@ -27516,7 +27516,7 @@ def _self_test_body():
     # asserted on a host with no powershell.exe, and the skip is printed.
     ps_exe = shutil.which("powershell") if os.name == "nt" else None
     if not ps_exe:
-        skip(14, "the generated PowerShell is parsed and run only where "
+        skip(17, "the generated PowerShell is parsed and run only where "
                 "powershell.exe is found")
     else:
         import subprocess
@@ -27695,9 +27695,80 @@ def _self_test_body():
                   "run in PowerShell, the all-at-once script with the cache "
                   "on a share moves the other folders and says one was not "
                   "moved, never Done  <-- pinned defect")
+            # PF-07's session-folder script, run with TEMP pointed into the
+            # sandbox. It stops unless TEMP points there.
+            pf07_temp = os.path.join(box, "temp")
+            pf07_files = {"ArcGISProTempOLD1": "a.gdbtable",
+                          "ArcGISProTempOLD2": "sub\\scratch.aprx",
+                          "ArcGISProTemp12345": "a.gdbtable",
+                          "ArcGISProTempNEW": "a.gdbtable",
+                          "other": "a.txt"}
+            for folder, leaf in pf07_files.items():
+                target = os.path.join(pf07_temp, folder, leaf)
+                os.makedirs(os.path.dirname(target))
+                with io.open(target, "w") as handle:
+                    handle.write(u"%s" % folder)
+            month_ago = time.time() - 30 * 86400
+            for folder in pf07_files:
+                if folder != "ArcGISProTempNEW":
+                    os.utime(os.path.join(pf07_temp, folder),
+                             (month_ago, month_ago))
+
+            def pf07_tree():
+                found = []
+                for root, dirs, files in os.walk(pf07_temp):
+                    for leaf in files:
+                        with io.open(os.path.join(root, leaf)) as handle:
+                            found.append((os.path.relpath(
+                                os.path.join(root, leaf), pf07_temp),
+                                handle.read()))
+                return sorted(found)
+
+            def pf07_run(code):
+                done = subprocess.run(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                     "if ($env:TEMP -ne %s) { 'UNSAFE'; exit 3 }\n%s"
+                     % (_ps_quote(pf07_temp), code)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    universal_newlines=True, timeout=120,
+                    env=dict(os.environ, TEMP=pf07_temp, TMP=pf07_temp))
+                return done.stdout + done.stderr
+
+            pf07_before = pf07_tree()
+            pf07_script = recycle.replace(_PRO_CLOSED, "")
+            preview_out = pf07_run(pf07_script)
+            check("UNSAFE" not in preview_out
+                  and pf07_tree() == pf07_before
+                  and "Would move aside: " in preview_out
+                  and "ArcGISProTempOLD1" in preview_out
+                  and "ArcGISProTempNEW" not in preview_out,
+                  "run in PowerShell, the session-folder script's preview "
+                  "changes nothing and names only the old folder it would "
+                  "move")
+            live_out = pf07_run(pf07_script.replace(
+                "$Preview = $true", "$Preview = $false"))
+            live_names = sorted(os.listdir(pf07_temp))
+            moved_to = [d for d in live_names
+                        if d.startswith("ArcGISProTempOLD1.aside-")]
+            check("UNSAFE" not in live_out and len(moved_to) == 1
+                  and live_names == sorted(
+                      moved_to + [d for d in pf07_files
+                                  if d != "ArcGISProTempOLD1"])
+                  and [p for p in pf07_tree() if moved_to[0] in p[0]],
+                  "run live, it moves the plain old session folder aside and "
+                  "keeps the one with a project file, the one this report "
+                  "names and the one newer than 7 days  <-- pinned defect")
+            undo_lines = [line.split("run: ", 1)[1]
+                          for line in live_out.splitlines()
+                          if "To undo, close Pro and run: " in line]
+            undo_out = pf07_run(undo_lines[0]) if len(undo_lines) == 1 else ""
+            check(len(undo_lines) == 1 and "Undo stopped" not in undo_out
+                  and pf07_tree() == pf07_before,
+                  "and its printed undo puts the session folders back "
+                  "exactly as they were")
         finally:
             shutil.rmtree(box, ignore_errors=True)
-        ran(ps_start, 14, "the PowerShell script block")
+        ran(ps_start, 17, "the PowerShell script block")
 
     # ------------------------------ Pro 3.8 settings: names and sources
     print("-" * 70)
