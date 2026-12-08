@@ -48,6 +48,7 @@ import stat
 import struct
 import sys
 import textwrap
+import threading
 import time
 
 # =============================================================================
@@ -158,6 +159,16 @@ SHARE_LIST_WARN_MS = 400
 SHARE_LIST_FAIL_MS = 1500
 SHARE_LIST_LIMIT = 500
 SHARE_FOLDERS_TIMED = 2
+# A share that has not answered by now is dead for this run. The operating
+# system waits far longer, so the wait is cut here, on a thread that is left
+# to die with the process.
+SHARE_IO_TIMEOUT_MS = 5000
+
+# A child process that has not answered by now is reported as unread.
+SUBPROCESS_TIMEOUT_S = 30
+# A name with more addresses than this is tried on the first few only, so a
+# round-robin name with every address dead cannot hold the run.
+TCP_MAX_ADDRESSES = 4
 
 # The .aprx read is bounded, because a project on a share is exactly where a
 # full read is slow.
@@ -1286,8 +1297,11 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
                dataloss=False, flag="--sde-server"):
     """DL-10 and PF-19. One bounded TCP connect, reported honestly.
 
-    probe: None when no host was given, else (open, elapsed_ms, error). open
-    is None when the host name did not resolve.
+    probe: None when no host was given, else (open, elapsed_ms, error) or
+    (open, elapsed_ms, error, resolve_ms). open is None when the host name did
+    not resolve. elapsed_ms is the connect alone, and every verdict here is
+    about it: the name lookup is PF-32's to judge, so a slow DNS server does
+    not read as a slow database server.
 
     Connect only. No credential is read, sent or stored, and nothing is written
     to the socket after the handshake.
@@ -1302,7 +1316,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
             expected="A reachable host.",
             fix="To test it, run prostall again with %s <server name>."
                 % flag)
-    opened, elapsed, error = probe
+    opened, elapsed, error = probe[:3]
+    resolve_ms = probe[3] if len(probe) > 3 else None
     kind = tcp_failure_kind(error)
     if opened is None or (opened is False and kind == "dns"):
         return dict(
@@ -1317,6 +1332,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
                 "connected, then run prostall again.")
     observed = "%s:%d open=%s elapsed=%d ms%s" % (
         host, port, opened, elapsed, (" (%s)" % error) if error else "")
+    if resolve_ms is not None:
+        observed += "; the name lookup took %d ms and is not counted" % resolve_ms
     if not opened:
         status = "Fail"
         if kind == "refused":
@@ -1344,8 +1361,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
     return dict(
         cid=cid, category=category, dataloss=dataloss, status=status,
         title=title, result=result, observed=observed,
-        expected="A TCP connect well inside %d ms. Connect only: no "
-                 "credential is used." % warn_ms,
+        expected="A TCP connect well inside %d ms, not counting the name "
+                 "lookup. Connect only: no credential is used." % warn_ms,
         impact=impact, fix=fix)
 
 
@@ -2256,11 +2273,13 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
 def decide_dns(host, lookup):
     """PF-32. How long the database server's name takes to resolve.
 
-    DL-10 times the name lookup and the connect together. A lookup that is
-    slow on its own is a DNS or VPN problem, and Pro repeats it for every
-    connection it opens, so it is split out here.
+    DL-10 judges the connect alone. A lookup that is slow on its own is a DNS
+    or VPN problem, and Pro repeats it for every connection it opens, so it is
+    judged here.
 
     lookup: None when no host was given, else (addresses, elapsed_ms, error).
+    elapsed_ms is the first lookup DL-10 made when it ran, not a second one
+    that the Windows DNS cache answers at once.
     """
     title = "Name lookup for the database server"
     if not host:
@@ -2312,9 +2331,11 @@ def decide_addins(folders, cache_path, cached):
     Add-ins are also the usual third-party cause of a geoprocessing cache that
     is rebuilt at every start.
 
-    folders: [(scope, path, class, exists)]. cache_path: the add-in cache
-    folder, or None when the profile could not be found. cached: how many
-    add-ins are in it.
+    folders: [(scope, path, class, exists)]. exists is None for a folder on a
+    share that PF-03 or the folder's own check found not answering: it was not
+    opened, and it counts as unreachable. cache_path: the add-in cache folder,
+    or None when the profile could not be found. cached: how many add-ins are
+    in it.
     """
     title = "Add-ins loaded at start-up"
     if cache_path is None:
@@ -2330,7 +2351,10 @@ def decide_addins(folders, cache_path, cached):
     gone = [(s, p) for s, p, _c, ok in folders if not ok]
     observed = ["%s  %d add-in(s) cached" % (cache_path, cached)]
     observed += ["add-in folder (%s): %s  %s%s"
-                 % (s, p, cls, "" if ok else "  <not reachable>")
+                 % (s, p, cls, "" if ok else "  <not reachable>"
+                    if ok is not None else
+                    "  <not reachable: the share did not answer, so it was "
+                    "not opened again>")
                  for s, p, cls, ok in folders]
     if not folders:
         observed.append("no add-in folders registered")
@@ -2677,7 +2701,9 @@ def decide_share_latency(rows, omitted=0):
     rows: (folder, elapsed_ms or None, entries, error). omitted: how many
     share folders the cap left untimed. A folder that could not be listed
     keeps a fast reading from becoming a Pass, the same rule DL-04 follows:
-    the unreadable folder is the likely culprit.
+    the unreadable folder is the likely culprit. An error that is a Stalled
+    means the share never answered, which is a measurement, not a gap: Pro
+    would wait on it too. Such a folder is a Fail.
     """
     title = "Network share speed"
     if not rows:
@@ -2691,16 +2717,20 @@ def decide_share_latency(rows, omitted=0):
             expected="Projects on a local disk.")
     lines = []
     timed = []
+    stalled = [error for _f, _e, _n, error in rows
+               if isinstance(error, Stalled)]
     for folder, elapsed, entries, error in rows:
         if elapsed is None:
-            lines.append("unreadable  %s  (%s)" % (folder, error))
+            lines.append("%s  %s  (%s)" % (
+                "no answer " if isinstance(error, Stalled) else "unreadable",
+                folder, error))
             continue
         timed.append(elapsed)
         lines.append("%6d ms  %d entries  %s" % (elapsed, entries, folder))
     if omitted:
         lines.append("%d more share folder(s) holding a recent project were "
                      "not timed." % omitted)
-    if not timed:
+    if not timed and not stalled:
         return dict(
             cid="PF-03", category="Network", status="Info", measured=False,
             title=title,
@@ -2711,8 +2741,8 @@ def decide_share_latency(rows, omitted=0):
             expected="A listable project folder.",
             fix="Check that the network share opens in File Explorer from "
                 "this account.")
-    worst = max(timed)
-    if worst >= SHARE_LIST_FAIL_MS:
+    worst = max(timed) if timed else 0
+    if stalled or worst >= SHARE_LIST_FAIL_MS:
         status = "Fail"
     elif worst >= SHARE_LIST_WARN_MS:
         status = "Warn"
@@ -2732,6 +2762,9 @@ def decide_share_latency(rows, omitted=0):
     if status == "Pass":
         result = ("Listing a project folder on the share took %d ms, which is "
                   "fine." % worst)
+    elif stalled:
+        result = ("A project folder on the share %s. Pro waits on the share "
+                  "every time it opens a project there." % stalled[0])
     else:
         result = ("Listing a project folder on the share took %d ms (should be "
                   "under %d ms). Pro does this many times while opening a "
@@ -3078,6 +3111,50 @@ def stamp(epoch):
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(epoch))
 
 
+class Stalled(str):
+    """Why a share read was abandoned. A str, so every reason prints as text.
+
+    The type is what tells a share that never answered from one that said no:
+    only the first is skipped by the checks that run later.
+    """
+
+
+def run_bounded(func, timeout_ms):
+    """(True, result) when func returned in time, else (False, None).
+
+    func runs on a daemon thread, because nothing else can cut short a read
+    that is waiting on a dead share: the operating system gives up only after
+    tens of seconds, and then once per call. The abandoned thread is left to
+    die with the process. An error func raised is raised here.
+    """
+    box = {}
+
+    def work():
+        try:
+            box["value"] = func()
+        except Exception as exc:
+            box["error"] = exc
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True
+    worker.start()
+    worker.join(timeout_ms / 1000.0)
+    if worker.is_alive():
+        return False, None
+    if "error" in box:
+        raise box["error"]
+    return True, box.get("value")
+
+
+def share_root(path):
+    """The share or drive a path lives on, lower-case, or "" for neither.
+
+    The server and share name for a UNC path, and the letter for a mapped
+    drive, so two folders on one dead share are recognised as one.
+    """
+    return path_root(path).lower()
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -3282,7 +3359,7 @@ class Env(object):
                     continue
                 entries.append(Entry(path, name, st.st_size, st.st_mtime,
                                      getattr(st, "st_file_attributes", 0),
-                                     os.path.isdir(path)))
+                                     stat.S_ISDIR(st.st_mode)))
         return entries, unreadable, False
 
     def read_text(self, path):
@@ -3360,7 +3437,8 @@ class Env(object):
         """Lines for every process with this image name in this session.
 
         None when the list could not be read: off Windows, no session number,
-        or tasklist failed. An empty list means tasklist ran and found none.
+        tasklist failed, or it did not answer in time. An empty list means
+        tasklist ran and found none.
 
         tasklist lists every session. On a terminal server another editor's Pro
         is not this editor's, so rows are kept only for this session. The CSV
@@ -3376,7 +3454,8 @@ class Env(object):
             import subprocess   # imported here so a plain run never spawns it
             out = subprocess.check_output(
                 ["tasklist", "/FI", "IMAGENAME eq %s" % image,
-                 "/FO", "CSV", "/NH"], stderr=subprocess.STDOUT)
+                 "/FO", "CSV", "/NH"], stderr=subprocess.STDOUT,
+                timeout=SUBPROCESS_TIMEOUT_S)
             text = out.decode("utf-8", "replace")
             rows = list(csv.reader(text.splitlines()))
         except Exception:
@@ -3438,13 +3517,17 @@ class Env(object):
             return None
 
     def power_plan(self):
-        """(guid, name) of the active power scheme, or (None, None)."""
+        """(guid, name) of the active power scheme, or (None, None).
+
+        (None, None) also when powercfg did not answer in time.
+        """
         if not self.windows:
             return None, None
         try:
             import subprocess
             out = subprocess.check_output(["powercfg", "/getactivescheme"],
-                                          stderr=subprocess.STDOUT)
+                                          stderr=subprocess.STDOUT,
+                                          timeout=SUBPROCESS_TIMEOUT_S)
             text = out.decode("utf-8", "replace")
         except Exception:
             return None, None
@@ -3473,40 +3556,53 @@ class Env(object):
             return []
 
     def tcp(self, host, port, timeout_ms):
-        """One bounded TCP connect. Returns (open, elapsed_ms, error).
+        """One bounded TCP connect. Returns (open, connect_ms, error, resolve_ms).
+
+        connect_ms is the connect alone and resolve_ms the name lookup alone.
+        They are kept apart because a slow DNS server is not a slow database
+        server, and DL-10 judged the two together as one. The first lookup is
+        the uncached one: a second lookup is answered by the Windows DNS cache.
 
         open is None, not False, when the name did not resolve: a name that
         never resolved says nothing about the server, and a Fail on it blamed
-        a host nobody reached. Every address the name resolves to is tried,
-        IPv6 included, inside one shared deadline. The name lookup itself is
-        not bounded by the timeout.
+        a host nobody reached. connect_ms is then the lookup time. Each address
+        the name resolves to, IPv6 included, gets the whole timeout to itself,
+        up to TCP_MAX_ADDRESSES, so one blackholed address cannot use the time
+        the next one needs. The name lookup itself is not bounded by the
+        timeout.
 
         Bounded on purpose. The obvious connect blocks for tens of seconds
         against a dead host, which would dominate the runtime of a diagnostic
         whose whole job is to be run while somebody waits.
         """
         started = time.time()
-        deadline = started + timeout_ms / 1000.0
 
-        def took():
-            return int((time.time() - started) * 1000)
+        def since(moment):
+            return int((time.time() - moment) * 1000)
 
         try:
             infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
         except (socket.gaierror, UnicodeError) as exc:
-            return None, took(), "the name did not resolve: %s" % exc
+            looked = since(started)
+            return None, looked, "the name did not resolve: %s" % exc, looked
+        resolved = since(started)
+        began = time.time()
         error = "no address"
-        for family, kind, proto, _canon, address in infos:
-            sock = socket.socket(family, kind, proto)
-            sock.settimeout(max(deadline - time.time(), 0.001))
+        for family, kind, proto, _canon, address in infos[:TCP_MAX_ADDRESSES]:
+            sock = None
             try:
+                # Inside the try: a family this machine's stack refuses raises
+                # here, and that is one address failing, not the check.
+                sock = socket.socket(family, kind, proto)
+                sock.settimeout(timeout_ms / 1000.0)
                 sock.connect(address)
-                return True, took(), None
+                return True, since(began), None, resolved
             except Exception as exc:
                 error = "%s" % exc
             finally:
-                sock.close()
-        return False, took(), error
+                if sock is not None:
+                    sock.close()
+        return False, since(began), error, resolved
 
     def resolve(self, host):
         """(addresses, elapsed_ms, None) or (None, elapsed_ms, reason).
@@ -3530,7 +3626,25 @@ class Env(object):
     powershell = "powershell.exe"
     wevtutil = "wevtutil"
 
-    def _run(self, argv, timeout=120):
+    # Put in front of every PowerShell script. The encoding line is skipped
+    # outside FullLanguage: Constrained Language Mode (AppLocker or WDAC)
+    # refuses to set a property on a .NET type, and under Stop that one refusal
+    # failed every read before its cmdlet ran. Without the line, output keeps
+    # the console code page, which only changes how a non-ASCII adapter name
+    # prints.
+    ps_preamble = ("$ErrorActionPreference = 'Stop'; if ($ExecutionContext."
+                   "SessionState.LanguageMode -eq 'FullLanguage') { [Console]"
+                   "::OutputEncoding = [Text.Encoding]::UTF8 }; ")
+
+    @staticmethod
+    def _why(exc):
+        """A child's failure as a sentence. A timeout says how long it waited."""
+        import subprocess
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "did not finish within %d seconds" % exc.timeout
+        return "%s: %s" % (type(exc).__name__, exc)
+
+    def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S):
         """(returncode, stdout text, first stderr line) of one bounded child."""
         import subprocess   # imported here so a plain non-Windows run never
                             # spawns anything
@@ -3558,10 +3672,9 @@ class Env(object):
         try:
             code, out, err = self._run(
                 [self.powershell, "-NoProfile", "-NonInteractive", "-Command",
-                 "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding "
-                 "= [Text.Encoding]::UTF8; " + script])
+                 self.ps_preamble + script])
         except Exception as exc:
-            return None, "%s: %s" % (type(exc).__name__, exc)
+            return None, self._why(exc)
         if code != 0:
             return None, err
         try:
@@ -3612,31 +3725,62 @@ class Env(object):
                 [self.wevtutil, "qe", log, "/q:" + query, "/c:%d" % count,
                  "/rd:true", "/f:xml", "/e:Events"])
         except Exception as exc:
-            return None, "%s: %s" % (type(exc).__name__, exc)
+            return None, self._why(exc)
         if code != 0:
             return None, err
         return out, None
 
+    share_timeout_ms = SHARE_IO_TIMEOUT_MS
+
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
-        """(elapsed_ms, entries, None) or (None, entries, reason)."""
+        """(elapsed_ms, entries, None) or (None, entries, reason).
+
+        The reason is a Stalled when the share did not answer within
+        share_timeout_ms, and the read is abandoned there.
+        """
         started = time.time()
-        count = 0
-        try:
+        seen = [0]
+
+        def work():
             with os.scandir(path) as listing:
                 for _entry in listing:
-                    count += 1
-                    if count >= limit:
+                    seen[0] += 1
+                    if seen[0] >= limit:
                         break
+
+        try:
+            done, _ = run_bounded(work, self.share_timeout_ms)
         except OSError as exc:
-            return None, count, "%s" % exc
-        return int((time.time() - started) * 1000), count, None
+            return None, seen[0], "%s" % exc
+        if not done:
+            return None, seen[0], Stalled(
+                "did not answer within %d ms" % self.share_timeout_ms)
+        return int((time.time() - started) * 1000), seen[0], None
+
+    def share_isdir(self, path):
+        """True or False, or None when the share did not answer in time."""
+        done, found = run_bounded(lambda: self.isdir(path),
+                                  self.share_timeout_ms)
+        return found if done else None
 
     def read_zip_json(self, path, max_entries=APRX_MAX_ENTRIES,
                       max_entry=APRX_MAX_ENTRY_BYTES, max_total=APRX_MAX_BYTES):
         """([(name, text)], truncated, None) or ([], False, reason).
 
-        Only .json entries are read, each and all of them bounded.
+        The reason is a Stalled when the share did not finish the read within
+        share_timeout_ms. Any other error from the read is raised.
         """
+        done, found = run_bounded(
+            lambda: self._zip_json(path, max_entries, max_entry, max_total),
+            self.share_timeout_ms)
+        if not done:
+            return [], False, Stalled("did not finish within %d ms"
+                                      % self.share_timeout_ms)
+        return found
+
+    def _zip_json(self, path, max_entries, max_entry, max_total):
+        """read_zip_json without the deadline. Only .json entries are read,
+        each and all of them bounded."""
         import zipfile
         import zlib
         out = []
@@ -4034,6 +4178,9 @@ def probe_sde_reach(env, facts, opts):
     host = opts.get("sde_server")
     port = opts.get("sde_port")
     probe = env.tcp(host, port, opts["timeout"]) if host else None
+    if probe and len(probe) > 3:
+        # PF-32 runs later, when the DNS cache would answer in 0 ms.
+        facts["dns_first_ms"] = probe[3]
     return decide_tcp(
         "DL-10", "Network", "Connection to the database server",
         host, port, probe, SDE_LATENCY_WARN_MS,
@@ -4285,7 +4432,12 @@ def probe_odbc(env, facts, opts):
 
 def probe_dns(env, facts, opts):
     host = opts.get("sde_server")
-    return decide_dns(host, env.resolve(host) if host else None)
+    if not host:
+        return decide_dns(host, None)
+    addresses, elapsed, error = env.resolve(host)
+    first = facts.get("dns_first_ms")
+    return decide_dns(host, (addresses, elapsed if first is None else first,
+                             error))
 
 
 def probe_addins(env, facts):
@@ -4295,6 +4447,7 @@ def probe_addins(env, facts):
     cache = ntpath.join(local, "ESRI", "ArcGISPro", "AssemblyCache")
     onedrive = onedrive_roots(env)
     network = env.network_drives()
+    dead = set(facts.get("unreachable") or [])
     folders = []
     seen = set()
     for scope, key in ADDIN_FOLDER_KEYS:
@@ -4306,9 +4459,14 @@ def probe_addins(env, facts):
                 if (re.match(r"^(?:[A-Za-z]:\\|\\\\)", path)
                         and path.lower() not in seen):
                     seen.add(path.lower())
-                    folders.append((scope, path,
-                                    path_class(path, onedrive, network),
-                                    env.isdir(path)))
+                    cls = path_class(path, onedrive, network)
+                    if share_root(path) in dead:
+                        exists = None
+                    elif cls == "NETWORK":
+                        exists = env.share_isdir(path)
+                    else:
+                        exists = env.isdir(path)
+                    folders.append((scope, path, cls, exists))
     return decide_addins(folders, cache, len(env.subdirs(cache)))
 
 
@@ -4373,9 +4531,17 @@ def probe_share_latency(env, facts):
         if cls == "NETWORK" and folder not in folders:
             folders.append(folder)
     rows = []
+    dead = set()
     for folder in folders[:SHARE_FOLDERS_TIMED]:
+        if share_root(folder) in dead:
+            rows.append((folder, None, 0, "not tried: the share did not "
+                                          "answer for the folder before it"))
+            continue
         elapsed, entries, error = env.time_listdir(folder)
+        if isinstance(error, Stalled) and share_root(folder):
+            dead.add(share_root(folder))
         rows.append((folder, elapsed, entries, error))
+    facts["unreachable"] = sorted(dead)
     return decide_share_latency(rows,
                                 max(len(folders) - SHARE_FOLDERS_TIMED, 0))
 
@@ -4420,11 +4586,16 @@ def probe_aprx(env, facts):
     recent = facts.get("recent") or []
     projects = []
     online_only = facts.get("recent_online_only") or ()
+    dead = set(facts.get("unreachable") or [])
     for path, _when, _cls in recent[:APRX_MAX_PROJECTS]:
         if ntpath.normcase(path) in online_only:
             projects.append({"path": path,
                              "error": "online-only, not opened so it is not "
                                       "downloaded"})
+            continue
+        if share_root(path) in dead:
+            projects.append({"path": path, "error": "not opened: the share "
+                                                    "did not answer in PF-03"})
             continue
         texts, truncated, error = env.read_zip_json(path)
         if error:
@@ -6195,7 +6366,7 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None, blobs=None):
+                 dns=None, blobs=None, stalled=()):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -6218,6 +6389,9 @@ class FakeEnv(Env):
         self._zips = dict([(_norm(k), v) for k, v in (zips or {}).items()])
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
+        self._stalled = set([share_root(r) for r in stalled])
+        self.listed = []
+        self.share_dir_reads = []
         self.zip_reads = []
         self.written = []
 
@@ -6380,7 +6554,14 @@ class FakeEnv(Env):
         return self._events.get(log, (None, "no such log on the stand-in "
                                             "machine"))
 
+    def share_isdir(self, path):
+        self.share_dir_reads.append(path)
+        if share_root(path) in self._stalled:
+            return None
+        return self.isdir(path)
+
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
+        self.listed.append(path)
         return self._listing.get(_norm(path),
                                  (None, 0, "not reachable on the stand-in "
                                            "machine"))
@@ -9235,6 +9416,22 @@ def _self_test_body():
               "and the sizes are the real ones")
         check([e.isdir for e in full if e.name == "sub"] == [True],
               "a directory is reported as one")
+        real_isdir = os.path.isdir
+        isdir_calls = []
+
+        def counting_isdir(path):
+            isdir_calls.append(path)
+            return real_isdir(path)
+
+        os.path.isdir = counting_isdir
+        try:
+            counted, _, _ = live.scan(root, depth=3)
+        finally:
+            os.path.isdir = real_isdir
+        check(len(counted) >= 4 and len(isdir_calls) == 1,
+              "a scan asks isdir once, for the root, and not again for every "
+              "entry: the second stat per entry was a second round trip on a "
+              "redirected folder  <-- pinned defect")
         bounded, _, bounded_cut = live.scan(root, depth=3, limit=2)
         check(len(bounded) == 2, "the limit stops the walk where it says it will")
         _, _, edge_cut = live.scan(root, depth=3, limit=len(full))
@@ -9268,13 +9465,14 @@ def _self_test_body():
     server.listen(1)
     port = server.getsockname()[1]
     try:
-        opened, elapsed, error = live.tcp("127.0.0.1", port, 2000)
+        opened, elapsed, error, looked = live.tcp("127.0.0.1", port, 2000)
         check(opened is True, "a listening port is reported open")
         check(error is None, "with no error")
         check(elapsed >= 0, "and an elapsed time in milliseconds")
+        check(looked >= 0, "and the name lookup time, kept apart from it")
     finally:
         server.close()
-    shut, shut_ms, shut_error = live.tcp("127.0.0.1", port, 1000)
+    shut, shut_ms, shut_error, _shut_looked = live.tcp("127.0.0.1", port, 1000)
     check(shut is False, "a port with nothing behind it is reported closed")
     check(bool(shut_error), "and the reason is carried back, not swallowed")
     check(shut_ms <= 1100,
@@ -9714,6 +9912,184 @@ def _self_test_body():
           "an IPv6 literal is probed where this host has an IPv6 loopback, "
           "and the check is vacuous where it has none")
 
+    # Each address gets its own deadline, and a socket that cannot be made is
+    # one address failing.
+    real_socket = socket.socket
+    made = []
+
+    class SlowSocket(object):
+        """Every address blackholed: connect waits out its own timeout."""
+
+        def __init__(self, family, kind, proto):
+            self.wait = None
+            made.append(self)
+
+        def settimeout(self, seconds):
+            self.wait = seconds
+
+        def connect(self, address):
+            time.sleep(self.wait)
+            raise socket.timeout("timed out")
+
+        def close(self):
+            self.wait = -1
+
+    def listed(count):
+        return lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.%d" % n, 1))
+            for n in range(count)]
+
+    socket.socket = SlowSocket
+    socket.getaddrinfo = listed(2)
+    try:
+        blackholed = live.tcp("blackhole.example", 1433, 300)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+    check(blackholed[0] is False and len(made) == 2
+          and [m.wait for m in made] == [-1, -1],
+          "a name whose every address is blackholed is closed, not open, and "
+          "every socket it made was closed")
+    del made[:]
+    waits = []
+
+    class RecordingSocket(SlowSocket):
+        def settimeout(self, seconds):
+            waits.append(seconds)
+            self.wait = 0.2 if len(waits) == 1 else 0
+
+    socket.socket = RecordingSocket
+    socket.getaddrinfo = listed(2)
+    try:
+        live.tcp("blackhole.example", 1433, 300)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+    check(len(waits) == 2 and waits[0] == 0.3 and waits[1] == 0.3,
+          "the second address gets the whole timeout even when the first "
+          "used most of it: a blackholed IPv6 address took the deadline the "
+          "IPv4 address needed  <-- pinned defect")
+    del made[:]
+    socket.socket = SlowSocket
+    socket.getaddrinfo = listed(TCP_MAX_ADDRESSES + 3)
+    try:
+        live.tcp("round.robin.example", 1433, 1)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+    check(len(made) == TCP_MAX_ADDRESSES,
+          "a name with more addresses than TCP_MAX_ADDRESSES is tried on the "
+          "first few only")
+
+    def refusing_family(family, kind, proto):
+        if family == socket.AF_INET6:
+            raise OSError("an address family not supported")
+        return real_socket(family, kind, proto)
+
+    mixed_listener = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+    mixed_listener.bind(("127.0.0.1", 0))
+    mixed_listener.listen(1)
+    mixed_port = mixed_listener.getsockname()[1]
+    socket.getaddrinfo = lambda *a, **k: [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", mixed_port)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+         ("127.0.0.1", mixed_port))]
+    socket.socket = refusing_family
+    try:
+        unsupported = live.tcp("v6refused.example", mixed_port, 2000)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+        mixed_listener.close()
+    check(unsupported[0] is True,
+          "an address family the stack refuses is one address failing: the "
+          "IPv4 address is still tried and the check is not Skipped  "
+          "<-- pinned defect")
+    apart_listener = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+    apart_listener.bind(("127.0.0.1", 0))
+    apart_listener.listen(1)
+    apart_port = apart_listener.getsockname()[1]
+    socket.getaddrinfo = lambda host, port, *a, **k: time.sleep(0.5) or [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+    try:
+        apart = live.tcp("slowname.example", apart_port, 2000)
+        apart_shut = live.tcp("slowname.example", 0, 2000)
+    finally:
+        socket.getaddrinfo = real_getaddrinfo
+        apart_listener.close()
+    check(apart[0] is True and apart[3] >= 450 and apart[1] < apart[3]
+          and apart_shut[0] is False and apart_shut[3] >= 450
+          and apart_shut[1] < apart_shut[3],
+          "the name lookup time is returned apart from the connect time, "
+          "open or closed: a 500 ms lookup is not in a connect that took a "
+          "few ms  <-- pinned defect")
+
+    # A read on a dead share is cut off at its deadline.
+    check(run_bounded(lambda: 7, 1000) == (True, 7),
+          "a read that returns in time answers with its value")
+    started = time.time()
+    check(run_bounded(lambda: time.sleep(5), 100) == (False, None)
+          and time.time() - started < 2,
+          "and one that does not is abandoned at the deadline, not waited "
+          "for  <-- pinned defect")
+    raises(lambda: run_bounded(lambda: 1 // 0, 1000),
+           "an error inside the read is raised to the caller",
+           kind=ZeroDivisionError)
+    quick = Env()
+    quick.share_timeout_ms = 200
+    share_dir = tempfile.mkdtemp()
+    try:
+        io.open(os.path.join(share_dir, "f.txt"), "w").close()
+        real_scandir = os.scandir
+
+        os.scandir = lambda path: time.sleep(5)
+        started = time.time()
+        try:
+            hung_listing = quick.time_listdir(share_dir)
+        finally:
+            os.scandir = real_scandir
+        check(hung_listing[0] is None and isinstance(hung_listing[2], Stalled)
+              and "did not answer within 200 ms" in hung_listing[2]
+              and time.time() - started < 2,
+              "a share listing that hangs comes back at the deadline as a "
+              "Stalled reason  <-- pinned defect")
+        fine = quick.time_listdir(share_dir)
+        gone = quick.time_listdir(os.path.join(share_dir, "nope"))
+        check(fine[0] is not None and fine[1] == 1 and fine[2] is None
+              and gone[0] is None and not isinstance(gone[2], Stalled)
+              and gone[2],
+              "a listing that works is timed, and one that fails fast keeps "
+              "its own error and is not called a stalled share")
+        check(quick.share_isdir(share_dir) is True
+              and quick.share_isdir(os.path.join(share_dir, "nope")) is False,
+              "the bound directory check answers True and False for what is "
+              "there")
+        quick.isdir = lambda path: time.sleep(5)
+        check(quick.share_isdir(share_dir) is None,
+              "and None, which is not False, when the share does not answer  "
+              "<-- pinned defect")
+        del quick.isdir
+        import zipfile
+        real_zipfile = zipfile.ZipFile
+
+        zipfile.ZipFile = lambda path: time.sleep(5)
+        started = time.time()
+        try:
+            hung_read = quick.read_zip_json(os.path.join(share_dir, "p.aprx"))
+        finally:
+            zipfile.ZipFile = real_zipfile
+        check(hung_read[0] == [] and isinstance(hung_read[2], Stalled)
+              and time.time() - started < 2,
+              "an .aprx read that hangs comes back at the deadline with a "
+              "Stalled reason  <-- pinned defect")
+        check(quick.read_zip_json(os.path.join(share_dir, "f.txt"))[2]
+              and not isinstance(
+                  quick.read_zip_json(os.path.join(share_dir, "f.txt"))[2],
+                  Stalled),
+              "while one that fails fast keeps its own error")
+    finally:
+        shutil.rmtree(share_dir, ignore_errors=True)
+
     # DL-12: a process list nobody could read is not a closed Pro.
     winenv = Env()
     winenv.windows = True
@@ -9796,6 +10172,83 @@ def _self_test_body():
     check(plan_unparsed == (None, None) and plan_failed == (None, None),
           "and a powercfg answer that is not a scheme, or that failed, is "
           "unread")
+    # Every child process has a deadline, and a child that misses it is unread.
+    seen_timeouts = []
+
+    def tasklist_hangs(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired("tasklist", kwargs.get("timeout"))
+
+    winenv.session_id = lambda: 1
+    try:
+        subprocess.check_output = tasklist_hangs
+        hung_list = winenv.processes("ArcGISPro.exe")
+        hung_plan = winenv.power_plan()
+    finally:
+        subprocess.check_output = real_check_output
+        del winenv.session_id
+    check(seen_timeouts == [SUBPROCESS_TIMEOUT_S, SUBPROCESS_TIMEOUT_S],
+          "tasklist and powercfg are both given a timeout: neither had one, "
+          "so a sick machine held the run  <-- pinned defect")
+    check(hung_list is None and hung_plan == (None, None),
+          "and a child that outlasts it is unread (None), never an empty "
+          "answer that DL-12 would read as a closed Pro")
+    check(SUBPROCESS_TIMEOUT_S == 30
+          and Env._run.__defaults__ == (SUBPROCESS_TIMEOUT_S,),
+          "the default deadline of a PowerShell or wevtutil child is 30 "
+          "seconds, not 120  <-- pinned defect")
+
+    class HungChild(Env):
+        windows = True
+
+        def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+    hung_child = HungChild()
+    check(hung_child.nic_power() == (None, "did not finish within 30 seconds")
+          and hung_child.events("System", "*", 5)
+          == (None, "did not finish within 30 seconds"),
+          "a PowerShell or event-log read that times out says how long it "
+          "waited, instead of printing a TimeoutExpired repr")
+    check(decide_nic(None, "did not finish within 30 seconds")["measured"]
+          is False,
+          "and the check built on it is unmeasured")
+
+    # Constrained Language Mode refuses to set a property on a .NET type.
+    pre = Env.ps_preamble
+    check("LanguageMode -eq 'FullLanguage'" in pre
+          and pre.index("LanguageMode") < pre.index("OutputEncoding")
+          and pre.startswith("$ErrorActionPreference = 'Stop';"),
+          "the encoding line is guarded by a language-mode test, so it is "
+          "not run where it is refused  <-- pinned defect")
+    def child_says(script, shell=None):
+        """(exit code, stdout) of a real PowerShell, or (None, "") if none."""
+        try:
+            code, out, _ = winenv._run(
+                [shell or shutil.which("powershell") or "powershell-is-absent",
+                 "-NoProfile", "-NonInteractive", "-Command", script],
+                timeout=60)
+        except Exception:
+            return None, ""
+        return code, out.strip()
+
+    check(child_says("'x'", "prostall-no-such-shell") == (None, ""),
+          "a PowerShell that cannot start answers (None, nothing), not a "
+          "traceback")
+    ready = sys.platform == "win32" and child_says("'x'") == (0, "x")
+    clm = (child_says("$ExecutionContext.SessionState.LanguageMode = "
+                      "'ConstrainedLanguage'; " + pre + "'read'")
+           if ready else (0, "read"))
+    full = (child_says(pre + "[Console]::OutputEncoding.CodePage")
+            if ready else (0, "65001"))
+    check(clm == (0, "read"),
+          "under a real Constrained Language Mode session the preamble no "
+          "longer fails every read  <-- pinned defect (vacuous where "
+          "PowerShell is absent or will not start)")
+    check(full == (0, "65001"),
+          "and in Full Language it still sets UTF-8 output (vacuous where "
+          "PowerShell is absent)")
+
     unknown = decide_pro_running(None)
     check(unknown["status"] == "Info" and unknown["measured"] is False
           and unknown["dataloss"] is True
@@ -9896,6 +10349,151 @@ def _self_test_body():
           and "not measured" in _join(nothing_listed["observed"]),
           "a share nobody could list names the reason and says it was not "
           "measured")
+
+    # PF-03, PF-22 and PF-33: a share that never answers is measured once and
+    # then left alone.
+    dead_note = Stalled("did not answer within 5000 ms")
+    stalled_share = decide_share_latency([(r"\\files\g0", None, 0, dead_note)])
+    check(stalled_share["status"] == "Fail"
+          and "did not answer within 5000 ms" in stalled_share["result"]
+          and "no answer" in _join(stalled_share["observed"])
+          and make_check(**stalled_share)["status"] == "Fail",
+          "a share that never answered is a measured Fail, not an Info: Pro "
+          "waits on it too  <-- pinned defect")
+    check(decide_share_latency([(r"\\files\g0", None, 0, dead_note),
+                                ("b", 20, 5, None)])["status"] == "Fail",
+          "and a fast folder beside it does not hide it")
+    check(share_root(r"\\Files\G0\a\p.aprx") == r"\\files\g0"
+          and share_root(r"Z:\p\x.aprx") == "z:" and share_root("") == ""
+          and share_root(None) == "" and share_root(r"p\x.aprx") == "",
+          "the root of a UNC path is its server and share, of a mapped drive "
+          "its letter, and of anything else nothing")
+
+    twins = [(r"\\files\g0\a\p.aprx", "t", "NETWORK"),
+             (r"\\files\g0\b\p.aprx", "t", "NETWORK")]
+    dead_env = FakeEnv(listing={r"\\files\g0\a": (None, 0, dead_note)})
+    dead_facts = {"recent": twins}
+    dead_record = probe_share_latency(dead_env, dead_facts)
+    check(dead_env.listed == [r"\\files\g0\a"]
+          and "not tried" in _join(dead_record["observed"])
+          and dead_record["status"] == "Fail",
+          "a second folder on a share that did not answer is not opened: one "
+          "dead share was waited on once per folder  <-- pinned defect")
+    check(dead_facts.get("unreachable") == [r"\\files\g0"],
+          "and the dead share is recorded in the facts for the checks that "
+          "run after it  <-- pinned defect")
+    split_env = FakeEnv(listing={r"\\files\g0\a": (None, 0, dead_note),
+                                 r"\\files\g1\x": (30, 2, None)})
+    split_facts = {"recent": [twins[0],
+                              (r"\\files\g1\x\p.aprx", "t", "NETWORK")]}
+    probe_share_latency(split_env, split_facts)
+    check(split_env.listed == [r"\\files\g0\a", r"\\files\g1\x"]
+          and split_facts.get("unreachable") == [r"\\files\g0"],
+          "a different share is still timed, and only the dead one is "
+          "recorded")
+    plain_facts = {"recent": twins}
+    probe_share_latency(FakeEnv(), plain_facts)
+    check(plain_facts.get("unreachable") == [],
+          "a share that answered with an error is not recorded as dead: only "
+          "a wait that ran out is")
+
+    skip_env = fake_healthy()
+    local_project = (r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx",
+                     "t", "LOCAL")
+    skip_record = probe_aprx(skip_env, {
+        "pro_running": False, "unreachable": [r"\\files\g0"],
+        "recent": [twins[0], local_project]})
+    check(skip_env.zip_reads == [local_project[0]]
+          and "not opened" in _join(skip_record["observed"])
+          and skip_record["status"] == "Info",
+          "PF-22 does not open a project on a share PF-03 found dead, still "
+          "reads the others, and says what it skipped  <-- pinned defect")
+    open_env = fake_healthy()
+    probe_aprx(open_env, {"pro_running": False, "recent": [twins[0]]})
+    check(open_env.zip_reads == [twins[0][0]],
+          "and without the fact it opens the project as before")
+
+    addin_env = fake_healthy()
+    addin_env._reg[_norm(ADDIN_FOLDER_KEYS[0][1])] = {
+        r"\\files\g0\addins": "", r"\\files\g1\addins": "",
+        r"C:\Addins": ""}
+    addin_env._tree[_norm(r"\\files\g1\addins")] = (r"\\files\g1\addins", [])
+    addin_env._tree[_norm(r"C:\Addins")] = (r"C:\Addins", [])
+    addin_record = probe_addins(addin_env, {"unreachable": [r"\\files\g0"]})
+    check(r"\\files\g0\addins" not in "".join(addin_env.share_dir_reads)
+          and addin_env.share_dir_reads == [r"\\files\g1\addins"],
+          "PF-33 does not open an add-in folder on a dead share, opens a "
+          "live share through the deadline-bound call only, and opens a "
+          "local folder as before  <-- pinned defect")
+    check(addin_record["status"] == "Warn"
+          and "did not answer" in _join(addin_record["observed"])
+          and r"\\files\g0\addins" in addin_record["result"],
+          "and reports the skipped folder as unreachable, with the reason")
+    hung_env = fake_healthy()
+    hung_env._reg[_norm(ADDIN_FOLDER_KEYS[0][1])] = {r"\\files\g2\addins": ""}
+    hung_env._stalled = set([r"\\files\g2"])
+    hung_record = probe_addins(hung_env, {})
+    check(hung_record["status"] == "Warn"
+          and "<not reachable" in _join(hung_record["observed"]),
+          "an add-in folder whose own check ran out is unreachable, not "
+          "present  <-- pinned defect")
+    check(decide_addins([("user", r"\\s\a", "NETWORK", None)], "c",
+                        0)["status"] == "Warn"
+          and decide_addins([("user", r"\\s\a", "NETWORK", True)], "c",
+                            0)["status"] == "Warn"
+          and decide_addins([("user", "C:\\a", "LOCAL", True)], "c",
+                            0)["status"] == "Pass",
+          "a folder that was not opened counts as unreachable and a local one "
+          "that opens still passes")
+
+    # PF-32 and DL-10: the connect is judged without the name lookup.
+    slow_dns = FakeEnv(tcp_map={"db": (True, 20, None, 300)},
+                       dns={"db": (["10.0.0.5"], 0, None)})
+    slow_facts = {}
+    slow_connect = probe_sde_reach(slow_dns, slow_facts,
+                                   opts_with(sde_server="db"))
+    check(slow_connect["status"] == "Pass"
+          and "name lookup took 300 ms and is not counted"
+          in _join(slow_connect["observed"]),
+          "a 20 ms connect after a 300 ms name lookup is a Pass for DL-10: "
+          "the lookup is not a slow database  <-- pinned defect")
+    slow_lookup = probe_dns(slow_dns, slow_facts, opts_with(sde_server="db"))
+    check(slow_lookup["status"] == "Warn"
+          and "300 ms" in slow_lookup["result"],
+          "and PF-32 Warns on the first lookup, not on the cached 0 ms "
+          "second one  <-- pinned defect")
+    check(probe_dns(slow_dns, {}, opts_with(sde_server="db"))["status"]
+          == "Pass",
+          "without the first lookup PF-32 times its own, as before")
+    check(decide_tcp("T-1", "Network", "t", "h", 1433,
+                     (True, 249, None, 5000), 250, "i", "f")["status"] == "Pass"
+          and decide_tcp("T-1", "Network", "t", "h", 1433,
+                         (True, 251, None, 1), 250, "i", "f")["status"]
+          == "Warn"
+          and decide_tcp("T-1", "Network", "t", "h", 1433,
+                         (False, 900, "refused", 1), 250, "i",
+                         "f")["status"] == "Fail",
+          "the verdict follows the connect time alone, whatever the lookup "
+          "took")
+    lost_name = FakeEnv(tcp_map={"gisdb": (None, 1200, "the name did not "
+                                                       "resolve: x", 1200)})
+    lost_facts = {}
+    check(probe_sde_reach(lost_name, lost_facts,
+                          opts_with(sde_server="gisdb"))["status"] == "Info"
+          and "1200 ms" in _join(probe_dns(
+              lost_name, lost_facts, opts_with(sde_server="gisdb"))
+              ["observed"]),
+          "a name that did not resolve keeps DL-10 Info, and PF-32 reports "
+          "how long that first lookup took")
+    both = run(FakeEnv(tcp_map={"db": (True, 20, None, 300)},
+                       dns={"db": (["10.0.0.5"], 0, None)}),
+               opts_with(sde_server="db"))
+    check(by_id(both["checks"], "DL-10")["status"] == "Pass"
+          and by_id(both["checks"], "PF-32")["status"] == "Warn"
+          and "DL-10" not in both["act_first"],
+          "in a whole run a 300 ms lookup and a 20 ms connect give DL-10 Pass "
+          "and PF-32 Warn, so the delay goes to the network team, not to the "
+          "database team  <-- pinned defect")
 
     # PF-22: the cap is stated, and unreadable text names its cause.
     many = fake_healthy()
