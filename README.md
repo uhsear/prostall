@@ -242,11 +242,12 @@ identical labels. That matters more than it sounds: the path logic answers quest
 paths, and two of the bugs it pins are cases where the standard library answers for the host
 instead of for the path. Most reads that only exist on Windows are run twice, once with the
 platform switched off, so each host walks the branch the other one takes. Some cases need a real
-Windows: the long-path walk, the generated PowerShell, and the launcher. On another host each such
-block prints one `SKIP` line with its reason and the number of cases it stands for. The last line
-counts the skipped cases apart, so the assertions plus the skipped cases are the same on every
-host. On Windows each of those blocks also asserts that it ran exactly the number its `SKIP` line
-states.
+Windows: the long-path walk, the generated PowerShell, and the launcher. Two blocks need
+`prostall.bat` or `README.md` beside the script. On another host, or for a lone copy of
+`prostall.py`, each such block prints one `SKIP` line with its reason and the number of cases it
+stands for. The last line counts the skipped cases apart, so the assertions plus the skipped cases
+are the same on every host. Where each of those blocks runs, it also asserts that it ran exactly
+the number its `SKIP` line states.
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
 for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement`,
