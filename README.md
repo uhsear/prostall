@@ -227,8 +227,9 @@ off, so each host walks the branch the other one takes and the count stays equal
 
 On Windows the tool starts four programs that ship with Windows, all read-only: `powershell.exe`
 for `Get-MpPreference`, `Get-NetAdapter`, `Get-NetAdapterPowerManagement` and
-`Get-SmbClientConfiguration` (plus one read of PowerShell's language mode), `wevtutil qe` for the event logs, `tasklist` for the process list and
-`powercfg /getactivescheme` for the power plan. It reads a project file with `zipfile` and never
+`Get-SmbClientConfiguration` (plus one read of PowerShell's language mode), `wevtutil qe` for the event logs and `tasklist` for the process list.
+It reads the power plan through the Windows power API (`powrprof`) and runs
+`powercfg /getactivescheme` only when that fails. It reads a project file with `zipfile` and never
 writes one.
 
 ## The existing alternatives
@@ -371,7 +372,7 @@ silent edit loss outranks every performance finding.
 | PF-11 | Which graphics adapter Windows hands Pro. |
 | PF-12 | Installed and free memory, the system commit charge against the commit limit, the page file setting, and the low virtual memory events DL-13 found. |
 | PF-13 | Free space on the system volume and on any local project volume. |
-| PF-15 | The active power plan. |
+| PF-15 | The active power plan, judged by its processor class (power saver, balanced or high performance) and not by its name. A Modern Standby PC, a laptop and a virtual machine get `Info`. |
 | PF-17 | Whether Microsoft Defender excludes the Pro install folder, the editor's ESRI folders and `ArcGISPro.exe`, graded only while Defender is the active scanner. In passive, EDR block, not running or not installed it is `Info` and names the product Windows Security Center shows as on. Other antivirus products beside a working Defender are named and never change the verdict. |
 | PF-19 | A bounded TCP connect to the portal. A name that does not resolve is `Info`, like DL-10. |
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
@@ -405,8 +406,10 @@ recovery lead for the lost work into the performance section and out of the act-
   allowance is this tool's.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
-  `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
-  test workstation.
+  `Info`, never `Pass`. An unelevated `Get-NetAdapterPowerManagement` often answers nothing, and did
+  on the test workstation. The tool then reads the WMI class `MSPower_DeviceEnable` and the
+  adapter's `PnPCapabilities` registry value. Only WMI can say `Enabled`. A clear bit or a missing
+  value is the driver default, which is `Info`, not `Warn`.
 - **DL-13, event timeline.** Each log is queried with `wevtutil qe`. A log that answers "Access is
   denied", or a reply that is not XML, is named as unreadable. It is never counted as a quiet log.
   Events are matched on the provider as well as the id, because Winlogon also writes event 1002.

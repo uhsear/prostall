@@ -270,6 +270,63 @@ EVENT_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
 EMPTY_GDBTABLE_BYTES = 4096
 
 HIGH_PERFORMANCE_PLAN = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
+# The Best performance power-mode overlay of Windows 11. Microsoft documents
+# the overlay GUIDs, but PowerGetEffectiveOverlayScheme answered all zeros on
+# the machine this was written on, so the call is UNCONFIRMED end to end.
+POWER_OVERLAY_BEST = "ded574b5-45a0-4f42-8737-46345c09c238"
+# What the processor personality of a plan means. UNCONFIRMED against the
+# Microsoft pages: the value is read through PowerReadACValueIndex and a
+# high-performance plan answered 1 here.
+POWER_PERSONALITY = {0: "power saver", 1: "high performance", 2: "balanced"}
+BIOS_KEY = r"HKLM\HARDWARE\DESCRIPTION\System\BIOS"
+# DL-04 reads each adapter through up to three sources, in order, because the
+# NetAdapter provider refuses a standard user on some machines ("A device
+# attached to the system is not functioning"). Every source sits in a try
+# block, so a failure falls through and never ends the run.
+#   1. Get-NetAdapterPowerManagement.
+#   2. The root/wmi class MSPower_DeviceEnable, matched by the adapter's
+#      PnPDeviceID. A standard user could read it on the one machine tested;
+#      elsewhere that is UNCONFIRMED. WMI is the only source that may say
+#      Enabled.
+#   3. PnPCapabilities in the adapter's class key. A standard user may not
+#      open one subkey (Properties), so the listing keeps what it could
+#      read. The bit semantics are UNCONFIRMED: "bit 0x08 set" is taken as
+#      power saving off, and a clear bit or an absent value is the driver
+#      default (state Default), not proof that it is on.
+# A state of Default or null leaves the check undetermined.
+NIC_POWER_SCRIPT = (
+    "$classKey = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\"
+    "Class\\{4d36e972-e325-11ce-bfc1-08002be10318}'; "
+    "$r = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | "
+    "ForEach-Object { $a = $_; $state = $null; "
+    "try { $state = [string](Get-NetAdapterPowerManagement -Name $a.Name "
+    "-ErrorAction Stop).AllowComputerToTurnOffDevice } "
+    "catch { $state = $null }; "
+    "if (-not $state -and $a.PnPDeviceID) { try { "
+    "$w = @(Get-CimInstance -Namespace root/wmi "
+    "-ClassName MSPower_DeviceEnable -ErrorAction Stop | "
+    "Where-Object { $_.InstanceName.StartsWith("
+    "$a.PnPDeviceID, [StringComparison]::OrdinalIgnoreCase) }); "
+    "if ($w.Count -gt 0 -and $w[0].Enable -is [bool]) { "
+    "$state = if ($w[0].Enable) { 'Enabled' } else { 'Disabled' } } "
+    "} catch { $state = $null } }; "
+    "if (-not $state -and $a.InterfaceGuid) { try { "
+    "$p = Get-ChildItem -LiteralPath $classKey "
+    "-ErrorAction SilentlyContinue | "
+    "ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath "
+    "-ErrorAction SilentlyContinue } | Where-Object { "
+    "$_.NetCfgInstanceId -eq $a.InterfaceGuid } | Select-Object -First 1; "
+    "if ($p -and $p.PnPCapabilities -is [int] -and "
+    "($p.PnPCapabilities -band 8)) { $state = 'Disabled' } "
+    "elseif ($p) { $state = 'Default' } } catch { $state = $null } }; "
+    "[pscustomobject]@{name = $a.Name; description = $a.InterfaceDescription; "
+    "state = $state} }); ConvertTo-Json -Compress -InputObject $r")
+# A hypervisor puts its own name in the firmware strings. The CPUID
+# hypervisor bit is no use: a physical PC running Windows on top of Hyper-V
+# (virtualization-based security) sets it too.
+VIRTUAL_MACHINE = re.compile(
+    r"\b(?:vmware|virtual|qemu|kvm|bochs|innotek|parallels|openstack|xen\b"
+    r"|google compute engine|amazon ec2)", re.IGNORECASE)
 GPU_PREFERENCE_KEY = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences"
 GPU_PREFERENCE_WANTED = "GpuPreference=2;"
 PRO_REG_KEY = r"HKLM\SOFTWARE\ESRI\ArcGISPro"
@@ -2053,14 +2110,32 @@ def decide_disk(volumes):
             "session folders (PF-07), which grow on their own.")
 
 
-def decide_power_plan(guid, name):
+def is_virtual_machine(maker, product):
+    """True when the firmware strings name a hypervisor, False when they do
+    not, None when the machine gave no strings."""
+    if not maker and not product:
+        return None
+    return bool(VIRTUAL_MACHINE.search("%s %s" % (maker or "", product or "")))
+
+
+def decide_power_plan(guid, name, personality=None, aoac=None, batteries=None,
+                      overlay=None, virtual=None):
     """PF-15. The active power plan.
 
     Not a data-loss cause on its own, but a throttled processor lengthens the
     window in which a save can time out, and a timed-out save is how an edit
     ends up stranded.
+
+    personality is the plan's processor class (0 power saver, 1 high
+    performance, 2 balanced) and does not depend on the plan's name, so a
+    renamed, duplicated or translated plan reads the same. aoac and batteries
+    come from the power capabilities, overlay is the Windows 11 power mode.
+    Each is None when it could not be read. The plan's name decides only when
+    the personality could not be read.
     """
     title = "Power plan"
+    expected = ("High performance while docked, so the processor is not "
+                "parked during a long draw or a long save.")
     if not guid:
         return dict(
             cid="PF-15", category="System", status="Info", measured=False,
@@ -2071,23 +2146,58 @@ def decide_power_plan(guid, name):
             expected="High performance, or a balanced plan with no processor "
                      "cap while on mains power.",
             fix="Look in Control Panel > Power Options.")
-    high = (guid.lower() == HIGH_PERFORMANCE_PLAN
-            or bool(re.search(r"high performance|ultimate", name or "",
-                              re.IGNORECASE)))
+    kind = POWER_PERSONALITY.get(personality)
+    observed = ["%s  (%s)" % (name or "<unnamed>", guid),
+                "Processor class of the plan: %s" % (kind or "<unreadable>")]
+    if overlay:
+        observed.append("Power mode overlay: %s" % overlay)
+    high = (personality == 1 or guid.lower() == HIGH_PERFORMANCE_PLAN
+            or (overlay or "").lower() == POWER_OVERLAY_BEST
+            or (kind is None and bool(re.search(
+                r"high performance|ultimate", name or "", re.IGNORECASE))))
+    if high:
+        return dict(
+            cid="PF-15", category="System", status="Pass", title=title,
+            result="The power plan is \"%s\"." % (name or "unnamed"),
+            observed=observed, expected=expected)
+
+    def info(result, fix, measured=True):
+        return dict(cid="PF-15", category="System", status="Info",
+                    measured=measured, title=title, result=result,
+                    observed=observed, expected=expected, fix=fix)
+
+    if virtual:
+        return info("This is a virtual machine, so the host's power plan "
+                    "decides how fast the processor runs, not this one.",
+                    "Check the power plan of the host.")
+    if aoac:
+        return info("The power plan is \"%s\". This PC reports a low-power "
+                    "idle design (Modern Standby), which has no High "
+                    "performance plan." % (name or "unnamed"),
+                    "Set Power mode to Best performance in Settings > System "
+                    "> Power & battery while the PC is plugged in.")
+    if kind is None:
+        return info("Could not check: the plan's processor class could not "
+                    "be read, and its name says nothing in this language.",
+                    "Look in Control Panel > Power Options.", measured=False)
+    if aoac is None or batteries is None:
+        return info("Could not check: whether this PC has a battery or uses "
+                    "Modern Standby could not be read.",
+                    "Look in Control Panel > Power Options.", measured=False)
+    if batteries:
+        return info("The power plan is \"%s\" (%s). This PC has a battery, "
+                    "and the plan on mains power cannot be told from the plan "
+                    "on battery." % (name or "unnamed", kind),
+                    "While docked, choose High performance in Control Panel "
+                    "> Power Options.")
     return dict(
-        cid="PF-15", category="System", status="Pass" if high else "Warn",
-        title=title,
-        result=("The power plan is \"%s\"." % name if high else
-                "The power plan is \"%s\", which can slow the processor down "
-                "to save power." % (name or "unnamed")),
-        observed="%s  (%s)" % (name or "<unnamed>", guid),
-        expected="High performance while docked, so the processor is not "
-                 "parked during a long draw or a long save.",
-        impact="" if high else
-               "A slowed processor makes Pro slower to open and draw, and "
+        cid="PF-15", category="System", status="Warn", title=title,
+        result="The power plan is \"%s\" (%s), which can slow the processor "
+               "down to save power." % (name or "unnamed", kind),
+        observed=observed, expected=expected,
+        impact="A slowed processor makes Pro slower to open and draw, and "
                "gives a save longer to time out.",
-        fix="" if high else
-            "Switch to the High performance power plan in Control Panel > "
+        fix="Switch to the High performance power plan in Control Panel > "
             "Power Options. If that plan is hidden by your organisation, ask "
             "IT to raise the minimum processor state instead. It is a "
             "machine-wide setting, so prostall does not change it.")
@@ -3937,6 +4047,34 @@ def powershell_reason(env, error):
     return error
 
 
+def power_capabilities_type():
+    """The SYSTEM_POWER_CAPABILITIES structure of winnt.h, 76 bytes.
+
+    The caller reads fields by name, so no offset is counted by hand.
+    """
+    import ctypes
+
+    class Capabilities(ctypes.Structure):
+        _fields_ = ([(n, ctypes.c_ubyte) for n in (
+            "PowerButtonPresent", "SleepButtonPresent", "LidPresent",
+            "SystemS1", "SystemS2", "SystemS3", "SystemS4", "SystemS5",
+            "HiberFilePresent", "FullWake", "VideoDimPresent",
+            "ApmPresent", "UpsPresent", "ThermalControl",
+            "ProcessorThrottle", "ProcessorMinThrottle",
+            "ProcessorMaxThrottle", "FastSystemS4", "Hiberboot",
+            "WakeAlarmPresent", "AoAc", "DiskSpinDown",
+            "HiberFileType", "AoAcConnectivitySupported")]
+            + [("spare3", ctypes.c_ubyte * 6),
+               ("SystemBatteriesPresent", ctypes.c_ubyte),
+               ("BatteriesAreShortTerm", ctypes.c_ubyte),
+               ("BatteryScale", ctypes.c_uint32 * 6)]
+            + [(n, ctypes.c_uint32) for n in (
+                "AcOnLineWake", "SoftLidWake", "RtcWake",
+                "MinDeviceWakeState", "DefaultLowLatencyWake")])
+
+    return Capabilities
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -4338,21 +4476,140 @@ class Env(object):
         except Exception:
             return None
 
-    def power_plan(self):
-        """(guid, name) of the active power scheme, or (None, None)."""
-        if not self.windows:
+    def _power_scheme(self):
+        """(guid, name, personality, overlay) through powrprof, or None.
+
+        personality is None when its value could not be read, and overlay is
+        None when Windows 10 has no such call or no overlay is active. Read
+        only, and it needs no administrator rights unless policy restricts
+        it. LocalFree on the GUID pointer follows the documented pattern of
+        the Power* calls that allocate; the page for PowerGetActiveScheme was
+        not reachable, so that rule is UNCONFIRMED.
+        """
+        try:
+            import ctypes
+            import uuid
+
+            class Guid(ctypes.Structure):
+                _fields_ = [("Data1", ctypes.c_uint32),
+                            ("Data2", ctypes.c_uint16),
+                            ("Data3", ctypes.c_uint16),
+                            ("Data4", ctypes.c_ubyte * 8)]
+
+            def guid_of(text):
+                out = Guid()
+                ctypes.memmove(ctypes.byref(out), uuid.UUID(text).bytes_le, 16)
+                return out
+
+            def guid_text(value):
+                return str(uuid.UUID(bytes_le=bytes(bytearray(value))))
+
+            powrprof = ctypes.WinDLL("powrprof")
+            kernel = ctypes.WinDLL("kernel32")
+            pointer = ctypes.POINTER(Guid)()
+            if powrprof.PowerGetActiveScheme(None, ctypes.byref(pointer)):
+                return None
+            scheme = Guid()
+            ctypes.memmove(ctypes.byref(scheme), pointer, 16)
+            kernel.LocalFree(pointer)
+
+            size = ctypes.c_uint32(0)
+            powrprof.PowerReadFriendlyName(None, ctypes.byref(scheme), None,
+                                           None, None, ctypes.byref(size))
+            buffer = ctypes.create_string_buffer(size.value)
+            name = None
+            if size.value and not powrprof.PowerReadFriendlyName(
+                    None, ctypes.byref(scheme), None, None, buffer,
+                    ctypes.byref(size)):
+                name = buffer.raw.decode("utf-16-le").rstrip("\0")
+
+            value = ctypes.c_uint32(0)
+            no_subgroup = guid_of("fea3413e-7e05-4911-9a71-700331f1c294")
+            personality_setting = guid_of(
+                "245d8541-3943-4422-b025-13a784f679b7")
+            personality = None
+            if not powrprof.PowerReadACValueIndex(
+                    None, ctypes.byref(scheme), ctypes.byref(no_subgroup),
+                    ctypes.byref(personality_setting), ctypes.byref(value)):
+                personality = value.value
+
+            overlay = None
+            overlay_call = getattr(powrprof,
+                                   "PowerGetEffectiveOverlayScheme", None)
+            active = Guid()
+            if (overlay_call is not None
+                    and not overlay_call(ctypes.byref(active))
+                    and any(bytearray(active))):
+                overlay = guid_text(active)
+            return guid_text(scheme), name, personality, overlay
+        except Exception:
+            return None
+
+    def _power_capabilities(self):
+        """(aoac, batteries) from SYSTEM_POWER_CAPABILITIES, or (None, None).
+
+        aoac is True on a machine with the low-power idle (Modern Standby)
+        model, a proxy for Modern Standby and not an exact test.
+        """
+        try:
+            import ctypes
+
+            caps = power_capabilities_type()()
+            # SystemPowerCapabilities is information level 4.
+            if ctypes.WinDLL("powrprof").CallNtPowerInformation(
+                    4, None, 0, ctypes.byref(caps), ctypes.sizeof(caps)):
+                return None, None
+            return bool(caps.AoAc), bool(caps.SystemBatteriesPresent)
+        except Exception:
             return None, None
+
+    def _oem_codec(self):
+        """The code page powercfg prints in. A console tool does not use the
+        ANSI page, so decoding its text as UTF-8 garbles every accent."""
+        import ctypes
+        return "cp%d" % ctypes.windll.kernel32.GetOEMCP()
+
+    def _powercfg_scheme(self):
+        """(guid, name) from powercfg, or (None, None).
+
+        The label before the GUID is localized, so the GUID is found by its
+        shape. The name is the rest of the line, because a plan name may
+        itself contain parentheses.
+        """
         try:
             import subprocess
             out = subprocess.check_output(["powercfg", "/getactivescheme"],
                                           stderr=subprocess.STDOUT)
-            text = out.decode("utf-8", "replace")
+            text = out.decode(self._oem_codec(), "replace")
         except Exception:
             return None, None
-        match = re.search(r"([0-9a-fA-F-]{36})\s*\((.+?)\)", text)
+        match = re.search(
+            r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+            r"[^(\r\n]*(?:\((.*)\))?", text)
         if not match:
             return None, None
-        return match.group(1), match.group(2).strip()
+        return match.group(1), (match.group(2) or "").strip()
+
+    def power_plan(self):
+        """(guid, name, personality, aoac, batteries, overlay).
+
+        Every part is None when it could not be read. powrprof is the first
+        source. powercfg is the second, and gives no personality or overlay.
+        """
+        if not self.windows:
+            return (None,) * 6
+        aoac, batteries = self._power_capabilities()
+        scheme = self._power_scheme()
+        if scheme:
+            guid, name, personality, overlay = scheme
+            return guid, name, personality, aoac, batteries, overlay
+        guid, name = self._powercfg_scheme()
+        return guid, name, None, aoac, batteries, None
+
+    def virtual_machine(self):
+        """True on a hypervisor guest, False on hardware, None unreadable."""
+        return is_virtual_machine(self.reg(BIOS_KEY, "SystemManufacturer"),
+                                  self.reg(BIOS_KEY, "SystemProductName"))
 
     def network_drives(self):
         """Drive letters that are network drives right now, such as ["Z:"].
@@ -4539,14 +4796,12 @@ class Env(object):
             "-InputObject $o")
 
     def nic_power(self):
-        """[{name, description, state}] for each physical adapter that is up."""
-        return self._powershell_json(
-            "$r = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq "
-            "'Up' } | ForEach-Object { $pm = Get-NetAdapterPowerManagement "
-            "-Name $_.Name -ErrorAction SilentlyContinue; [pscustomobject]@{"
-            "name = $_.Name; description = $_.InterfaceDescription; state = "
-            "$(if ($pm) { [string]$pm.AllowComputerToTurnOffDevice } else "
-            "{ $null })} }); ConvertTo-Json -Compress -InputObject $r")
+        """[{name, description, state}] for each physical adapter that is up.
+
+        state is Enabled, Disabled, Unsupported or Default, or null when no
+        source could read it. See NIC_POWER_SCRIPT for the sources.
+        """
+        return self._powershell_json(NIC_POWER_SCRIPT)
 
     def smb_client(self):
         """The SMB client settings PF-02 reads, as a dict, or (None, reason)."""
@@ -5166,8 +5421,9 @@ def probe_disk(env, facts):
 
 
 def probe_power_plan(env, facts):
-    guid, name = env.power_plan()
-    return decide_power_plan(guid, name)
+    guid, name, personality, aoac, batteries, overlay = env.power_plan()
+    return decide_power_plan(guid, name, personality, aoac, batteries, overlay,
+                             env.virtual_machine())
 
 
 def probe_portal(env, facts, opts):
@@ -6776,8 +7032,13 @@ def cleanup_scripts(check):
             "back. If your organisation hides the plan, it says so and "
             "changes nothing.",
             "& {\n"
-            "    $before = (powercfg /getactivescheme) -replace "
-            "'.*GUID:\\s*([0-9a-fA-F-]+).*', '$1'\n"
+            "    $before = [regex]::Match((powercfg /getactivescheme | "
+            "Out-String), '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-"
+            "[0-9a-fA-F]{12}').Value\n"
+            "    if (-not $before) {\n"
+            "        Write-Warning 'The active plan could not be read, so it "
+            "cannot be restored. Nothing was changed.'; return\n"
+            "    }\n"
             "    powercfg /setactive %s\n"
             "    if ($LASTEXITCODE -ne 0) {\n"
             "        Write-Warning 'The High performance plan is not "
@@ -7274,7 +7535,7 @@ class FakeEnv(Env):
     windows = True
 
     def __init__(self, reg=None, subkeys=None, tree=None, procs=(),
-                 mem=(None, None), disks=None, power=(None, None),
+                 mem=(None, None), disks=None, power=(None,) * 6,
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
@@ -7707,7 +7968,8 @@ def fake_healthy():
             projects + r"\Roads.aprx")},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
-        power=(HIGH_PERFORMANCE_PLAN, "High performance"),
+        power=(HIGH_PERFORMANCE_PLAN, "High performance", 1, False, False,
+               None),
         ps={"defender": (dict(DEFENDER_NORMAL, **{
                 "HideExclusionsFromLocalAdmins": False,
                 "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
@@ -7820,7 +8082,8 @@ def fake_sick():
         procs=["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
         mem=(8.0, 1.0),
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
-        power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
+        power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced", 2, False,
+               False, None),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
@@ -7919,6 +8182,7 @@ def _self_test_body():
     They send no packet to any host and write no report outside a temporary
     directory.
     """
+    import ctypes
     import io
     import shutil
     import tempfile
@@ -8868,9 +9132,101 @@ def _self_test_body():
           "and the same guid in upper case, because powercfg prints either")
     check(decide_power_plan("other-guid", "Ultimate Performance")["status"]
           == "Pass", "and a renamed one passes by its name")
-    check(decide_power_plan("other-guid", "Balanced")["status"] == "Warn",
-          "balanced warns, because a parked processor lengthens the window in "
-          "which a save can time out")
+    check(decide_power_plan("other-guid", "Balanced", 2, False, False,
+                            None)["status"] == "Warn",
+          "balanced on a desktop warns, because a parked processor lengthens "
+          "the window in which a save can time out")
+    check(decide_power_plan("other-guid", "Balanced")["status"] == "Info"
+          and decide_power_plan("other-guid", "Balanced")["measured"] is False,
+          "a plan name alone is not enough to warn: with no processor class "
+          "read, balanced is undetermined, not a verdict in English only")
+    duck_power = ("8ae61178-2c55-43f2-afb2-f83725823657",
+                  "optimizerDuck PowerPlan", 1, False, False, None)
+    duck = decide_power_plan(*duck_power)
+    check(duck["status"] == "Pass"
+          and make_check(**duck)["status"] == "Pass",
+          "a tuned plan called optimizerDuck PowerPlan passes by its "
+          "processor class, because its name and guid match nothing  "
+          "<-- pinned defect")
+    german = decide_power_plan("11111111-2222-3333-4444-555555555555",
+                               u"H\u00f6chstleistung (2)", 1, False, False,
+                               None)
+    check(german["status"] == "Pass",
+          "a duplicated, translated high performance plan passes by its "
+          "processor class  <-- pinned defect")
+    check(decide_power_plan("11111111-2222-3333-4444-555555555555",
+                            "Ausbalanciert", 2, False, False,
+                            None)["status"] == "Warn",
+          "and a translated balanced plan on a desktop still warns")
+    saver = decide_power_plan("g", "Energiesparmodus", 0, False, False, None)
+    check(saver["status"] == "Warn" and "power saver" in saver["result"]
+          and saver["impact"] and saver["fix"],
+          "a power saver plan on a desktop warns, names its class and says "
+          "what to do")
+    modern = decide_power_plan("g", "Balanced", 2, True, True, None)
+    check(modern["status"] == "Info" and modern["measured"] is True
+          and "Modern Standby" in modern["result"]
+          and "Power mode" in modern["fix"],
+          "a Modern Standby PC on a balanced plan is Info that points at the "
+          "Power mode setting, not a Warn with a plan it does not have")
+    check(decide_power_plan("g", "Balanced", 2, False, True,
+                            None)["status"] == "Info",
+          "a laptop on a balanced plan is Info: mains and battery cannot be "
+          "told apart")
+    check(decide_power_plan("g", "Balanced", 2, False, False, None,
+                            True)["status"] == "Info",
+          "a virtual machine is Info, because the host decides the speed")
+    check(decide_power_plan("g", "Balanced", 2, False, False,
+                            POWER_OVERLAY_BEST.upper())["status"] == "Pass",
+          "the Best performance power mode passes on any plan, in any case")
+    check(decide_power_plan("g", "Balanced", 2, False, False,
+                            "961cc777-2547-4f9d-8174-7d86181b8a7a"
+                            )["status"] == "Warn",
+          "and another power mode does not")
+    for odd in (None, 7):
+        unread = decide_power_plan("g", "Balanced", odd, False, False, None)
+        check(unread["status"] == "Info" and unread["measured"] is False,
+              "a processor class of %r is undetermined, not a verdict" % odd)
+    for aoac, batteries in ((None, False), (False, None)):
+        unread = decide_power_plan("g", "Balanced", 2, aoac, batteries, None)
+        check(unread["status"] == "Info" and unread["measured"] is False,
+              "a plan on a PC whose battery or standby model is unreadable "
+              "(%r, %r) is undetermined, never a Warn for a laptop  "
+              "<-- pinned defect" % (aoac, batteries))
+    check(is_virtual_machine("LENOVO", "90UT000GUS") is False
+          and is_virtual_machine("Alienware", "Aurora R15") is False
+          and is_virtual_machine("Dell Inc.", "XPS 15 9520") is False,
+          "firmware strings of real hardware are not a virtual machine")
+    check(all([is_virtual_machine(m, p) for m, p in (
+        ("Microsoft Corporation", "Virtual Machine"),
+        ("VMware, Inc.", "VMware7,1"), ("QEMU", "Standard PC (Q35)"),
+        ("Xen", "HVM domU"), ("innotek GmbH", "VirtualBox"),
+        ("Google", "Google Compute Engine"), ("Amazon EC2", "m5.large"),
+        ("Red Hat", "KVM"), ("Parallels Software", "Parallels"))]),
+          "the firmware strings of the common hypervisors are a virtual "
+          "machine")
+    check(is_virtual_machine(None, "") is None
+          and is_virtual_machine("", None) is None,
+          "no firmware strings is unknown, not hardware")
+    vm_env = FakeEnv(reg={BIOS_KEY: {"SystemManufacturer": "VMware, Inc.",
+                                     "SystemProductName": "VMware7,1"}},
+                     power=("g", "Balanced", 2, False, False, None))
+    check(vm_env.virtual_machine() is True and FakeEnv().virtual_machine()
+          is None and probe_power_plan(vm_env, {})["status"] == "Info",
+          "the probe reads the firmware strings and a guest is Info")
+    check(probe_power_plan(FakeEnv(power=duck_power), {})["status"] == "Pass"
+          and probe_power_plan(FakeEnv(), {})["measured"] is False,
+          "the probe passes the tuned plan and leaves an unreadable one "
+          "undetermined")
+    plan_script = [code for t, w, code in cleanup_scripts(
+        {"id": "PF-15", "status": "Warn", "observed": "", "detail": ""})][0]
+    check("GUID:" not in plan_script and "[regex]::Match" in plan_script
+          and "if (-not $before)" in plan_script
+          and plan_script.index("if (-not $before)")
+          < plan_script.index("powercfg /setactive"),
+          "the plan switch finds the old plan by the shape of its guid, not "
+          "an English label, and changes nothing if it cannot  "
+          "<-- pinned defect")
 
     check(decide_roaming(None, 0, 0)["status"] == "Info",
           "an unreadable profile state is undetermined")
@@ -8917,6 +9273,16 @@ def _self_test_body():
     check(decide_nic([("Eth", "e", "Disabled"), ("Usb", "u", "Unsupported")],
                      None)["status"] == "Pass",
           "Disabled and Unsupported on every adapter passes")
+    nic_default = decide_nic([("Eth", "e", "Disabled"), ("Dock", "d",
+                                                          "Default")], None)
+    check(nic_default["status"] == "Info" and nic_default["measured"] is False
+          and "Default" in "\n".join(nic_default["observed"]),
+          "an adapter whose class key holds no power-off override is the "
+          "driver default, which is not a reading: Info, never Pass or Warn  "
+          "<-- pinned defect")
+    check(decide_nic([("Eth", "e", "Default"), ("Wi-Fi", "w", "Enabled")],
+                     None)["status"] == "Warn",
+          "while an adapter that reads Enabled still warns beside it")
 
     check(parse_events("Access is denied.") is None,
           "a reply that is not XML is an unread log, not an empty one  "
@@ -11459,9 +11825,20 @@ def _self_test_body():
     check((total_gb is None) == (free_gb is None),
           "memory answers both numbers or neither, so no check can compute a "
           "verdict from half a reading  <-- pinned defect")
-    guid, plan_name = live.power_plan()
-    check((guid is None) == (plan_name is None),
-          "and the power plan answers both parts or neither")
+    plan = live.power_plan()
+    check(len(plan) == 6 and (plan[0] is None or plan[2] in (None, 0, 1, 2)),
+          "and the power plan answers six parts, with a processor class of "
+          "0, 1 or 2 or none whenever it found a plan")
+    caps_type = power_capabilities_type()
+    check(ctypes.sizeof(caps_type) == 76 and caps_type.AoAc.offset == 20
+          and caps_type.SystemBatteriesPresent.offset == 30,
+          "the power capabilities structure is 76 bytes, with the standby "
+          "flag at byte 20 and the battery flag at byte 30")
+    check(live._power_capabilities() != (None, None) if live.windows else True,
+          "the power capabilities of this machine are read, which a "
+          "structure of the wrong size cannot do")
+    check(live.virtual_machine() in (True, False, None),
+          "the virtual machine question answers yes, no or unknown")
 
     # The same reads with the platform switched off, so both hosts walk the
     # branch the other one takes.
@@ -11472,7 +11849,8 @@ def _self_test_body():
           and offline.processes("ArcGISPro.exe") is None
           and offline.network_drives() == []
           and offline.memory() == (None, None)
-          and offline.power_plan() == (None, None),
+          and offline.power_plan() == (None,) * 6
+          and offline.virtual_machine() is None,
           "off Windows every Windows read answers absence, never a guess")
     check(offline.defender_preferences()[0] is None
           and offline.nic_power()[1] and offline.smb_client()[1]
@@ -11502,6 +11880,59 @@ def _self_test_body():
         data, reason = getattr(live, name)()
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
+    # DL-04 through its three sources, with the provider cmdlets replaced by
+    # stand-ins that fail the way a standard user's session does. This runs
+    # the real script text.
+    nic_stubs = (
+        "$CimThrows = %s; "
+        "function Get-NetAdapter { param([switch]$Physical) "
+        "foreach ($n in 'A','B','C','D','E','F') { [pscustomobject]@{ "
+        "Name = $n; Status = 'Up'; InterfaceDescription = 'nic ' + $n; "
+        "PnPDeviceID = 'pci\\ven_' + $n.ToLower() + '&dev_1\\4&1'; "
+        "InterfaceGuid = '{' + $n + '-GUID}' } } "
+        "[pscustomobject]@{ Name = 'Z'; Status = 'Disconnected' } }; "
+        "function Get-NetAdapterPowerManagement { param($Name, $ErrorAction) "
+        "if ($Name -eq 'A') { [pscustomobject]@{ "
+        "AllowComputerToTurnOffDevice = 'Disabled' } } else { "
+        "throw 'A device attached to the system is not functioning' } }; "
+        "function Get-CimInstance { param($Namespace, $ClassName, "
+        "$ErrorAction) if ($CimThrows) { throw 'Access denied' }; "
+        "[pscustomobject]@{ InstanceName = 'PCI\\VEN_B&DEV_1\\4&1_0'; "
+        "Enable = $true }; [pscustomobject]@{ "
+        "InstanceName = 'PCI\\VEN_F&DEV_1\\4&1_0'; Enable = $false } }; "
+        "function Get-ChildItem { [CmdletBinding()] param($LiteralPath) "
+        "Write-Error 'Requested registry access is not allowed'; "
+        "'k0','k1','k2' | ForEach-Object { [pscustomobject]@{ PSPath = $_ } } "
+        "}; "
+        "function Get-ItemProperty { param($LiteralPath, $ErrorAction) "
+        "switch ($LiteralPath) { "
+        "'k0' { [pscustomobject]@{ NetCfgInstanceId = '{c-guid}'; "
+        "PnPCapabilities = 280 } } "
+        "'k1' { [pscustomobject]@{ NetCfgInstanceId = '{d-guid}'; "
+        "PnPCapabilities = 256 } } "
+        "default { [pscustomobject]@{ DriverDesc = 'x' } } } }; ")
+    nic_states = []
+    for throws in ("$false", "$true"):
+        data, reason = live._powershell_json(nic_stubs % throws
+                                             + NIC_POWER_SCRIPT)
+        nic_states.append(None if reason else
+                          dict([(r["name"], r["state"]) for r in data]))
+    if live.windows:
+        check(nic_states[0] == {"A": "Disabled", "B": "Enabled",
+                                "C": "Disabled", "D": "Default", "E": None,
+                                "F": "Disabled"},
+              "each adapter is read from the first source that answers: the "
+              "provider, then WMI matched by device id in any case, then the "
+              "class key matched by interface guid even though one of its "
+              "subkeys refuses a standard user, and a down adapter is left "
+              "out  <-- pinned defect")
+        check(nic_states[1] == {"A": "Disabled", "B": None, "C": "Disabled",
+                                "D": "Default", "E": None, "F": None},
+              "and when WMI throws, the class key still answers, and the "
+              "adapters only WMI knew are unreadable, not Pass or Warn")
+    else:
+        check(nic_states == [None, None],
+              "off Windows the DL-04 script is not run")
     check(live.events("Prostall-No-Such/Log", "*", 1)[1],
           "a log that does not exist is an error, not an empty timeline  "
           "<-- pinned defect")
@@ -11923,11 +12354,19 @@ def _self_test_body():
         subprocess.check_output = tasklist_says(
             b"Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  "
             b"(Balanced)\r\n")
-        plan_read = winenv.power_plan()
+        winenv._oem_codec = lambda: "cp850"
+        plan_read = winenv._powercfg_scheme()
+        subprocess.check_output = tasklist_says(
+            b"Energieschema-GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  "
+            b"(H\x94chstleistung (Dock))\r\n")
+        plan_german = winenv._powercfg_scheme()
+        subprocess.check_output = tasklist_says(
+            b"381b4222-f694-41f0-9685-ff5bb260df2e\r\n")
+        plan_bare = winenv._powercfg_scheme()
         subprocess.check_output = tasklist_says(b"nothing useful\r\n")
-        plan_unparsed = winenv.power_plan()
+        plan_unparsed = winenv._powercfg_scheme()
         subprocess.check_output = tasklist_fails
-        plan_failed = winenv.power_plan()
+        plan_failed = winenv._powercfg_scheme()
     finally:
         subprocess.check_output = real_check_output
         del winenv.session_id
@@ -11952,10 +12391,122 @@ def _self_test_body():
           "while tasklist failing is None, not an empty list  "
           "<-- pinned defect")
     check(plan_read == ("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
-          "the active power scheme is read from powercfg")
+          "the fallback reads the active power scheme from powercfg")
+    check(plan_german == ("381b4222-f694-41f0-9685-ff5bb260df2e",
+                          u"H\u00f6chstleistung (Dock)"),
+          "a localized label is skipped, the accent in the name is decoded "
+          "from the console code page, and a name with parentheses is kept "
+          "whole  <-- pinned defect")
+    check(plan_bare == ("381b4222-f694-41f0-9685-ff5bb260df2e", ""),
+          "a guid with no name is a guid with an empty name")
     check(plan_unparsed == (None, None) and plan_failed == (None, None),
           "and a powercfg answer that is not a scheme, or that failed, is "
           "unread")
+    check(live._oem_codec().startswith("cp") if live.windows else True,
+          "the console code page is named for the codec")
+    winenv._powercfg_scheme = lambda: ("g2", "n2")
+    winenv._power_capabilities = lambda: (False, True)
+    winenv._power_scheme = lambda: ("g", "n", 1, "o")
+    check(winenv.power_plan() == ("g", "n", 1, False, True, "o"),
+          "the power plan is powrprof's scheme with the capabilities added")
+    winenv._power_scheme = lambda: None
+    check(winenv.power_plan() == ("g2", "n2", None, False, True, None),
+          "and powercfg's guid and name, with no processor class, when "
+          "powrprof gives nothing")
+    # The powrprof reads, against a stand-in library: the failure branches
+    # cannot be made to happen on a real machine.
+    import uuid
+
+    class PowerDll(object):
+        """What powrprof and kernel32 answer, one field per call."""
+
+        def __init__(self, scheme=0, name_rc=0, ac_rc=0, ac_value=1,
+                     overlay="ded574b5-45a0-4f42-8737-46345c09c238",
+                     caps_rc=0, aoac=0, battery=1):
+            self.guid = uuid.UUID("8ae61178-2c55-43f2-afb2-f83725823657")
+            self.name = (u"optimizerDuck PowerPlan".encode("utf-16-le")
+                         + b"\0\0")
+            self.scheme, self.name_rc, self.ac_rc = scheme, name_rc, ac_rc
+            self.ac_value, self.caps_rc = ac_value, caps_rc
+            self.aoac, self.battery = aoac, battery
+            self.freed = []
+            if overlay is not False:
+                self.PowerGetEffectiveOverlayScheme = (
+                    lambda arg: self._put(arg, overlay))
+
+        def _put(self, arg, text):
+            target = getattr(arg, "_obj", None) or arg.contents
+            ctypes.memmove(ctypes.addressof(target),
+                           uuid.UUID(text or "0" * 32).bytes_le, 16)
+            return 0
+
+        def PowerGetActiveScheme(self, root, arg):
+            if self.scheme:
+                return self.scheme
+            self.held = arg._obj._type_()
+            arg._obj.contents = self.held
+            return self._put(ctypes.pointer(self.held), str(self.guid))
+
+        def LocalFree(self, pointer):
+            self.freed.append(pointer)
+
+        def PowerReadFriendlyName(self, root, scheme, a, b, buffer, size):
+            size._obj.value = len(self.name)
+            if buffer is None:
+                return 234
+            ctypes.memmove(buffer, self.name, len(self.name))
+            return self.name_rc
+
+        def PowerReadACValueIndex(self, root, scheme, sub, setting, value):
+            value._obj.value = self.ac_value
+            return self.ac_rc
+
+        def CallNtPowerInformation(self, level, a, b, arg, size):
+            arg._obj.AoAc = self.aoac
+            arg._obj.SystemBatteriesPresent = self.battery
+            return self.caps_rc
+
+    real_windll = getattr(ctypes, "WinDLL", None)
+
+    def with_dll(dll, call):
+        ctypes.WinDLL = lambda name: dll
+        try:
+            return call()
+        finally:
+            if real_windll is None:
+                del ctypes.WinDLL
+            else:
+                ctypes.WinDLL = real_windll
+
+    raw = Env()
+    dll = PowerDll()
+    check(with_dll(dll, raw._power_scheme)
+          == (duck_power[0], duck_power[1], 1, POWER_OVERLAY_BEST)
+          and len(dll.freed) == 1,
+          "the active scheme is read as guid, utf-16 name, processor class "
+          "and power mode overlay, and the guid pointer is freed")
+    check(with_dll(PowerDll(overlay=None), raw._power_scheme)[3] is None
+          and with_dll(PowerDll(overlay=False), raw._power_scheme)[3]
+          is None,
+          "an all-zero overlay and a Windows without the call are both no "
+          "overlay")
+    check(with_dll(PowerDll(ac_rc=5), raw._power_scheme)[2] is None
+          and with_dll(PowerDll(name_rc=5), raw._power_scheme)[1] is None,
+          "a processor class or a name that cannot be read is None, and the "
+          "rest of the scheme is still returned")
+    check(with_dll(PowerDll(scheme=5), raw._power_scheme) is None
+          and with_dll(None, raw._power_scheme) is None,
+          "an active scheme that cannot be read, or a library that is not "
+          "there, is None, not a traceback")
+    check(with_dll(PowerDll(aoac=1, battery=0), raw._power_capabilities)
+          == (True, False)
+          and with_dll(PowerDll(aoac=0, battery=1),
+                       raw._power_capabilities) == (False, True),
+          "the standby model and the battery flag come from named fields")
+    check(with_dll(PowerDll(caps_rc=-1073741789), raw._power_capabilities)
+          == (None, None)
+          and with_dll(None, raw._power_capabilities) == (None, None),
+          "capabilities that cannot be read are (None, None)")
     unknown = decide_pro_running(None)
     check(unknown["status"] == "Info" and unknown["measured"] is False
           and unknown["dataloss"] is True
@@ -12973,8 +13524,11 @@ def _self_test_body():
           "the power plan script records the active plan before it changes "
           "it, switches to the High performance GUID, checks the exit code, "
           "and prints the way back")
-    check(plan is not None
-          and in_order(plan, "$LASTEXITCODE", "Write-Warning", "return",
+    # Read from the exit-code check on: the script also warns earlier, when
+    # the old plan cannot be read.
+    check(plan is not None and "$LASTEXITCODE" in plan
+          and in_order(plan[plan.find("$LASTEXITCODE"):], "$LASTEXITCODE",
+                       "Write-Warning", "return",
                        "    powercfg /getactivescheme\n"),
           "and stops with a warning, before it reports the new plan, when the "
           "plan is hidden")
