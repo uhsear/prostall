@@ -2513,14 +2513,43 @@ def decide_sde_files(paths, index_copies):
             if status == "Warn" else "")
 
 
-def decide_pro_running(processes):
+def same_account(owner, account):
+    """Whether a session's DOMAIN\\user is this account. An unknown is not."""
+    if not owner or not account:
+        return False
+    if "\\" not in account:
+        owner = owner.rsplit("\\", 1)[-1]
+    return owner.lower() == account.lower()
+
+
+def decide_pro_running(processes, elsewhere=None, account=None):
     """DL-12. Pro must be closed before any cache fix, and before a save is safe.
 
     processes: the matching process lines, or None when the process list could
     not be read. None is not an empty list: an unreadable list reported as a
     closed Pro opened the project file and let the cache fix run.
+
+    elsewhere: (line, owner) for Pro in other logon sessions, or None when not
+    read. Another user's Pro is not this editor's. This account's Pro in
+    another session still holds this account's cache, so it counts as open.
+    An owner that could not be read is reported, never assumed either way.
     """
     title = "ArcGIS Pro open during the check"
+    mine = [line for line, owner in (elsewhere or [])
+            if same_account(owner, account)]
+    unknown = [line for line, owner in (elsewhere or []) if not owner]
+    others = len(elsewhere or []) - len(mine) - len(unknown)
+    notes = []
+    if unknown:
+        notes.append("%d ArcGIS Pro process(es) run in other sessions whose "
+                     "account is unknown. A Pro run by this account in "
+                     "another session still holds this account's cache."
+                     % len(unknown))
+    if others:
+        notes.append("%d ArcGIS Pro process(es) run in other users' sessions. "
+                     "They do not use this account's cache." % others)
+    if processes is not None and elsewhere is None:
+        notes.append("Other logon sessions were not checked.")
     if processes is None:
         return dict(
             cid="DL-12", category="ArcGISPro", dataloss=True, status="Info",
@@ -2531,13 +2560,17 @@ def decide_pro_running(processes):
                      "running was not measured this run.",
             expected="A readable process list.",
             fix="Close ArcGIS Pro yourself, then run prostall again.")
-    if processes:
+    if processes or mine:
         return dict(
             cid="DL-12", category="ArcGISPro", dataloss=True, status="Warn",
             title=title,
-            result="ArcGIS Pro is open, so some checks and the cache fix "
-                   "could not run safely.",
-            observed=processes,
+            result="ArcGIS Pro is open%s, so some checks and the cache fix "
+                   "could not run safely."
+                   % ("" if processes else
+                      " in another session of this account"),
+            observed=list(processes) + ["Another session of %s: %s"
+                                        % (account, line) for line in mine]
+                     + notes,
             expected="Pro closed. Cache and index state cannot be cleared "
                      "safely while Pro holds it, and an open edit session must "
                      "be saved and closed first.",
@@ -2548,8 +2581,9 @@ def decide_pro_running(processes):
     return dict(
         cid="DL-12", category="ArcGISPro", dataloss=True, status="Pass",
         title=title,
-        result="ArcGIS Pro is closed.",
-        observed="No ArcGIS Pro process is running.",
+        result="ArcGIS Pro is closed in this session.",
+        observed=["No ArcGIS Pro process is running in this session."]
+                 + notes,
         expected="Pro closed.")
 
 
@@ -9093,8 +9127,28 @@ class Env(object):
         are localized, which is why neither is matched.
         """
         session = self.session_id()
-        if session is None:
+        rows = None if session is None else self._tasklist_rows(image)
+        if rows is None:
             return None
+        return [" ".join(row) for row in rows if row[3] == str(session)]
+
+    def processes_elsewhere(self, image):
+        """(line, owner) for each process with this image name in another session.
+
+        None when the list could not be read, as for processes. owner is the
+        session's account as DOMAIN\\user, or None when it could not be read.
+        A session number is not an owner: the same account's second or
+        disconnected session shares this account's local cache.
+        """
+        session = self.session_id()
+        rows = None if session is None else self._tasklist_rows(image)
+        if rows is None:
+            return None
+        return [(" ".join(row), self.session_user(int(row[3])))
+                for row in rows if row[3] != str(session)]
+
+    def _tasklist_rows(self, image):
+        """tasklist's CSV rows for this image, session number stripped, or None."""
         try:
             import csv
             import subprocess   # imported here so a plain run never spawns it
@@ -9106,9 +9160,46 @@ class Env(object):
             rows = list(csv.reader(text.splitlines()))
         except Exception:
             return None
-        return [" ".join(row) for row in rows
+        return [row[:3] + [row[3].strip()] + row[4:] for row in rows
                 if len(row) >= 4 and row[0].lower() == image.lower()
-                and row[3].strip() == str(session)]
+                and row[3].strip().isdigit()]
+
+    def session_user(self, session):
+        """The account of a logon session as DOMAIN\\user, or None.
+
+        UNCONFIRMED: whether a standard user may read another user's session
+        on every Windows edition. A failed read is None, never a name.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            wtsapi = ctypes.WinDLL("wtsapi32")
+            query = wtsapi.WTSQuerySessionInformationW
+            query.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_int,
+                              ctypes.POINTER(wintypes.LPWSTR),
+                              ctypes.POINTER(wintypes.DWORD)]
+            query.restype = wintypes.BOOL
+            release = wtsapi.WTSFreeMemory
+            release.argtypes = [ctypes.c_void_p]
+            release.restype = None
+            parts = []
+            for info in (7, 5):   # WTSDomainName, WTSUserName
+                text = wintypes.LPWSTR()
+                size = wintypes.DWORD(0)
+                if not query(None, session, info, ctypes.byref(text),
+                             ctypes.byref(size)):
+                    return None
+                try:
+                    parts.append(text.value or "")
+                finally:
+                    release(text)
+            if not parts[1]:
+                return None
+            return "%s\\%s" % tuple(parts) if parts[0] else parts[1]
+        except Exception:
+            return None
 
     def memory(self):
         """(total_gb, free_gb), or (None, None) when it cannot be read.
@@ -11153,8 +11244,18 @@ def probe_sde_files(env, facts):
 
 def probe_pro_running(env, facts):
     processes = env.processes("ArcGISPro.exe")
-    facts["pro_running"] = None if processes is None else bool(processes)
-    return decide_pro_running(processes)
+    elsewhere = None if processes is None else env.processes_elsewhere(
+        "ArcGISPro.exe")
+    check = decide_pro_running(processes, elsewhere, account_name(env))
+    facts["pro_running"] = (None if processes is None
+                            else check["status"] == "Warn")
+    return check
+
+
+def account_name(env):
+    """This account as DOMAIN\\user, or the bare user name without a domain."""
+    domain = env.getenv("USERDOMAIN")
+    return "%s\\%s" % (domain, env.username()) if domain else env.username()
 
 
 def probe_protemp(env, facts):
@@ -12789,7 +12890,10 @@ def fix_cache_aside(env, checks, facts):
         raise ValueError("%s was not renamed: %s" % (path, why))
     # DL-12 ran minutes ago, before the slower probes. Ask again right before
     # the rename, because Pro may have been opened since.
-    if env.processes("ArcGISPro.exe") != []:
+    elsewhere = env.processes_elsewhere("ArcGISPro.exe") or []
+    if (env.processes("ArcGISPro.exe") != []
+            or [1 for _line, owner in elsewhere
+                if same_account(owner, account_name(env))]):
         raise FixRefused("ArcGIS Pro is open, or could not be checked, right "
                          "before the rename. Close it and run --apply again")
     moved = "%s.prostall-%s" % (path,
@@ -14473,8 +14577,9 @@ class FakeEnv(Env):
                  metrics=None, sessions=None, modes=None, services=None,
                  http=None, hostname="", perf=None, power_state=None,
                  proc_power=None, cpu=None, stalled=(), web=None,
-                 certs=None, wnet=None, routes=None):
+                 certs=None, wnet=None, routes=None, elsewhere=()):
         self._perf = perf
+        self._elsewhere = list(elsewhere)
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -14666,6 +14771,12 @@ class FakeEnv(Env):
         if self._procs is None:
             return None
         return list(self._procs) if image.lower() == "arcgispro.exe" else []
+
+    def processes_elsewhere(self, image):
+        if self._procs is None:
+            return None
+        return (list(self._elsewhere) if image.lower() == "arcgispro.exe"
+                else [])
 
     def memory(self):
         return self._mem
@@ -16922,6 +17033,39 @@ def _self_test_body():
     check(decide_pro_running([])["status"] == "Pass", "Pro closed: Pass")
     check(decide_pro_running(["ArcGISPro.exe 9120"])["status"] == "Warn",
           "Pro running during the diagnostic warns, and blocks the cache fix")
+    remote = "ArcGISPro.exe 7788 RDP-Tcp#3 3 1,000 K"
+    unknown_owner = decide_pro_running([], [(remote, None)], "CORP\\jsmith")
+    check(unknown_owner["status"] == "Pass"
+          and "account is unknown" in _join(unknown_owner["observed"])
+          and "this account's cache" in _join(unknown_owner["observed"]),
+          "Pro in another session whose owner is unknown is a Pass for this "
+          "session, with a line saying it may still hold this account's "
+          "cache  <-- pinned defect")
+    own_elsewhere = decide_pro_running([], [(remote, "CORP\\JSmith")],
+                                       "CORP\\jsmith")
+    check(own_elsewhere["status"] == "Warn"
+          and "another session of this account" in own_elsewhere["result"],
+          "Pro run by this same account in another session warns: it holds "
+          "this account's cache  <-- pinned defect")
+    colleague = decide_pro_running([], [(remote, "CORP\\editor")],
+                                   "CORP\\jsmith")
+    check(colleague["status"] == "Pass"
+          and "other users' sessions" in _join(colleague["observed"]),
+          "another user's Pro is Pass, and named as another user's")
+    check(decide_pro_running([], [(remote, "OTHER\\jsmith")],
+                             "CORP\\jsmith")["status"] == "Pass"
+          and decide_pro_running([], [(remote, "CORP\\jsmith")],
+                                 "jsmith")["status"] == "Warn",
+          "the domain decides when both are known, the user name alone when "
+          "this account's domain is not")
+    check(decide_pro_running(["ArcGISPro.exe 9120"],
+                             [(remote, None)])["status"] == "Warn"
+          and decide_pro_running(None, [(remote, "CORP\\jsmith")],
+                                 "CORP\\jsmith")["status"] == "Info",
+          "Pro in this session still warns, and an unreadable list is still "
+          "not a verdict")
+    check("not checked" in _join(decide_pro_running([], None)["observed"]),
+          "other sessions that were not read are said to be unchecked")
 
     check(decide_protemp([], "T")["status"] == "Info",
           "no leftover session folder is no recovery lead")
@@ -21231,6 +21375,15 @@ def _self_test_body():
         check(own["status"] == "Pass" and "ran as jsmith" in own["result"],
               "the editor's own profile folder %s is not another account "
               "when it differs from the user name  <-- pinned defect" % folder)
+    slashed = FakeEnv(envvars={"USERPROFILE": users + "\\jsmith.CONTOSO\\"},
+                      tree={users: [("jsmith.CONTOSO", 0, 0, 0, True),
+                                    ("helpdesk", 0, 0, 0, True)],
+                            users + "\\jsmith.CONTOSO" + pro_dir: []},
+                      user="jsmith")
+    check(probe_session(slashed, {})["status"] == "Pass",
+          "a USERPROFILE with a trailing backslash still names its own "
+          "profile folder, and a colleague without Pro data is no reason "
+          "to doubt it")
     check(session_for("jsmith.CORP", True, others=["helpdesk"])["status"]
           == "Info",
           "an own profile and a helpdesk profile that both carry Pro data "
@@ -21319,6 +21472,37 @@ def _self_test_body():
           "Pro opening after DL-12 ran, before the cache rename, refuses the "
           "rename and says why, and the graphics fix beside it still runs  "
           "<-- pinned defect")
+    remote_pro = "ArcGISPro.exe 7788 RDP-Tcp#3 3 1,000 K"
+    own_session = fake_sick()
+    own_session._procs = []
+    own_session._elsewhere = [(remote_pro, "CORP\\editor")]
+    own_session_run = run(own_session, opts_with(apply=True))
+    check(by_id(own_session_run["checks"], "DL-12")["status"] == "Warn"
+          and "AP-01" not in [r["id"] for r in own_session_run["applied"]]
+          and not [w for w in own_session.written if w[0] == "rename"],
+          "Pro run by the same account in another session blocks the cache "
+          "rename: it holds this account's cache  <-- pinned defect")
+    stranger = fake_sick()
+    stranger._procs = []
+    stranger._elsewhere = [(remote_pro, None)]
+    stranger_run = run(stranger, opts_with(apply=True))
+    check(by_id(stranger_run["checks"], "DL-12")["status"] == "Pass"
+          and "AP-01" in [r["id"] for r in stranger_run["applied"]],
+          "Pro in a session whose owner is unknown does not block the "
+          "cache fix, as the spec's same-user rule asks")
+    own_late = fake_sick()
+    own_late._procs = []
+    own_late._elsewhere = [(remote_pro, "editor")]
+    try:
+        fix_cache_aside(own_late, [], {
+            "cache_path": own_late._env["LOCALAPPDATA"]
+            + r"\ESRI\Local Caches"})
+        own_late_refused = False
+    except FixRefused:
+        own_late_refused = True
+    check(own_late_refused and own_late.written == [],
+          "the re-check right before the rename also refuses this account's "
+          "Pro in another session  <-- pinned defect")
     unsure_late = fake_sick()
     unsure_late._procs = None
     unsure_cache = unsure_late._env["LOCALAPPDATA"] + r"\ESRI\Local Caches"
@@ -23180,7 +23364,14 @@ def _self_test_body():
         subprocess.check_output = tasklist_says(
             b'"ArcGISPro.exe","7788","RDP-Tcp#3","2","1,000 K"\r\n')
         other_session_only = winenv.processes("ArcGISPro.exe")
+        winenv.session_user = lambda n: "CORP\\editor" if n == 2 else None
+        subprocess.check_output = tasklist_says(
+            b'"ArcGISPro.exe","9120","Console","1","2,100,480 K"\r\n'
+            b'"ArcGISPro.exe","7788","RDP-Tcp#3","2","1,000 K"\r\n'
+            b'"ArcGISPro.exe","6611","RDP-Tcp#4"," 3 ","1,000 K"\r\n')
+        elsewhere_rows = winenv.processes_elsewhere("ArcGISPro.exe")
         winenv.session_id = lambda: None
+        no_session_elsewhere = winenv.processes_elsewhere("ArcGISPro.exe")
         subprocess.check_output = tasklist_says(
             b'"ArcGISPro.exe","9120","Console","1","2,100,480 K"\r\n')
         no_session = winenv.processes("ArcGISPro.exe")
@@ -23206,6 +23397,14 @@ def _self_test_body():
     finally:
         subprocess.check_output = real_check_output
         del winenv.session_id
+        vars(winenv).pop("session_user", None)
+    check(elsewhere_rows == [
+        ("ArcGISPro.exe 7788 RDP-Tcp#3 2 1,000 K", "CORP\\editor"),
+        ("ArcGISPro.exe 6611 RDP-Tcp#4 3 1,000 K", None)]
+          and no_session_elsewhere is None,
+          "Pro in other sessions is listed with each session's account, an "
+          "unread account is None, and no session number lists nothing  "
+          "<-- pinned defect")
     check(running == ["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
           "a tasklist line for a running Pro in this session is read, and "
           "the other process is not")
@@ -25060,20 +25259,36 @@ def _self_test_body():
     finally:
         shutil.rmtree(scan_root, ignore_errors=True)
 
-    started = time.time()
-    raises(lambda: winenv._run([sys.executable, "-c",
-                                "import time; time.sleep(30)"], timeout=0.5),
-           "a child that hangs is killed at its timeout and raises, instead "
-           "of holding the run for two minutes",
-           kind=subprocess.TimeoutExpired)
-    check(time.time() - started < 20, "and it was killed, not waited for")
-    check(winenv._run([sys.executable, "-c",
-                       "import sys; sys.stderr.write('oops\\n'); sys.exit(3)"])
-          == (3, "", "oops")
-          and winenv._run([sys.executable, "-c", "import sys; sys.exit(4)"])[2]
-          == "exit code 4",
-          "a child's exit code, output and first error line are returned, "
-          "and a silent failure still gets a reason")
+    # The children start isolated (-I), as prostall.bat starts the parent. A
+    # broken PYTHONHOME is set for them, so a child that would read it fails.
+    real_home = os.environ.get("PYTHONHOME")
+    os.environ["PYTHONHOME"] = os.path.join(tempfile.gettempdir(),
+                                            "prostall-no-such-home")
+    try:
+        started = time.time()
+        raises(lambda: winenv._run([sys.executable, "-I", "-c",
+                                    "import time; time.sleep(30)"],
+                                   timeout=0.5),
+               "a child that hangs is killed at its timeout and raises, "
+               "instead of holding the run for two minutes",
+               kind=subprocess.TimeoutExpired)
+        check(time.time() - started < 20,
+              "and it was killed, not waited for")
+        check(winenv._run([sys.executable, "-I", "-c",
+                           "import sys; sys.stderr.write('oops\\n'); "
+                           "sys.exit(3)"])
+              == (3, "", "oops")
+              and winenv._run([sys.executable, "-I", "-c",
+                               "import sys; sys.exit(4)"])[2]
+              == "exit code 4",
+              "a child's exit code, output and first error line are "
+              "returned, and a silent failure still gets a reason, even "
+              "under a broken PYTHONHOME  <-- pinned defect")
+    finally:
+        if real_home is None:
+            os.environ.pop("PYTHONHOME", None)
+        else:
+            os.environ["PYTHONHOME"] = real_home
 
     check(decode_output(u"caf\u00e9".encode("utf-8")) == u"caf\u00e9"
           and decode_output(b"\xef\xbb\xbf{}").lstrip(u"\ufeff") == "{}",
@@ -28169,6 +28384,13 @@ def _self_test_body():
         check("reg query" in batch,
               "it asks the registry where Pro is, which the runs below prove "
               "by behaviour")
+        queries = [line for line in batch.splitlines() if "reg query" in line]
+        check(queries and all(["/reg:64" in line for line in queries])
+              and "%ProgramW6432%\\ArcGIS\\Pro" in batch
+              and "%ProgramFiles%\\ArcGIS" not in batch,
+              "every registry lookup and the Program Files fallback use the "
+              "64-bit view, so a 32-bit cmd.exe still finds Pro's Python  "
+              "<-- pinned defect")
         return True
 
     launcher_dir = os.path.dirname(os.path.abspath(__file__))
@@ -28193,7 +28415,8 @@ def _self_test_body():
                          u"sys.exit(int(os.environ['STUB_EXIT']))\n")
             handle.close()
 
-            def launch(args, code=0, bat="prostall.bat", path=None):
+            def launch(args, code=0, bat="prostall.bat", path=None,
+                       shell="cmd"):
                 """(exit code, output) of the launcher, with no keyboard."""
                 env = dict(os.environ, STUB_EXIT=str(code))
                 # This interpreter is on the path, so the launcher can always
@@ -28202,7 +28425,7 @@ def _self_test_body():
                     os.path.dirname(sys.executable) + os.pathsep
                     + env.get("PATH", ""))
                 done = subprocess.run(
-                    ["cmd", "/c", ".\\" + bat] + args, cwd=bat_dir,
+                    [shell, "/c", ".\\" + bat] + args, cwd=bat_dir,
                     env=env, stdin=subprocess.DEVNULL, timeout=120,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     universal_newlines=True)
@@ -28292,7 +28515,7 @@ def _self_test_body():
                  "HKLM\\SOFTWARE\\prostall-none"),
                 ("HKCU\\Software\\ESRI\\ArcGISPro",
                  "HKCU\\Software\\prostall-none"),
-                ("%ProgramFiles%\\ArcGIS\\Pro", "%ProgramFiles%\\prostall-none"),
+                ("%ProgramW6432%\\ArcGIS\\Pro", "%ProgramW6432%\\prostall-none"),
                 ("%LOCALAPPDATA%\\Programs\\ArcGIS\\Pro",
                  "%LOCALAPPDATA%\\prostall-none"))
             variant("gate.bat", ("(3, 9)", "(99, 0)"))
@@ -28313,7 +28536,8 @@ def _self_test_body():
             # echo from adding a space to the path, as reg query never does;
             # the caret keeps the closing one out of the for loop's own list.
             variant("registry.bat", no_pro[2], no_pro[3],
-                    ('reg query "HKLM\\SOFTWARE\\ESRI\\ArcGISPro" /v InstallDir',
+                    ('reg query "HKLM\\SOFTWARE\\ESRI\\ArcGISPro" /v InstallDir'
+                     ' /reg:64',
                      "(echo InstallDir REG_SZ " + os.path.dirname(sys.executable)
                      + "^)"),
                     ("%PROINST%\\bin\\Python\\envs\\arcgispro-py3\\python.exe",
@@ -28322,6 +28546,32 @@ def _self_test_body():
             check(code == 0 and "STUB RAN" in shown,
                   "the Python is found through the registry InstallDir alone, "
                   "with nothing on the PATH  <-- pinned defect")
+            # Only on a machine with 64-bit Pro installed: a 32-bit cmd.exe
+            # sees the 32-bit registry, where Pro's key is not.
+            wow_cmd = os.path.join(os.environ.get("SystemRoot",
+                                                  "C:\\Windows"),
+                                   "SysWOW64", "cmd.exe")
+            pro_python = None
+            try:
+                import winreg
+                key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                     "SOFTWARE\\ESRI\\ArcGISPro", 0,
+                                     winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+                try:
+                    pro_python = os.path.join(
+                        winreg.QueryValueEx(key, "InstallDir")[0], "bin",
+                        "Python", "envs", "arcgispro-py3", "python.exe")
+                finally:
+                    winreg.CloseKey(key)
+            except (ImportError, OSError):
+                pro_python = None
+            if (pro_python and os.path.isfile(pro_python)
+                    and os.path.isfile(wow_cmd)):
+                code, shown = launch([], path=bare, shell=wow_cmd)
+                check(code == 0 and "STUB RAN" in shown,
+                      "a 32-bit cmd.exe finds Pro's Python through the 64-bit "
+                      "registry view, with nothing on the PATH  <-- pinned "
+                      "defect")
         finally:
             shutil.rmtree(bat_dir, ignore_errors=True)
 
