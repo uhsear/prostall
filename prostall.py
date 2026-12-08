@@ -7077,6 +7077,18 @@ def self_test():
     check(display_adapters(basic) == [],
           "a machine with only the Basic Display Adapter has no hardware "
           "adapter: an empty list, not None")
+    blank = FakeEnv(subkeys={DISPLAY_CLASS_KEY: ["0000", "0001"]},
+                    reg={DISPLAY_CLASS_KEY + r"\0000": {"DriverDesc": ""},
+                         DISPLAY_CLASS_KEY + r"\0001":
+                         {"DriverDesc": "NVIDIA GeForce RTX 4070"}})
+    check(display_adapters(blank) == ["NVIDIA GeForce RTX 4070"],
+          "a display subkey with an empty DriverDesc is skipped, not "
+          "listed as an unnamed adapter")
+    check(display_adapters(FakeEnv(
+              subkeys={DISPLAY_CLASS_KEY: ["0000"]},
+              reg={DISPLAY_CLASS_KEY + r"\0000": {"DriverDesc": ""}})) is None,
+          "display subkeys that all lack a DriverDesc are None, not zero "
+          "adapters")
 
     one_card = decide_gpu_preference("e", None, adapters=["NVIDIA"])
     check(one_card["status"] == "Info" and not one_card.get("autofixable"),
