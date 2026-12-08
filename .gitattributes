@@ -1,2 +1,4 @@
 # cmd.exe misreads a batch file saved with Unix line endings.
 *.bat text eol=crlf
+# Windows PowerShell 5.1 reads scripts as the system code page; keep them ASCII with CRLF.
+*.ps1 text eol=crlf
