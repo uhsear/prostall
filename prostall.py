@@ -239,6 +239,10 @@ SHARE_IO_TIMEOUT_MS = 5000
 
 # A child process that has not answered by now is reported as unread.
 SUBPROCESS_TIMEOUT_S = 30
+# All child processes of one run share this many seconds. About 20 children
+# at 30 seconds each could hold a sick machine for ten minutes. Past the
+# budget a child is not started and its read is unread.
+RUN_CHILD_BUDGET_S = 120
 # A name with more addresses than this is tried on the first few only, so a
 # round-robin name with every address dead cannot hold the run.
 TCP_MAX_ADDRESSES = 4
@@ -9005,6 +9009,10 @@ class Stalled(str):
     """
 
 
+class ChildBudgetSpent(Exception):
+    """The run's child-process budget is used up, so no child was started."""
+
+
 def run_bounded(func, timeout_ms):
     """(True, result) when func returned in time, else (False, None).
 
@@ -9433,11 +9441,7 @@ class Env(object):
         name, session number, memory. Its header and its "no tasks" message
         are localized, which is why neither is matched.
         """
-        session = self.session_id()
-        rows = None if session is None else self._tasklist_rows(image)
-        if rows is None:
-            return None
-        return [" ".join(row) for row in rows if row[3] == str(session)]
+        return self.pro_sessions(image)[0]
 
     def processes_elsewhere(self, image):
         """(line, owner) for each process with this image name in another session.
@@ -9447,22 +9451,31 @@ class Env(object):
         A session number is not an owner: the same account's second or
         disconnected session shares this account's local cache.
         """
+        return self.pro_sessions(image)[1]
+
+    def pro_sessions(self, image):
+        """(processes, processes_elsewhere) from one tasklist run.
+
+        DL-12 needs both, and asking tasklist twice doubled its cost. Both
+        are None when the list could not be read.
+        """
         session = self.session_id()
         rows = None if session is None else self._tasklist_rows(image)
         if rows is None:
-            return None
-        return [(" ".join(row), self.session_user(int(row[3])))
-                for row in rows if row[3] != str(session)]
+            return None, None
+        return ([" ".join(row) for row in rows if row[3] == str(session)],
+                [(" ".join(row), self.session_user(int(row[3])))
+                 for row in rows if row[3] != str(session)])
 
     def _tasklist_rows(self, image):
         """tasklist's CSV rows for this image, session number stripped, or None."""
         try:
             import csv
             import subprocess   # imported here so a plain run never spawns it
-            out = subprocess.check_output(
+            out = self._child(lambda limit: subprocess.check_output(
                 ["tasklist", "/FI", "IMAGENAME eq %s" % image,
                  "/FO", "CSV", "/NH"], stderr=subprocess.STDOUT,
-                timeout=SUBPROCESS_TIMEOUT_S)
+                timeout=limit))
             text = out.decode("utf-8", "replace")
             rows = list(csv.reader(text.splitlines()))
         except Exception:
@@ -9850,9 +9863,9 @@ class Env(object):
         """
         try:
             import subprocess
-            out = subprocess.check_output(["powercfg", "/getactivescheme"],
-                                          stderr=subprocess.STDOUT,
-                                          timeout=SUBPROCESS_TIMEOUT_S)
+            out = self._child(lambda limit: subprocess.check_output(
+                ["powercfg", "/getactivescheme"], stderr=subprocess.STDOUT,
+                timeout=limit))
             text = out.decode(self._oem_codec(), "replace")
         except Exception:
             return None, None
@@ -9959,10 +9972,10 @@ class Env(object):
             return None
         try:
             import subprocess
-            out = subprocess.check_output(
+            out = self._child(lambda limit: subprocess.check_output(
                 ["tasklist", "/FO", "CSV", "/NH", "/FI",
                  "IMAGENAME eq %s" % image], stderr=subprocess.STDOUT,
-                timeout=SUBPROCESS_TIMEOUT_S)
+                timeout=limit))
             pids = parse_tasklist_pids(out.decode("utf-8", "replace"), image)
             import ctypes
             kernel = ctypes.windll.kernel32
@@ -10428,7 +10441,26 @@ class Env(object):
         import subprocess
         if isinstance(exc, subprocess.TimeoutExpired):
             return "did not finish within %d seconds" % exc.timeout
+        if isinstance(exc, ChildBudgetSpent):
+            return "%s" % exc
         return "%s: %s" % (type(exc).__name__, exc)
+
+    child_budget_s = RUN_CHILD_BUDGET_S
+    _child_spent = 0.0   # seconds of child time this Env has used
+
+    def _child(self, start, timeout=SUBPROCESS_TIMEOUT_S):
+        """start(limit) with limit cut to what is left of the run's budget.
+
+        Raises ChildBudgetSpent, before anything starts, once it is used up.
+        """
+        left = self.child_budget_s - self._child_spent
+        if left <= 0:
+            raise ChildBudgetSpent("run budget used up")
+        began = time.monotonic()
+        try:
+            return start(min(timeout, left))
+        finally:
+            self._child_spent += time.monotonic() - began
 
     # Set by main: called with the title of the check being run, once, before
     # its first child process or share read, so a slow run is not silent.
@@ -10449,14 +10481,18 @@ class Env(object):
         import subprocess   # imported here so a plain non-Windows run never
                             # spawns anything
         self._note_slow()
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=env)
-        try:
-            out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()   # ponytail: a hung child is not reproducible offline
-            proc.communicate()
-            raise
+
+        def start(limit):
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=env)
+            try:
+                return (proc,) + proc.communicate(timeout=limit)
+            except subprocess.TimeoutExpired:
+                proc.kill()   # ponytail: a hung child is not reproducible offline
+                proc.communicate()
+                raise
+
+        proc, out, err = self._child(start, timeout)
         lines = [l.strip() for l in decode_output(err).splitlines()
                  if l.strip()]
         return (proc.returncode, decode_output(out),
@@ -11650,9 +11686,7 @@ def probe_sde_files(env, facts):
 
 
 def probe_pro_running(env, facts):
-    processes = env.processes("ArcGISPro.exe")
-    elsewhere = None if processes is None else env.processes_elsewhere(
-        "ArcGISPro.exe")
+    processes, elsewhere = env.pro_sessions("ArcGISPro.exe")
     check = decide_pro_running(processes, elsewhere, account_name(env))
     facts["pro_running"] = (None if processes is None
                             else check["status"] == "Warn")
@@ -15313,6 +15347,10 @@ class FakeEnv(Env):
             return None
         return (list(self._elsewhere) if image.lower() == "arcgispro.exe"
                 else [])
+
+    def pro_sessions(self, image):
+        here = self.processes(image)
+        return here, None if here is None else self.processes_elsewhere(image)
 
     def memory(self):
         return self._mem
@@ -24575,6 +24613,63 @@ def _self_test_body():
           and Env._run.__defaults__ == (SUBPROCESS_TIMEOUT_S, None),
           "the default deadline of a PowerShell or wevtutil child is 30 "
           "seconds, not 120  <-- pinned defect")
+
+    # One budget holds every child of a run. Past it, none is started.
+    budget_env = Env()
+    budget_env.windows = True
+    budget_env.session_id = lambda: 1
+    budget_env.session_user = lambda n: "CORP\\editor"
+    started, limits = [], []
+    real_popen = subprocess.Popen
+
+    def child_logs(*args, **kwargs):
+        started.append(args[0][0])
+        limits.append(kwargs.get("timeout"))
+        time.sleep(0.05)   # above the 16 ms tick of monotonic on 3.9 Windows
+        return (b'"ArcGISPro.exe","9120","Console","1","2,100,480 K"\r\n'
+                b'"ArcGISPro.exe","7788","RDP-Tcp#3","2","1,000 K"\r\n')
+
+    def popen_logs(argv, *args, **kwargs):
+        started.append(argv[0])
+        raise OSError("no child is started in the self-test")
+
+    try:
+        subprocess.check_output = child_logs
+        subprocess.Popen = popen_logs
+        pair_facts = {}
+        pair = probe_pro_running(budget_env, pair_facts)
+        pair_started = list(started)
+        budget_env._child_spent = budget_env.child_budget_s - 2
+        budget_env.processes("ArcGISPro.exe")
+        late_limit = limits[-1]
+        late_spent = budget_env._child_spent
+        budget_env._child_spent = budget_env.child_budget_s
+        del started[:]
+        spent_reads = (budget_env.processes("ArcGISPro.exe"),
+                       budget_env._powercfg_scheme(),
+                       budget_env.process_power("ArcGISPro.exe"),
+                       budget_env.events("System", "*", 5),
+                       budget_env.nic_power())
+    finally:
+        subprocess.check_output = real_check_output
+        subprocess.Popen = real_popen
+    check(pair_started == ["tasklist"] and pair["status"] == "Warn"
+          and "9120" in "%s" % pair["observed"],
+          "DL-12 reads this session's and other sessions' Pro from one "
+          "tasklist run: it ran the same query twice  <-- pinned defect")
+    check(RUN_CHILD_BUDGET_S == 120 and Env()._child_spent == 0
+          and Env().child_budget_s == RUN_CHILD_BUDGET_S,
+          "every run starts with 120 seconds for all its child processes")
+    check(late_limit <= 2 and late_spent > budget_env.child_budget_s - 2,
+          "a child started near the end of the budget gets only what is "
+          "left, and its time is counted  <-- pinned defect")
+    check(started == [] and spent_reads == (
+              None, (None, None), None, (None, "run budget used up"),
+              (None, "run budget used up")),
+          "once the budget is used up no tasklist, powercfg, wevtutil or "
+          "PowerShell child is started, and each read is unread with the "
+          "reason, never an empty answer: 21 children at 30 seconds each "
+          "could hold a run for ten minutes  <-- pinned defect")
 
     class HungChild(Env):
         windows = True
