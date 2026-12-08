@@ -11314,7 +11314,8 @@ def probe_session(env, facts):
             others.append(name)
         elif state == "unreadable":
             unreadable.append(name)
-    facts["wrong_account"] = bool(others)
+    # The same condition decide_session calls the wrong account (Fail).
+    facts["wrong_account"] = bool(others) and current is False
     return decide_session(me, profile, current, others, unreadable,
                           env.elevated())
 
@@ -22599,7 +22600,7 @@ def _self_test_body():
     pro_dir = r"\AppData\Roaming\ESRI\ArcGISPro"
 
     def session_for(profile, with_data, others=(), locked=(), appdata=None,
-                    userprofile=True):
+                    userprofile=True, facts=None):
         """DL-00 for user jsmith running from C:\\Users\\<profile>."""
         home = users + "\\" + profile
         names = [profile] + list(others) + list(locked)
@@ -22616,7 +22617,7 @@ def _self_test_body():
         stand_in = FakeEnv(envvars=envvars, tree=tree, user="jsmith",
                            unreadable=[users + "\\" + name + pro_dir
                                        for name in locked])
-        return probe_session(stand_in, {})
+        return probe_session(stand_in, {} if facts is None else facts)
 
     for folder in ("jsmith.CORP", "jsmith.000", "JSMITH"):
         own = session_for(folder, True)
@@ -22636,6 +22637,31 @@ def _self_test_body():
           == "Info",
           "an own profile and a helpdesk profile that both carry Pro data "
           "is Info  <-- pinned defect")
+    both_facts = dict(ox_facts)
+    session_for("jsmith.CORP", True, others=["helpdesk"], facts=both_facts)
+    both16 = support(opt=su_opt("false"), facts=both_facts)[0]
+    check(both_facts["wrong_account"] is False and both16["status"] == "Warn"
+          and "wrong account" not in both16["result"],
+          "two profiles with Pro data is not the wrong account, so DL-16 "
+          "still gives its verdict  <-- pinned defect")
+    unsure_facts = {}
+    unsure = probe_session(FakeEnv(
+        envvars={"USERPROFILE": users + "\\jsmith"},
+        tree={users: [("jsmith", 0, 0, 0, True), ("helpdesk", 0, 0, 0, True)],
+              users + "\\helpdesk" + pro_dir: []},
+        user="jsmith", unreadable=[users + "\\jsmith" + pro_dir]),
+        unsure_facts)
+    check(unsure["status"] == "Info"
+          and unsure_facts["wrong_account"] is False,
+          "an unreadable running profile beside one with Pro data is not "
+          "the wrong account either  <-- pinned defect")
+    wrong_facts = dict(ox_facts)
+    session_for("helpdesk", False, others=["jsmith"], facts=wrong_facts)
+    check(wrong_facts["wrong_account"] is True
+          and support(opt=su_opt("false"), facts=wrong_facts)[0]["status"]
+          == "Info",
+          "but a running profile with no Pro data beside one that has it "
+          "withholds DL-16")
     check(session_for("helpdesk", False, others=["jsmith"])["status"]
           == "Fail",
           "a running profile with no Pro data beside one that has it is the "
