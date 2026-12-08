@@ -15947,19 +15947,46 @@ _QUIET_DEFAULTS = (("SDE_SERVER", None), ("PORTAL", None),
                    ("OPEN_HTML", False))
 
 
+# The running self-test's tallies, so a body that dies midway still ends with
+# a footer that counts what ran and the crash as a failure.
+_SELF_TEST_TALLY = {}
+
+
 def self_test():
     """Run the assertions with the run defaults cleared, then put them back.
 
     The finally clause restores the defaults whatever the body does, because
     a later caller in the same process must still see the operator's values.
+    A body that raises stops there: the sections after it do not run. The
+    footer is still printed, with the crash counted as a failure, and the
+    exit is UNEXPECTED_ERROR.
     """
     saved = dict([(name, globals()[name]) for name, _quiet in _QUIET_DEFAULTS])
     for name, quiet in _QUIET_DEFAULTS:
         globals()[name] = quiet
+    outer = dict(_SELF_TEST_TALLY)   # a self-test that runs self_test
+    _SELF_TEST_TALLY.clear()
     try:
         return globals()["_self_test_body"]()
+    except Exception as exc:
+        if not _SELF_TEST_TALLY:
+            raise
+        import traceback
+        traceback.print_exc()
+        crash = ("the self-test stopped at %s: %s; the sections after it did "
+                 "not run" % (type(exc).__name__, exc))
+        print("FAIL  %s" % crash)
+        print("-" * 70)
+        lines, _code = summarize(_SELF_TEST_TALLY["passed"][0],
+                                 _SELF_TEST_TALLY["failed"] + [crash],
+                                 _SELF_TEST_TALLY["skipped"][0])
+        for line in lines:
+            print(line)
+        return UNEXPECTED_ERROR
     finally:
         globals().update(saved)
+        _SELF_TEST_TALLY.clear()
+        _SELF_TEST_TALLY.update(outer)
 
 
 def _self_test_body():
@@ -15990,6 +16017,7 @@ def _self_test_body():
             print("FAIL  %s" % label)
 
     skip_count = [0]
+    _SELF_TEST_TALLY.update(passed=passed, failed=failed, skipped=skip_count)
 
     def skip(cases, reason):
         """Cases this host cannot run: one SKIP line, counted in the summary,
@@ -22766,6 +22794,26 @@ def _self_test_body():
               "a usage error is still 64: only an Exception becomes 70")
     finally:
         globals()["run"] = real_run
+    def dies_midway():
+        _SELF_TEST_TALLY.update(passed=[3], failed=["an earlier one"],
+                                skipped=[1])
+        raise RuntimeError("midway")
+
+    kept_body = globals()["_self_test_body"]
+    globals()["_self_test_body"] = dies_midway
+    try:
+        code, out, err = run_main(["--self-test"])
+    finally:
+        globals()["_self_test_body"] = kept_body
+    check(code == UNEXPECTED_ERROR
+          and "FAIL  the self-test stopped at RuntimeError: midway" in out
+          and "5 assertions, 2 failed, 1 skipped" in out
+          and "  FAILED: an earlier one" in out
+          and "RuntimeError" in err,
+          "a self-test body that dies midway still prints the footer, with "
+          "the crash counted as a failure, and exits 70  <-- pinned defect")
+    check(_SELF_TEST_TALLY.get("passed") is passed,
+          "and the running self-test keeps its own tally afterwards")
     kept_self_test = globals()["self_test"]
     globals()["self_test"] = explode
     try:
