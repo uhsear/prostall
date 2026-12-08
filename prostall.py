@@ -39,6 +39,7 @@ from __future__ import print_function
 
 import argparse
 import collections
+import email.utils
 import json
 import ntpath
 import os
@@ -94,6 +95,16 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-34": True,   # Remote, virtual and multi-session hosts
+    "PF-38": True,   # Compatibility settings on ArcGISPro.exe
+    "PF-39": True,   # .NET Desktop Runtime and WebView2
+    "PF-47": True,   # GIS and certificate environment variables
+    "PF-48": True,   # Diagnostic Monitor logs
+    "PF-49": True,   # Start-up paths and unlisted Pro settings
+    "PF-50": True,   # Esri-recommended settings for remote data
+    "PF-59": True,   # Graphics adapter, video memory and driver
+    "PF-36": True,   # Licensing mode
+    "PF-41": True,   # Clock synchronization
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -145,6 +156,15 @@ INDEX_MANY_CONNECTIONS = 10
 # well above the project count. Past it the check reports Info, not Pass.
 PLACEHOLDER_SCAN_LIMIT = 3000
 
+# Graphics. Esri recommends 8 GB or more of video memory and sets no minimum.
+# A card sold as 8 GB reports a little under 8 GiB, so the floor sits below
+# it. The 4K pixel count and the 24-month driver age are this tool's
+# allowances, not Esri figures.
+GPU_VRAM_MIN_GB = 7.5
+GPU_4K_PIXELS = 3840 * 2160
+GPU_DRIVER_MAX_MONTHS = 24
+GIB = float(1024 ** 3)
+
 # The event timeline reads this many days back, and at most this many events
 # per log. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
@@ -172,6 +192,12 @@ APRX_MAX_BYTES = 32 * 1024 ** 2
 # name lookup on a LAN answers in a few milliseconds; Pro looks the database
 # host up again for every connection it opens at start-up.
 DNS_WARN_MS = 200
+
+# Kerberos, which a Windows-authenticated database login uses, rejects a clock
+# more than five minutes from the domain controller's by default. The portal's
+# Date header is only a stand-in for that reference, so it is graded with the
+# same figure and reported as approximate.
+CLOCK_SKEW_WARN_S = 300
 
 # =============================================================================
 # THE STATUS CONTRACT. This is the whole point of the tool.
@@ -256,8 +282,21 @@ EMPTY_GDBTABLE_BYTES = 4096
 HIGH_PERFORMANCE_PLAN = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c"
 GPU_PREFERENCE_KEY = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences"
 GPU_PREFERENCE_WANTED = "GpuPreference=2;"
+DISPLAY_CLASS_KEY = (r"HKLM\SYSTEM\CurrentControlSet\Control\Class"
+                     r"\{4d36e968-e325-11ce-bfc1-08002be10318}")
+NT_VERSION_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+SM_REMOTESESSION = 0x1000
+SM_REMOTECONTROL = 0x2001
 PRO_REG_KEY = r"HKLM\SOFTWARE\ESRI\ArcGISPro"
 PRO_USER_KEY = r"HKCU\Software\ESRI\ArcGISPro"
+
+# Adapter names holding one of these markers are software adapters: Windows'
+# fallback, a remote session's, a virtual monitor's, or a hypervisor's
+# emulated card. A name only ever excludes an adapter; adapter_record decides
+# real from the device id first.
+SOFTWARE_ADAPTER_MARKERS = ("basic display", "basic render", "remote display",
+                            "virtual display", "indirect display", "citrix",
+                            "vmware svga", "hyper-v video")
 
 # Where Windows keeps the environment variables a newly started Pro inherits.
 # Read from the registry and not from this process: the launcher that started
@@ -268,6 +307,35 @@ ENVIRONMENT_KEYS = (
      r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
 )
 PYTHON_VARIABLES = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")
+
+# Pro's licensing settings, per computer and per user. Esri does not say which
+# hive wins (UNCONFIRMED), so both are read and shown side by side. The last
+# three names are not documented, and Esri's list of values for two of the
+# others does not match what current installs write. All are shown raw and
+# none is graded except the ones the check reads.
+LICENSING_KEYS = (
+    ("machine", PRO_REG_KEY + r"\Licensing"),
+    ("user", PRO_USER_KEY + r"\Licensing"),
+)
+LICENSING_VALUES = (
+    "AUTHORIZATION_TYPE", "SEAT_PREFERENCE", "SOFTWARE_CLASS",
+    "SOFTWARE_CLASS_FN", "ARCPRO_AUTH_TYPE", "SOFTWARE_TYPE",
+    "LOCK_AUTH_SETTINGS", "LICENSE_SERVER", "SingleUse_Installed",
+    "ARCPROWORKOFFLINE", "FlexNetService", "LICENSE_SERVER_PRO_ON_PREMISE",
+    "DESKTOP_CONFIG",
+)
+# Esri deprecated Concurrent Use on 2025-07-01 and says it is not valid from
+# Pro 3.7 on.
+CONCURRENT_USE_ENDS = (3, 7)
+
+# The Windows Time service, its sync settings (a policy overrides the service's
+# own), and the primary DNS suffix, which a domain member carries.
+W32TIME_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\W32Time"
+W32TIME_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\W32time\Parameters"
+TCPIP_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+# dwCurrentState values of a service, from winsvc.h.
+SERVICE_STOPPED = 1
+SERVICE_RUNNING = 4
 
 # Each installed ODBC driver is one subkey here. ODBC tracing writes every
 # database call to a log file, and is switched on per user or per machine.
@@ -285,6 +353,108 @@ ADDIN_FOLDER_KEYS = (
     ("user", PRO_USER_KEY + r"\Settings\Add-In Folders"),
     ("machine", PRO_REG_KEY + r"\Settings\Add-In Folders"),
 )
+
+# PF-48, PF-49 and PF-50 read these two keys. Pro's own registry-keys page
+# documents the values below under HKLM only, apart from AddinFolders.
+PRO_SETTINGS_MACHINE = PRO_REG_KEY + r"\Settings"
+PRO_SETTINGS_USER = PRO_USER_KEY + r"\Settings"
+PRO_CONFIG_FOLDERS_KEY = PRO_SETTINGS_MACHINE + r"\Configuration Folders"
+PROSETTINGS_NS = "{http://schemas.esri.com/ProSettings}"
+SETTINGS_CONFIG_FILE = "Pro.settingsConfig"
+SETTINGS_CONFIG_MAX_BYTES = 1024 * 1024     # a real file is a few KB
+
+# Esri's registry-keys page for 3.8. Compared case-insensitively: this
+# machine's HKLM holds "BlockAddins" for the documented "BlockAddIns".
+PRO_SETTINGS_DOCUMENTED = (
+    "AdminAddInLock", "AdminSettingsPath", "BlockAddIns", "BlockCustomizeDialog",
+    "BlockMajorUpdateNotifications", "BlockMajorAndMinorUpdateNotifications",
+    "BlockPerfMeter", "CheckForUpdatesAtStartup", "UpdateTargetVersion",
+    "ConfigurationFolder", "ConfigurationName", "DisableDMShortcut",
+    "EventLogLocation", "UserConfigLocationLocal", "UserConfigLocationRoaming",
+    "ArcMonHTTPResponseSize", "UsePublicConfigurationFolders", "AddinFolders",
+)
+# Written by Pro or its installer, and not on that page. "Cache Path" is the
+# one PF-06 reads; the Esri page does not list it.
+PRO_SETTINGS_HOUSEKEEPING = (
+    "Cache Path", "Disable_External_Traffic", "EnableEUEI", "ArcGIS_Connection",
+    "ArcGISPro_Install_ID", "UserConfigMovedToRoaming", "ProductDisplayVersion",
+    "PythonCondaEnv",
+)
+# Documented under HKLM only, so a copy under HKCU is not a start-up path.
+PRO_SETTINGS_MACHINE_ONLY = ("AdminSettingsPath", "ConfigurationFolder",
+                             "ConfigurationName", "AdminAddInLock")
+STARTUP_NAMES_SHOWN = 15
+
+# PF-48. Pro keeps about 15 logs, so a size limit is only a guard.
+LOG_RECENT_DAYS = 7
+LOG_BIG_BYTES = 1024 ** 3
+
+# PF-50. (section, name, Esri default, Esri recommended) from Esri's
+# application-settings-for-performance table. The table is the source of
+# truth. The sample Pro ships under Resources\XmlSamples\ApplicationPerformance
+# sets EnableServerSideProcessingByDefault to false, against its own table, so
+# it is never read as a recommendation. The user.config names and the
+# True/False spelling are UNCONFIRMED against a profile that changed them.
+PERF_SETTINGS = (
+    ("Charts", "EnableServerSideProcessingByDefault", "false", "true"),
+    ("MapAndScene", "ManageFeatureCaching", "false", "true"),
+    ("MapAndScene", "PermitMapTips", "false", "false"),
+    ("MapAndScene", "DisplayTheseScalesWhenZooming", "false", "true"),
+    ("Table", "DisableAutoRefresh", "true", "true"),
+    ("Navigation", "TransitionTime", "0", "0"),
+    ("Navigation", "EnablePanningGestures", "true", "false"),
+)
+
+# Where Windows stores a compatibility setting for one program: the value name
+# is the program's path and the data is its settings. HKLM has a second copy
+# for 32-bit programs, which the 64-bit registry view does not fold in.
+APPCOMPAT_LAYERS = (
+    ("user", r"HKCU\Software\Microsoft\Windows NT\CurrentVersion"
+             r"\AppCompatFlags\Layers"),
+    ("machine", r"HKLM\Software\Microsoft\Windows NT\CurrentVersion"
+                r"\AppCompatFlags\Layers"),
+    ("machine, 32-bit view",
+     r"HKLM\Software\WOW6432Node\Microsoft\Windows NT\CurrentVersion"
+     r"\AppCompatFlags\Layers"),
+)
+# Settings that change how Pro starts or draws. Verboon's list confirms the
+# OS modes except WIN95, WIN98 and WINSRV08SP1, and 16BITCOLOR and
+# DISABLEDXMAXIMIZEDWINDOWEDMODE, which are UNCONFIRMED by it.
+SHIM_WARN = frozenset((
+    "RUNASADMIN", "WIN95", "WIN98", "WINXPSP2", "WINXPSP3", "VISTARTM",
+    "VISTASP1", "VISTASP2", "WIN7RTM", "WIN8RTM", "WINSRV03SP1",
+    "WINSRV08SP1", "16BITCOLOR", "256COLOR", "640X480",
+    "DISABLEDXMAXIMIZEDWINDOWEDMODE"))
+# Esri's high-DPI workaround writes one of these, and which one is UNCONFIRMED.
+SHIM_DPI = frozenset(("HIGHDPIAWARE", "DPIUNAWARE", "GDIDPISCALING"))
+SHIM_IGNORED = frozenset(("RUNASINVOKER",))
+SHIM_LIMITS = ("This cannot see a shortcut's Run as administrator box, a Group "
+               "Policy setting, or Pro started from another folder.")
+
+# The .NET runtimes Pro names in its runtimeconfig, and the WebView2 runtime
+# its panes draw with. WebView2 registers its version, "pv", under this client
+# id in three places; a Fixed Version runtime registers nowhere.
+RUNTIMECONFIG_MAX_BYTES = 64 * 1024
+DOTNET_INSTALLED_KEY = r"HKLM\SOFTWARE\dotnet\Setup\InstalledVersions\x64"
+DOTNET_ROLL_FORWARD = frozenset(("disable", "patch", "latestpatch", "minor",
+                                 "latestminor", "major", "latestmajor"))
+WEBVIEW2_KEYS = (
+    ("machine, 32-bit key",
+     r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients"
+     r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+    ("machine", r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients"
+                r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+    ("user", r"HKCU\Software\Microsoft\EdgeUpdate\Clients"
+             r"\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+)
+WEBVIEW2_MIN_MAJOR = 132
+WEBVIEW2_MIN_PRO = (3, 8)
+
+# Variables that point PROJ, GDAL, a CA bundle or conda at another install.
+GIS_ENV_VARIABLES = ("PROJ_LIB", "PROJ_DATA", "GDAL_DATA", "GDAL_DRIVER_PATH")
+CA_ENV_VARIABLES = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+CONDA_ENV_VARIABLES = ("CONDA_PREFIX", "CONDA_DEFAULT_ENV")
+CONDA_ENVS_DIRS_MAX = 20
 
 
 class UnmeasuredFinding(ValueError):
@@ -717,6 +887,47 @@ def parse_lnk_target(data, lnk_folder=""):
     return target
 
 
+def parse_settings_config(text):
+    """Read an admin Pro.settingsConfig as ({(section, name): (text, locked)}, unreadable).
+
+    Read-only. The file has the root ArcGISProSettings, a section element per
+    group and one element per setting, each in Esri's ProSettings namespace,
+    with an isLocked attribute. First value wins, as in parse_user_config.
+
+    Unreadable is a separate answer from empty: a file that is not XML, is not
+    a ProSettings document or was cut off by the read cap tells the caller
+    nothing about the settings, and "no values" would read as "no overrides".
+    ElementTree's default parser resolves no external entity, so a file on a
+    share cannot make this read another one.
+    """
+    from xml.etree import ElementTree
+
+    if not text or not text.strip():
+        return {}, True
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        return {}, True
+    if root.tag != PROSETTINGS_NS + "ArcGISProSettings":
+        return {}, True
+    out = {}
+    for section in root:
+        if not isinstance(section.tag, str) or not section.tag.startswith(
+                PROSETTINGS_NS):
+            continue
+        for node in section:
+            if not isinstance(node.tag, str) or not node.tag.startswith(
+                    PROSETTINGS_NS):
+                continue
+            key = (section.tag[len(PROSETTINGS_NS):],
+                   node.tag[len(PROSETTINGS_NS):])
+            if key not in out:
+                out[key] = ((node.text or "").strip(),
+                            (node.get("isLocked") or "").strip().lower()
+                            == "true")
+    return out, False
+
+
 def cfg(settings, name):
     """One setting, or None. Kept separate so <absent> prints in one place."""
     if settings and name in settings:
@@ -728,6 +939,65 @@ def cfg_line(settings, name):
     """A printable 'name = value' line, marking a genuinely absent value."""
     value = cfg(settings, name)
     return "%s = %s" % (name, "<absent>" if value is None else value)
+
+
+# Where an administrator's Pro.settingsConfig keeps each setting this tool
+# reads (Esri's application-setting-management page). A name with no entry is
+# read from user.config only.
+SETTING_SECTIONS = {
+    "RenderingMode": "Display", "ClearCacheWhenAppClosing": "Display",
+    "LocalCacheFolderPath": "Display", "StereoscopicMode": "Display",
+    "ManageFeatureCaching": "MapAndScene",
+    "IndexNetworkConnections": "Catalog"}
+
+# Esri's documented default for the settings that carry one.
+SETTING_DEFAULTS = {"ManageFeatureCaching": "false",
+                    "IndexNetworkConnections": "false"}
+
+
+def setting_line(name, settings, admin, config_path, admin_state):
+    """(value, printable line). Names each source that was read and lacked it.
+
+    The value follows effective_setting's order: a locked administrator
+    value, then user.config, then an unlocked administrator value. Values stay
+    raw strings: this never compares one with a fixed list.
+
+    "<absent>" is printed only when neither source could be read, because a
+    setting a readable file does not hold is "not stored", not unknown.
+    """
+    section = SETTING_SECTIONS.get(name)
+    entry = (admin or {}).get((section, name))
+    user = cfg(settings, name)
+    value, source, locked = effective_setting(
+        section, name, None, settings or {}, admin or {},
+        admin_state == "unreadable")
+    if value is not None:
+        if locked:
+            how = "set by administrator, locked"
+            if user is not None and user != value:
+                how += " (user.config holds %s, overridden)" % user
+        elif source == "user.config":
+            how = "user.config"
+            if entry is not None and entry[0] != value:
+                how += "; administrator default %s, not locked" % entry[0]
+        else:
+            how = "set by administrator"
+        return value, "%s = %s  (%s)" % (name, value, how)
+    parts = []
+    if config_path and settings is None:
+        parts.append("user.config could not be read or parsed")
+    elif config_path:
+        parts.append("not stored in user.config")
+    if admin_state == "unreadable":
+        parts.append("the administrator file is unreadable")
+    elif admin_state == "ok":
+        parts.append("not set by administrator")
+    if not parts:
+        return None, "%s = <absent>" % name
+    default = SETTING_DEFAULTS.get(name)
+    return None, "%s: %s%s" % (name, ", ".join(parts),
+                               " (Esri default %s)" % default if default
+                               else "")
 
 
 def cache_triggers(total_bytes, files, cache_files, stale_files):
@@ -1531,51 +1801,153 @@ def decide_protemp(folders, temp_root):
 
 # ------------------------------------------------------- performance section
 
-def decide_pro_version(version, real, build, install_dir, exe_version):
-    """PF-04. The installed release. Always Info: a version is a fact.
+def pro_release(real, version, exe_version):
+    """"3.8.1": the release from the executable, else RealVersion, else Version.
 
-    A verdict would need a support matrix that goes stale, so this records the
-    build for the case instead of grading it.
+    The executable is the only source Esri's patches always update. The
+    registry Version and RealVersion keep the release the installer first
+    wrote, so a patched 3.8 still reads 3.8.0 there.
+    """
+    for source in (exe_version, real, version):
+        match = re.match(r"\s*(\d+)\.(\d+)(?:\.(\d+))?", "%s" % (source or ""))
+        if match:
+            return ".".join([part for part in match.groups() if part])
+    return None
+
+
+def fixed_file_version(fixed):
+    """"a.b.c.d" from the 13 DWORDs of a VS_FIXEDFILEINFO, or None.
+
+    The first DWORD must be the signature 0xFEEF04BD. dwFileVersionMS and
+    dwFileVersionLS are the fifth and sixth.
+    """
+    if fixed[0] != 0xFEEF04BD:
+        return None
+    return "%d.%d.%d.%d" % (fixed[4] >> 16, fixed[4] & 0xFFFF,
+                            fixed[5] >> 16, fixed[5] & 0xFFFF)
+
+
+def _update_key(name):
+    """The numeric parts of an Updates subkey name: "3.8_0_1" -> (3, 8, 0, 1)."""
+    return tuple([int(part) for part in re.findall(r"\d+", name)])
+
+
+def decide_pro_version(version, real, build, install_dir, exe_present,
+                       exe_version, updates):
+    """PF-04. The installed release and patch, read from ArcGISPro.exe.
+
+    version, real, build, install_dir: registry values, or None. exe_present:
+    whether ArcGISPro.exe exists. exe_version: its "a.b.c.d" file version, or
+    None when it could not be read. updates: [(subkey, name, qfe_id)] from the
+    registry Updates key, for display and for the patch cross-check.
+
+    Info is the normal answer: a version is a fact, and a patch list would go
+    stale. Warn only when the executable and the registry name different
+    releases, which an interrupted upgrade or a half-removed install leaves.
     """
     title = "ArcGIS Pro version"
-    if not version and not exe_version:
+    registry = real or version
+    release = pro_release(real, version, exe_version)
+    if not release:
         return dict(
             cid="PF-04", category="ArcGISPro", status="Info", measured=False,
             title=title,
-            result="Could not check: ArcGIS Pro was not found in the registry "
-                   "or on disk.",
-            observed="The ArcGIS Pro registry key and the executable were both "
-                     "absent, so the installed version could not be read.",
+            result="Could not check: the ArcGIS Pro version could not be "
+                   "read from the registry or from ArcGISPro.exe.",
+            observed="The ArcGIS Pro registry key had no version%s, so the "
+                     "installed version could not be read."
+                     % (" and ArcGISPro.exe has no readable file version"
+                        if exe_present else " and ArcGISPro.exe was absent"),
             expected="A resolvable installed version.",
-            fix="Confirm ArcGIS Pro is installed for all users, then run "
-                "prostall again.")
+            fix="Confirm ArcGIS Pro is installed, for all users or for this "
+                "user, then run prostall again.")
+    exe_mm = major_minor(exe_version)
+    mismatch = bool(exe_mm and major_minor(registry)
+                    and exe_mm != major_minor(registry))
+    # UNCONFIRMED: Esri documents no Updates layout. The subkey name
+    # "3.8_0_1" is read as release 3.8 and patch 1 from one machine.
+    same = sorted([(_update_key(sub), sub, name, qfe)
+                   for sub, name, qfe in updates
+                   if exe_mm and _update_key(sub)[:2]
+                   == tuple([int(p) for p in exe_mm.split(".")])
+                   and len(_update_key(sub)) >= 3])
+    exe_patch = int(exe_version.split(".")[2]) if (
+        exe_version and exe_version.count(".") >= 2
+        and exe_version.split(".")[2].isdigit()) else None
+    listed_patch = same[-1][0][-1] if same else None
+
+    parts = ["file %s" % exe_version if exe_version
+             else ("file version not read" if exe_present
+                   else "ArcGISPro.exe not found"),
+             "registry %s" % registry if registry else "registry not read"]
+    observed = ["Version = %s" % (version or "<absent>"),
+                "RealVersion = %s" % (real or "<absent>"),
+                "BuildNumber = %s" % (build or "<absent>"),
+                "InstallDir = %s" % (install_dir or "<absent>"),
+                "ArcGISPro.exe file version = %s" % (exe_version or "<absent>")]
+    for sub, name, qfe in sorted(updates, key=lambda u: _update_key(u[0])):
+        observed.append("Update %s = %s (%s)"
+                        % (sub, name or "<no name>", qfe or "<no QFE_ID>"))
+    if exe_patch and listed_patch == exe_patch:
+        parts.append("Patch %d installed" % exe_patch)
+    elif exe_patch and listed_patch is not None:
+        observed.append("ArcGISPro.exe is patch %d but the newest Updates key "
+                        "for it is patch %d, so the two disagree."
+                        % (exe_patch, listed_patch))
+    elif exe_patch:
+        observed.append("ArcGISPro.exe is patch %d but the registry has no "
+                        "Updates key for this release." % exe_patch)
+
+    if mismatch:
+        return dict(
+            cid="PF-04", category="ArcGISPro", status="Warn", title=title,
+            result="ArcGISPro.exe is release %s but the registry records %s: "
+                   "the installation is inconsistent." % (exe_mm,
+                                                          major_minor(registry)),
+            observed=observed,
+            expected="The executable and the registry name the same release.",
+            impact="Tools that read the registry, and support, are told one "
+                   "release while another one runs, and an interrupted "
+                   "upgrade can leave features missing.",
+            fix="Repair ArcGIS Pro from Apps in Settings, or run its "
+                "installer again, then run prostall again.")
     return dict(
-        cid="PF-04", category="ArcGISPro", status="Info",
-        title=title,
-        result="ArcGIS Pro %s is installed%s." % (
-            real or version or exe_version,
-            (", build %s" % build) if build else ""),
-        observed=["Version = %s" % (version or "<absent>"),
-                  "RealVersion = %s" % (real or "<absent>"),
-                  "BuildNumber = %s" % (build or "<absent>"),
-                  "InstallDir = %s" % (install_dir or "<absent>"),
-                  "ArcGISPro.exe file version = %s" % (exe_version or "<absent>")],
-        expected="The current patch for the installed release.",
+        cid="PF-04", category="ArcGISPro", status="Info", title=title,
+        result="ArcGIS Pro %s (%s)." % (release, "; ".join(parts)),
+        observed=observed,
+        expected="The current patch for the installed release. prostall "
+                 "cannot see newer patches offline; compare with Esri's "
+                 "patch list.",
         impact="Some display problems are specific to a Pro release, so "
                "support will ask for this.",
         fix="Note this version on any support case, and check whether Esri "
             "has released a patch for it before changing settings.")
 
 
-def decide_rendering(config_path, settings):
+def decide_rendering(config_path, settings, admin=None, admin_state="absent"):
     """PF-05. The display settings, read only.
 
     None of these cause edit loss. They are the draw-performance levers, and
     they are here so the report can be diffed against a workstation that is
     known to be fast.
+
+    Pro 3.8's user.config holds none of the display settings, so a file with
+    none of them gives no verdict: "nothing unusual" would describe data that
+    was never there.
     """
     title = "Pro display settings"
-    if not config_path:
+    display = ("RenderingMode", "RenderingEngine", "RenderingQuality",
+               "EnableRenderingAntialiasing", "AntialiasingMode",
+               "TextAntialiasingMode", "EnableVSync", "StereoscopicMode")
+    names = display + ("ManageFeatureCaching", "ClearCacheWhenAppClosing")
+    values = {}
+    lines = []
+    for name in names:
+        values[name], line = setting_line(name, settings, admin, config_path,
+                                          admin_state)
+        lines.append(line)
+    present = [n for n in display if values[n] is not None]
+    if not config_path and not present:
         return dict(
             cid="PF-05", category="Display", status="Info", measured=False,
             title=title,
@@ -1585,7 +1957,7 @@ def decide_rendering(config_path, settings):
                      "could not be read.",
             expected="A readable user.config.",
             fix="In Pro, open Project > Options > Display to see them.")
-    if settings is None:
+    if settings is None and not present:
         return dict(
             cid="PF-05", category="Display", status="Info", measured=False,
             title=title,
@@ -1596,11 +1968,23 @@ def decide_rendering(config_path, settings):
                      % config_path,
             expected="A readable user.config.",
             fix="In Pro, open Project > Options > Display to see them.")
-    names = ("RenderingEngine", "RenderingQuality", "EnableRenderingAntialiasing",
-             "AntialiasingMode", "TextAntialiasingMode", "EnableVSync",
-             "StereoscopicMode", "ManageFeatureCaching",
-             "ClearCacheWhenAppClosing")
-    stereo = cfg(settings, "StereoscopicMode")
+    if config_path:
+        lines.insert(0, "user.config read from version folder %s"
+                     % (ntpath.basename(ntpath.dirname(config_path)) or "?"))
+    if not present:
+        return dict(
+            cid="PF-05", category="Display", status="Info", measured=False,
+            title=title,
+            result="Could not check: this Pro version keeps display "
+                   "settings outside user.config; check Project > Options > "
+                   "Display (labels follow Pro's display language).",
+            observed=lines,
+            expected="Display settings stored in user.config or in an "
+                     "administrator's Pro.settingsConfig.",
+            fix="In Pro, open Project > Options > Display to see the "
+                "rendering engine and stereoscopic mode.",
+            detail="Source: %s" % (config_path or "administrator settings"))
+    stereo = values["StereoscopicMode"]
     status = "Info"
     if stereo and stereo.upper() != "OFF":
         status = "Warn"
@@ -1610,16 +1994,16 @@ def decide_rendering(config_path, settings):
         result=("Stereoscopic (3D) display mode is on (%s), which slows "
                 "drawing." % stereo if status == "Warn" else
                 "Display settings were read; nothing unusual found."),
-        observed=[cfg_line(settings, n) for n in names],
-        expected="A rendering engine matching a stable driver path for this "
-                 "graphics adapter, stereoscopic mode off, feature caching on. "
-                 "None of these cause edit loss.",
+        observed=lines,
+        expected="Stereoscopic mode off and feature caching on. The "
+                 "rendering engine is a per-machine choice that is listed "
+                 "and not graded. None of these cause edit loss.",
         impact="Makes maps draw more slowly. It does not affect saved data.",
         fix=("In Pro, open Project > Options > Display and turn off "
              "stereoscopic mode. Change display settings only there: Pro "
              "overwrites any hand edit to user.config."
              if status == "Warn" else ""),
-        detail="Source: %s" % config_path)
+        detail="Source: %s" % (config_path or "administrator settings"))
 
 
 # How deep the cache scan looks. The generated PowerShell uses depth - 1.
@@ -1722,34 +2106,35 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
 
 
 def decide_index(res_bytes, res_files, connection_copies, status_stamp,
-                 settings):
+                 settings, admin=None, admin_state="absent", config_path=None):
     """PF-08. The catalog search index.
 
-    Indexing a network connection walks the share at startup and again on every
-    incremental pass, which is one of the two ways a five-minute open happens
-    on a machine that is otherwise healthy.
+    Esri says indexing network locations "can be time-consuming" and that it
+    is off by default. That is a cost to know about, not damage, so the
+    setting alone is Info. Only a pile of cached connection copies warns.
+    Pro 3.8's user.config does not hold the setting, so a missing value is
+    "not stored", never "normal".
     """
     lines = ["ResourceIndex: %s in %d files" % (format_bytes(res_bytes),
                                                 res_files),
              "Cached connection files indexed: %d" % connection_copies,
              "Index status last written: %s" % status_stamp]
-    if settings is None:
-        lines.append("user.config settings: could not be read or parsed, so "
-                     "they were not measured this run.")
-    else:
-        lines.extend([cfg_line(settings, n) for n in
-                      ("IndexLocalContent", "IndexNetworkConnections",
-                       "SkipServerConnections", "RunEvenLoggedOut")])
-    network = cfg(settings, "IndexNetworkConnections")
-    status = "Info"
-    if connection_copies >= INDEX_MANY_CONNECTIONS or network == "True":
-        status = "Warn"
+    values = {}
+    for name in ("IndexLocalContent", "IndexNetworkConnections",
+                 "SkipServerConnections", "RunEvenLoggedOut"):
+        values[name], line = setting_line(name, settings, admin, config_path,
+                                          admin_state)
+        lines.append(line)
+    network = (values["IndexNetworkConnections"] or "").lower() == "true"
+    many = connection_copies >= INDEX_MANY_CONNECTIONS
     why = []
-    if network == "True":
-        why.append("indexes network folders")
-    if connection_copies >= INDEX_MANY_CONNECTIONS:
+    if network:
+        why.append("is set to index network folders, which Esri says can be "
+                   "time-consuming")
+    if many:
         why.append("holds %d cached connection files" % connection_copies)
-    if settings is None and status == "Info":
+    if (settings is None and not many and
+            values["IndexNetworkConnections"] is None):
         return dict(
             cid="PF-08", category="ArcGISPro", status="Info", measured=False,
             title="Pro search index",
@@ -1759,31 +2144,58 @@ def decide_index(res_bytes, res_files, connection_copies, status_stamp,
             expected="Network-connection indexing off on a machine whose data "
                      "is on a share, and a handful of connection copies, not "
                      "dozens.",
-            fix="In Pro, open Project > Options > General > Search Index to "
-                "see the settings.")
+            fix="In Pro, open Project > Options > Indexing (labels follow "
+                "Pro's display language) to see the settings.")
+    if why:
+        result = "Pro's search index %s." % " and ".join(why)
+    elif values["IndexNetworkConnections"] is None:
+        result = ("Whether Pro indexes network folders could not be "
+                  "confirmed: IndexNetworkConnections is not stored in this "
+                  "Pro version's user.config or in an administrator file "
+                  "(Esri's default is off).")
+    else:
+        result = "The search index settings look normal."
     return dict(
-        cid="PF-08", category="ArcGISPro", status=status,
+        cid="PF-08", category="ArcGISPro", status="Warn" if many else "Info",
         title="Pro search index",
-        result=("Pro's search index %s, which slows start-up."
-                % " and ".join(why) if why else
-                "The search index settings look normal."),
+        result=result,
         observed=lines,
         expected="Network-connection indexing off on a machine whose data is "
                  "on a share, and a handful of connection copies, not dozens.",
-        impact="Indexing network folders means Pro scans the share at every "
-               "start-up and again in the background.",
-        fix=("In Pro, open Project > Options > General > Search Index and "
-             "turn off indexing of network connections. To rebuild the index "
-             "from scratch, close Pro and empty the ESRI ResourceIndex folder."
-             if status == "Warn" else ""))
+        impact="Indexing network folders means Pro scans the share while it "
+               "builds the index, which Esri says can be time-consuming.",
+        fix=("In Pro, open Project > Options > Indexing (labels follow Pro's "
+             "display language) and turn off indexing of network "
+             "connections. EnableIndexing is a separate administrator "
+             "setting that turns indexing off altogether. To rebuild the "
+             "index from scratch, close Pro and empty the ESRI ResourceIndex "
+             "folder." if why else ""))
 
 
-def decide_gpu_preference(exe, value, readable=True):
+def gpu_preference_flags(value):
+    """The entries of a UserGpuPreferences string, 'A=1;B=2;' as ['A=1', 'B=2']."""
+    return [part.strip() for part in (value or "").split(";") if part.strip()]
+
+
+def merge_gpu_preference(value):
+    """The value with GpuPreference=2 set and every other flag kept.
+
+    Windows keeps more than the adapter choice in this one string, for example
+    SwapEffectUpgradeEnable=1;. Writing the bare wanted value would erase them.
+    """
+    kept = [flag for flag in gpu_preference_flags(value)
+            if not flag.lower().startswith("gpupreference=")]
+    return "".join([flag + ";" for flag in kept]) + GPU_PREFERENCE_WANTED
+
+
+def decide_gpu_preference(exe, value, readable=True, exe_found=True,
+                          adapters=None):
     """PF-11. Which adapter Windows hands ArcGIS Pro.
 
     With no value Windows decides, and on a hybrid laptop that regularly means
     the integrated adapter. Setting it is one registry string, it is per-user,
-    and it is exactly what the Graphics page of Settings writes.
+    and it is exactly what the Graphics page of Settings writes. adapters is
+    the list of hardware display adapters, or None when it could not be read.
     """
     title = "Graphics card used by Pro"
     if not readable:
@@ -1797,16 +2209,50 @@ def decide_gpu_preference(exe, value, readable=True):
                      "not an absent one.",
             expected="%s, high performance." % GPU_PREFERENCE_WANTED,
             fix="Look under Settings > System > Display > Graphics.")
-    if not value:
+    if not exe_found:
+        return dict(
+            cid="PF-11", category="Hardware", status="Info", measured=False,
+            title=title,
+            result="Could not check: ArcGIS Pro was not found, so there is no "
+                   "program to set a graphics card for.",
+            observed="No ArcGISPro.exe exists at %s. The graphics preference "
+                     "is stored per program path, so a value for a program "
+                     "that is not there would change nothing." % exe,
+            expected="An installed ArcGIS Pro.",
+            fix="Confirm where ArcGIS Pro is installed, then run prostall "
+                "again.")
+    if adapters is not None and len(adapters) <= 1:
+        return dict(
+            cid="PF-11", category="Hardware", status="Info",
+            title=title,
+            result=("This machine has one graphics adapter, so there is no "
+                    "other card for Pro to be given." if adapters else
+                    "This machine has no hardware graphics adapter, only a "
+                    "software one."),
+            observed=["Hardware display adapters: %s"
+                      % (", ".join(adapters) or "<none>"),
+                      "%s = %s" % (exe, value or "<absent>")],
+            expected="Two adapters before the per-program graphics setting "
+                     "means anything.",
+            impact="The setting cannot change which adapter Pro uses."
+                   if adapters else
+                   "Maps draw on the processor, which is slow. This is "
+                   "common in a remote session or a virtual machine.",
+            fix="" if adapters else
+                "Run Pro on the machine's own display, or ask for a virtual "
+                "machine with a graphics card.")
+    if not any([f.lower().startswith("gpupreference=")
+                for f in gpu_preference_flags(value)]):
         return dict(
             cid="PF-11", category="Hardware", status="Warn",
             title=title,
             result="ArcGIS Pro is not set to use the high-performance "
                    "graphics card, so Windows may give it the slower "
                    "built-in one.",
-            observed="No value named %s under %s, so Windows picks the adapter "
-                     "automatically, which on a hybrid machine can mean the "
-                     "integrated one." % (exe, GPU_PREFERENCE_KEY),
+            observed="No GpuPreference under %s for %s (value: %s), so "
+                     "Windows picks the adapter automatically, which on a "
+                     "hybrid machine can mean the integrated one."
+                     % (GPU_PREFERENCE_KEY, exe, value or "<absent>"),
             expected="%s, high performance." % GPU_PREFERENCE_WANTED,
             impact="Maps draw slowly and may not redraw properly. It does not "
                    "affect saved data.",
@@ -1814,7 +2260,7 @@ def decide_gpu_preference(exe, value, readable=True):
                 "undo), or set it yourself: Settings > System > Display > "
                 "Graphics > ArcGIS Pro > High performance.",
             autofixable=True)
-    good = GPU_PREFERENCE_WANTED.rstrip(";") in value
+    good = GPU_PREFERENCE_WANTED.rstrip(";") in gpu_preference_flags(value)
     return dict(
         cid="PF-11", category="Hardware", status="Pass" if good else "Warn",
         title=title,
@@ -1828,8 +2274,7 @@ def decide_gpu_preference(exe, value, readable=True):
                  % GPU_PREFERENCE_WANTED,
         impact="" if good else "Maps draw more slowly.",
         fix="Run prostall with --apply to set it, or set it yourself in "
-            "Settings > System > Display > Graphics. If the machine has only "
-            "one graphics card, also check the card maker's control panel.",
+            "Settings > System > Display > Graphics.",
         autofixable=True)
 
 
@@ -2019,23 +2464,29 @@ def decide_roaming(roaming_configured, esri_bytes, esri_files):
             "AppData\\Local) from the roaming profile.")
 
 
-def decide_symbology(feature_caching):
+def decide_symbology(settings, admin=None, admin_state="absent",
+                    config_path=None):
     """PF-27. Symbology that does not refresh after a field calculation.
 
     Always Info, and deliberately. No client setting was found that governs
     symbology invalidation after an attribute edit made outside the map, and
     none is invented here. Saying "probably the feature cache" in a verdict
     field would be exactly the guess this tool refuses to make.
+
+    ManageFeatureCaching is an administrator setting (Pro.settingsConfig) that
+    no user.config holds, so the value is read from either source and says
+    which one it came from.
     """
+    _value, line = setting_line("ManageFeatureCaching", settings, admin,
+                                config_path, admin_state)
     return dict(
         cid="PF-27", category="Display", status="Info",
         title="Map not redrawing after a field calculation",
         result="No setting controls this, so there is nothing to check. "
                "It is a known Pro display issue.",
-        observed="ManageFeatureCaching = %s. No client setting was found that "
-                 "governs symbology invalidation after an attribute edit made "
-                 "outside the map, and none is invented here."
-                 % ("<absent>" if feature_caching is None else feature_caching),
+        observed="%s. No client setting was found that governs symbology "
+                 "invalidation after an attribute edit made outside the map, "
+                 "and none is invented here." % line,
         expected="A redraw after a field calculation. The renderer draws from "
                  "the in-memory feature cache, and closing and reopening the "
                  "map pane discards that cache, which is why that workaround "
@@ -2074,7 +2525,9 @@ def arcpy_version(meta_names):
 
 
 def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
-                         active_env, clones, history):
+                         active_env, clones, history, cache_source=None,
+                         active_missing=None, archives=(), extra_roots=(),
+                         condarc_notes=()):
     """PF-30. Why Pro sits at "Creating geoprocessing cache".
 
     Esri builds that cache once per release, and a first build takes seconds
@@ -2094,7 +2547,15 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
     when the cache folder could not be read. python_vars: [(scope, name,
     value)]. active_env: the environment Pro is set to use, or None when that
     could not be read. clones: [(name, arcpy release or None)]. history:
-    (path, files, bytes) or None when the folder is absent.
+    (path, files, bytes) or None when the folder is absent. cache_source:
+    "set by administrator" when the cache folder came from Pro.settingsConfig.
+
+    active_missing: True when the environment Pro is set to use is nowhere on
+    this computer, None when that could not be told. archives: [(path, size)]
+    of the .tar.bz2 files Pro leaves when it upgrades an environment.
+    extra_roots: [(folder, [environment names] or None)] for each folder a
+    .condarc names in envs_dirs; None means it could not be listed.
+    condarc_notes: sentences about a .condarc that gave no folder.
     """
     title = "Geoprocessing cache and Python setup"
     if not pro_version and gp_files is None:
@@ -2120,6 +2581,9 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                         "another installation's packages"
                         % " and ".join(sorted(set([n for _s, n, _v
                                                    in python_vars]))))
+    if active_missing:
+        problems.append("Pro is set to use the Python environment %s, which "
+                        "is not on this computer" % active_env)
     if active_stale:
         problems.append("Pro is set to use %s, an environment cloned from an "
                         "older release" % active_stale[0])
@@ -2129,21 +2593,38 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
         observed.append("%s  <could not list the geoprocessing cache files>"
                         % (cache_path or "<no cache folder>"))
     elif not gp_files:
-        observed.append("%s  no geoprocessing cache file yet (g*.cache)"
-                        % cache_path)
+        observed.append("none found in %s%s  (looked for g<N>.<hash>.cache)"
+                        % (cache_path,
+                           " (%s)" % cache_source if cache_source else ""))
     else:
         newest = min([age for _n, _s, age in gp_files])
-        observed.append("%s  %d geoprocessing cache file(s), %s, newest "
+        observed.append("%s%s  %d geoprocessing cache file(s), %s, newest "
                         "written %.1f day(s) ago"
-                        % (cache_path, len(gp_files),
+                        % (cache_path,
+                           " (%s)" % cache_source if cache_source else "",
+                           len(gp_files),
                            format_bytes(sum([s for _n, s, _a in gp_files])),
                            newest))
     for scope, name, value in python_vars:
         observed.append("%s = %s  (%s variable)" % (name, value, scope))
     if not python_vars:
         observed.append("PYTHONPATH, PYTHONHOME, PYTHONSTARTUP: not set")
-    observed.append("active environment = %s"
-                    % (active_env or "<not recorded in the registry>"))
+    mark = ""
+    if active_missing:
+        mark = "  <not found>"
+    elif active_env and active_missing is None:
+        mark = "  <folder not verified>"
+    observed.append("active environment = %s%s"
+                    % (active_env or "<not recorded in the registry>", mark))
+    for root, names in extra_roots:
+        shown = ", ".join(names or []) or "<no environments>"
+        observed.append("conda environment folder %s (envs_dirs in .condarc): "
+                        "%s" % (root, "<not found or unreadable>"
+                                if names is None else shown))
+    observed.extend(condarc_notes)
+    for path, size in archives:
+        observed.append("%s  upgrade backup archive, %s"
+                        % (path, format_bytes(size)))
     for name, ver in clones:
         observed.append("cloned environment %s: arcpy %s%s"
                         % (name, ver or "<unknown>",
@@ -2153,6 +2634,18 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                         % (history[0], history[1], format_bytes(history[2])))
 
     measured = True
+    infos = []
+    if stale and not active_name:
+        infos.append("An environment cloned from an older release is on this "
+                     "machine, and which environment Pro uses could not be "
+                     "read.")
+    if archives:
+        infos.append("%d upgrade backup archive(s) (%s) sit beside the "
+                     "Python environments. Pro leaves one when it upgrades an "
+                     "environment, and it is safe to delete once the upgraded "
+                     "environment works."
+                     % (len(archives),
+                        format_bytes(sum([s for _p, s in archives]))))
     if problems:
         status = "Warn"
         result = "Geoprocessing start-up is slowed: %s." % "; ".join(problems)
@@ -2165,14 +2658,25 @@ def decide_geoprocessing(pro_version, cache_path, gp_files, python_vars,
                         "to compare the cloned environments with.")
         result = ("Could not check: the Pro release could not be read, so the "
                   "cloned environments could not be compared with it.")
-    elif stale and not active_name:
+    elif infos:
         status = "Info"
-        result = ("An environment cloned from an older release is on this "
-                  "machine, and which environment Pro uses could not be read.")
+        result = " ".join(infos)
     else:
         status = "Pass"
         result = ("Nothing found that makes Pro rebuild its geoprocessing "
                   "cache.")
+    if status == "Info" and measured and not (stale and not active_name):
+        return dict(
+            cid="PF-30", category="ArcGISPro", status=status, title=title,
+            result=result, observed=observed,
+            expected="Disk space not held by backups that are no longer "
+                     "needed.",
+            impact="An upgrade backup is not a fault. It only takes disk "
+                   "space, and the one on this computer is listed above.",
+            fix="Once the upgraded environment works in Pro, delete the "
+                ".tar.bz2 archive to free the space. Keep it until then: it "
+                "is the way back.",
+            autofixable=False)
     return dict(
         cid="PF-30", category="ArcGISPro", status=status, title=title,
         measured=measured, result=result, observed=observed,
@@ -2363,6 +2867,1318 @@ def decide_addins(folders, cache_path, cached):
         expected="Add-in folders on this computer, or reachable quickly.",
         impact="If Pro still rebuilds its geoprocessing cache at every start, "
                "an add-in is the usual cause even when its folder is local.")
+
+
+def diagnostic_monitor_advice(shortcut_off):
+    """How to open the Diagnostic Monitor.
+
+    DisableDMShortcut = 1 under HKLM turns off its keyboard shortcut, and the
+    Help tab still opens it. Naming the shortcut to a person it is switched
+    off for sends them to a key that does nothing.
+    """
+    if shortcut_off:
+        return ("Open the Diagnostic Monitor from the Help tab in Pro. An "
+                "administrator turned its keyboard shortcut off.")
+    return "Open the Diagnostic Monitor with Ctrl+Alt+M, or from the Help tab."
+
+
+def decide_logs(folder, source, cls, exists, count, total_bytes,
+                newest_age_days, shortcut_off, ignored, problems):
+    """PF-48. Diagnostic Monitor logs, and where Pro writes them.
+
+    This check cannot see a debug level left on: where Pro stores that flag is
+    UNCONFIRMED, and Esri's two pages disagree on whether it persists. It sees
+    that logs exist, how recent they are and where they sit. Pro keeps about
+    15 logs, so a total over LOG_BIG_BYTES is a guard and not an accumulation
+    problem, and the cost Esri names applies only while the monitor is open
+    and logging. Old log files do not slow Pro.
+
+    folder: the resolved log folder, or None. source: which setting chose it.
+    cls: path_class of the folder. exists: whether the folder is there.
+    newest_age_days: None with no logs. ignored: registry values that named an
+    unusable folder. problems: folders the scan could not open.
+    """
+    title = "Diagnostic Monitor logs"
+    advice = diagnostic_monitor_advice(shortcut_off)
+    if not folder:
+        return dict(
+            cid="PF-48", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: the folder for Diagnostic Monitor logs "
+                   "was not found.",
+            observed=ignored + ["No usable EventLogLocation was set and the "
+                                "Documents folder could not be found, so the "
+                                "log folder was not measured."],
+            expected="A readable log folder.",
+            fix="In Pro, open the Diagnostic Monitor and read the log path on "
+                "its Log tab. " + advice)
+    if (not exists and cls == "NETWORK") or (problems and not count):
+        return dict(
+            cid="PF-48", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Diagnostic Monitor log folder did "
+                   "not answer.",
+            observed=ignored + ["%s (%s) could not be opened, so its logs "
+                                "were not measured." % (folder, source)]
+                     + problems[:5],
+            expected="A log folder that opens.",
+            fix="Check that the share is reachable, then run prostall again.")
+    recent = newest_age_days is not None and newest_age_days < LOG_RECENT_DAYS
+    big = total_bytes > LOG_BIG_BYTES
+    where = {"NETWORK": "on a network share",
+             "ONEDRIVE": "in a OneDrive folder"}.get(cls)
+    observed = ["log folder: %s  %s  (%s)" % (folder, cls, source)] + ignored
+    if count:
+        observed.append("%d log file(s), %s, newest %d day(s) old"
+                        % (count, format_bytes(total_bytes), newest_age_days))
+    else:
+        observed.append("no ArcGISProLog-* files in it")
+    if shortcut_off:
+        observed.append("DisableDMShortcut = 1 (HKLM)")
+    status = "Pass"
+    parts = []
+    fix = []
+    impact = ""
+    if recent and where:
+        status = "Warn"
+        parts.append("Diagnostic Monitor logs were written in the last %d "
+                     "days to a folder %s." % (LOG_RECENT_DAYS, where))
+        impact = ("Esri notes a minor performance cost while the Diagnostic "
+                  "Monitor is open and logging. %s Log files left on disk do "
+                  "not slow Pro."
+                  % ("Each log write crosses the network." if cls == "NETWORK"
+                     else "OneDrive syncs every log file."))
+        fix.append("Close the Diagnostic Monitor when you are not collecting "
+                   "a trace. To keep its logs on this computer, point "
+                   "EventLogLocation under ESRI\\ArcGISPro\\Settings in the "
+                   "registry at a local folder; ask IT if it is set under "
+                   "HKLM.")
+    elif recent:
+        status = "Info"
+        parts.append("Diagnostic Monitor logs were written in the last %d "
+                     "days (the newest %d day(s) ago)."
+                     % (LOG_RECENT_DAYS, newest_age_days))
+        impact = ("Esri notes a minor performance cost while the Diagnostic "
+                  "Monitor is open and logging. Log files left on disk do "
+                  "not slow Pro.")
+        fix.append("If Pro is slow only while the Diagnostic Monitor is open, "
+                   "close it when you are not collecting a trace.")
+    if big:
+        status = "Warn" if status == "Warn" else "Info"
+        parts.append("The %d log file(s) total %s."
+                     % (count, format_bytes(total_bytes)))
+        fix.append("If no support case needs them, delete the old logs to "
+                   "free the space.")
+    if shortcut_off:
+        status = "Warn" if status == "Warn" else "Info"
+        parts.append("An administrator turned off the Diagnostic Monitor "
+                     "keyboard shortcut.")
+    if shortcut_off or fix:
+        fix.append(advice)
+    if status == "Pass":
+        parts.append("No Diagnostic Monitor logs were found in %s." % folder
+                     if not count else
+                     "%d Diagnostic Monitor log file(s) found, none written "
+                     "in the last %d days." % (count, LOG_RECENT_DAYS))
+    return dict(
+        cid="PF-48", category="ArcGISPro", status=status, title=title,
+        result=" ".join(parts), observed=observed,
+        expected="No recent Diagnostic Monitor logs, or logs on this "
+                 "computer outside OneDrive.",
+        impact=impact, fix=" ".join(fix) if status != "Pass" else "",
+        detail="Pro names its logs ArcGISProLog-<process id>~<guid> and "
+               "keeps about 15. Whether a debug level persists between "
+               "sessions is UNCONFIRMED (Esri's two pages disagree), and "
+               "where Pro stores it is unknown, so this check does not "
+               "report it.")
+
+
+def decide_startup(readable, paths, names, undocumented, notes):
+    """PF-49. Start-up paths in Pro's registry, and values Esri does not list.
+
+    paths: [(label, path, class, exists)] from HKLM only, where Esri documents
+    them. exists is None when the path still holds an unset %VARIABLE%, which
+    this tool cannot test. names: [(name, value)] shown as observed, because a
+    configuration name is not a path. undocumented: [(hive, name, value)].
+    notes: facts worth a line that are not problems.
+
+    Esri's page does not say what Pro does with the undocumented values, and
+    several look Pro-written, so they are listed as not documented and never
+    as something that changes behavior.
+    """
+    title = "Start-up paths and unlisted Pro settings"
+    if not readable:
+        return dict(
+            cid="PF-49", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: Pro's Settings registry keys returned "
+                   "nothing.",
+            observed="Both Settings keys were empty or unreadable, so the "
+                     "start-up paths and settings were not measured.",
+            expected="Readable Settings keys under HKLM and HKCU.",
+            fix="Run prostall in the editor's own Windows session.")
+    problems = []
+    observed = []
+    for label, path, cls, exists in paths:
+        tag = "" if cls == "LOCAL" else "  %s" % cls
+        if exists is False:
+            problems.append("%s %s is missing" % (label, path))
+            tag += "  <missing>"
+        elif exists is None:
+            notes = notes + ["%s %s holds a variable that is not set, so it "
+                             "was not tested." % (label, path)]
+            tag += "  <not tested>"
+        elif cls != "LOCAL":
+            problems.append("%s %s is %s" % (
+                label, path, "on a network share" if cls == "NETWORK"
+                else "in a OneDrive folder"))
+        observed.append("start-up path (%s): %s%s" % (label, path, tag))
+    observed += ["%s = %s" % (name, value) for name, value in names]
+    if not paths:
+        observed.append("no start-up paths set under HKLM")
+    observed += notes
+    shown = ["%s %s" % (hive, name) for hive, name, _v in undocumented]
+    if undocumented:
+        observed.append("%d value(s) under Pro's Settings keys are not "
+                        "listed on Esri's registry-keys page" % len(shown))
+    detail = ["%s %s = %s" % (hive, name, ("%s" % (value,))[:80])
+              for hive, name, value in undocumented]
+    detail.append("Esri's registry-keys page does not list these values. "
+                  "That does not show they are unused: Esri does not say "
+                  "whether Pro reads them, and some look written by Pro "
+                  "itself.")
+    if [1 for label, _p, _c, _e in paths if label == "ConfigurationFolder"]:
+        detail.append("Esri says Pro searches ConfigurationFolder before the "
+                      "default folder. Whether Pro reads it at every start is "
+                      "UNCONFIRMED.")
+    if problems:
+        status = "Warn"
+        result = ("Pro may read start-up paths that are missing or off this "
+                  "computer: %s. A slow or unreachable share delays start."
+                  % "; ".join(problems))
+    elif undocumented or notes:
+        status = "Info"
+        result = ""
+    else:
+        status = "Pass"
+        result = ("%d start-up path(s) set, all on this computer and present."
+                  % len(paths) if paths else
+                  "No start-up paths are set, and every value under Pro's "
+                  "Settings keys is one Esri lists or Pro writes.")
+    if undocumented:
+        extra = ("%d value(s) are not listed on Esri's registry-keys page, "
+                 "and Esri does not say Pro reads them: %s%s."
+                 % (len(shown), ", ".join(shown[:STARTUP_NAMES_SHOWN]),
+                    "" if len(shown) <= STARTUP_NAMES_SHOWN else
+                    " and %d more" % (len(shown) - STARTUP_NAMES_SHOWN)))
+        result = (result + " " + extra).strip()
+    if status == "Info" and not result:
+        result = " ".join(notes)
+    return dict(
+        cid="PF-49", category="ArcGISPro", status=status, title=title,
+        result=result, observed=observed,
+        expected="Start-up paths that are on this computer and present, and "
+                 "only settings Esri lists.",
+        impact=("Pro may read these paths when it starts, so a slow or "
+                "missing share is a slow start." if problems else ""),
+        fix=("Ask IT to point the start-up path at a folder on this "
+             "computer, or to confirm the share is reachable from here."
+             if problems else
+             "Esri does not document these values, so this check cannot say "
+             "whether they help or harm. Ask whoever set them whether they "
+             "are still needed." if undocumented
+             else ""),
+        detail=detail)
+
+
+def _setting_matches(value, wanted):
+    """Whether a stored setting equals a recommended one, ignoring case.
+
+    Numbers compare as numbers: Esri's TransitionTime is 0, and a profile may
+    hold 0.0. user.config spells booleans True and False, the admin file true
+    and false.
+    """
+    value = ("%s" % value).strip().lower()
+    if value == wanted:
+        return True
+    try:
+        return float(value) == float(wanted)
+    except ValueError:
+        return False
+
+
+def effective_setting(section, name, default, user, admin, admin_unreadable):
+    """(value, source, locked) for one setting, or (None, reason, False).
+
+    Order: a locked admin value, then user.config, then an unlocked admin
+    value (a default for new installs only), then Esri's default. An
+    unreadable admin file leaves a setting that user.config does not store
+    undecided: it may be locked there.
+    """
+    found = admin.get((section, name))
+    if found and found[1]:
+        return found[0], "admin Pro.settingsConfig, locked", True
+    if name in user:
+        return user[name], "user.config", False
+    if admin_unreadable:
+        return None, "not stored; the admin settings file is unreadable", False
+    if found:
+        return (found[0], "admin Pro.settingsConfig, unlocked default for "
+                "new installs", False)
+    return default, "Esri default, not stored", False
+
+
+def decide_perf_settings(remote, config_path, user, admin, admin_unreadable,
+                         admin_file):
+    """PF-50. Esri's recommended settings for people who work on remote data.
+
+    remote: whether a database server, a portal or a user connection file was
+    found. config_path and user: the user.config path and its settings.
+    admin: {(section, name): (text, locked)} from Pro.settingsConfig.
+
+    Esri's defaults are published, so a setting that is not stored is read at
+    its default, and four of the seven defaults are below the recommendation.
+    That is reported as "at Esri default", never as misconfigured.
+    """
+    title = "Esri-recommended settings for remote data"
+    if not remote:
+        return dict(
+            cid="PF-50", category="Display", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: no database server, portal or connection "
+                   "file was found.",
+            observed="Nothing points at remote data, so the settings were "
+                     "not read.",
+            expected="Remote-data settings are checked only when remote data "
+                     "is in use.",
+            fix="To check them, run prostall again with --sde-server or "
+                "--portal.")
+    if not config_path or not user:
+        return dict(
+            cid="PF-50", category="Display", status="Info", measured=False,
+            title=title,
+            result="Could not check: Pro's settings file (user.config) could "
+                   "not be read.",
+            observed="No readable user.config was found for this account, so "
+                     "the stored settings were not measured.",
+            expected="A readable user.config.",
+            fix="In Pro, open Project > Options to see the settings.")
+    rows = []
+    off = []
+    undecided = []
+    for section, name, default, wanted in PERF_SETTINGS:
+        value, source, locked = effective_setting(
+            section, name, default, user, admin, admin_unreadable)
+        if value is None:
+            undecided.append(name)
+            rows.append("%s: %s" % (name, source))
+        elif _setting_matches(value, wanted):
+            rows.append("%s = %s (%s)" % (name, value, source))
+        else:
+            off.append((name, source.startswith("Esri default")))
+            rows.append("%s = %s (%s), recommended %s"
+                        % (name, value, source, wanted))
+    observed = rows + ["admin settings file: %s" % (
+        admin_file or "none (AdminSettingsPath is not set)")]
+    detail = ("Esri's table is the source: "
+              "doc.esri.com/en/arcgis-pro/latest/get-started/"
+              "application-settings-for-performance.html. The shipped sample "
+              "disagrees with it on EnableServerSideProcessingByDefault and "
+              "is not used. The user.config setting names and the True/False "
+              "spelling are UNCONFIRMED against a profile that changed them.")
+    if off or undecided or admin_unreadable:
+        parts = []
+        if off:
+            parts.append("%d of Esri's %d recommended settings for remote "
+                         "data are not at the recommended value (%d of them "
+                         "at Esri's default): %s."
+                         % (len(off), len(PERF_SETTINGS),
+                            len([1 for _n, d in off if d]),
+                            ", ".join([n for n, _d in off])))
+        if admin_unreadable:
+            parts.append("The admin settings file could not be read, so a "
+                         "locked value in it is not part of this verdict.")
+        if undecided:
+            parts.append("%d could not be judged: %s."
+                         % (len(undecided), ", ".join(undecided)))
+        return dict(
+            cid="PF-50", category="Display", status="Info", title=title,
+            result=" ".join(parts), observed=observed,
+            expected="Esri's recommended values for work against enterprise "
+                     "or feature-service data.",
+            impact="Esri recommends these for remote data. They change how "
+                   "much Pro refreshes and caches while you work.",
+            fix="Change them in Pro's Options, or ask your administrator to "
+                "set them in Pro.settingsConfig. Pro overwrites a hand edit "
+                "of user.config.",
+            detail=detail)
+    return dict(
+        cid="PF-50", category="Display", status="Pass", title=title,
+        result="All %d settings Esri recommends for remote data are at the "
+               "recommended value." % len(PERF_SETTINGS),
+        observed=observed,
+        expected="Esri's recommended values for work against enterprise or "
+                 "feature-service data.",
+        detail=detail)
+
+
+# ---------------------------------------- Pro's own runtime and environment
+
+def shim_tokens(data):
+    """The settings in one AppCompatFlags value, without its marker.
+
+    A value reads "~ RUNASADMIN" or "$ IgnoreFreeLibrary<x.dll>". The lone
+    "~", "$" or "#" in front is a marker whose meaning is UNCONFIRMED, so it is
+    dropped, and every longer token stays whole.
+    """
+    return [token for token in ("%s" % (data or "")).split()
+            if len(token) > 1]
+
+
+def decide_shims(exe, readable, found):
+    """PF-38. Does Windows run ArcGISPro.exe with compatibility settings?
+
+    Run as administrator, an older-Windows mode or a reduced colour mode
+    changes how Pro starts and draws, and nobody remembers ticking the box.
+    A setting is stored per program path under three registry keys.
+
+    exe: Pro's exe path, or None when Pro's folder is not known. found:
+    [(scope, tokens)] for each key that holds a value for that exe.
+    """
+    title = "Compatibility settings on ArcGISPro.exe"
+    if not readable or not exe:
+        why = ("the registry cannot be read on this computer" if not readable
+               else "ArcGIS Pro's install folder was not found, so there is "
+                    "no program path to look up")
+        return dict(
+            cid="PF-38", category="ArcGISPro", status="Info", measured=False,
+            title=title, result="Could not check: %s." % why,
+            observed="Compatibility settings were not looked up: %s." % why,
+            expected="A readable registry and an installed Pro.",
+            fix="Run prostall as the editor, on a machine with ArcGIS Pro "
+                "installed.")
+    warn, soft, unknown = [], [], []
+    for scope, tokens in found:
+        for token in tokens:
+            up = token.upper()
+            if up in SHIM_WARN:
+                warn.append((token, scope))
+            elif up in SHIM_DPI:
+                soft.append((token, scope))
+            elif up not in SHIM_IGNORED:
+                unknown.append((token, scope))
+    observed = ["program = %s" % exe]
+    for scope, tokens in found:
+        observed.append("compatibility settings (%s): %s"
+                        % (scope, " ".join(tokens) or "<a marker only>"))
+    if not found:
+        observed.append("no compatibility setting is stored for this program "
+                        "(user, machine, 32-bit view)")
+
+    def named(pairs):
+        return ", ".join(["%s (%s)" % pair for pair in pairs])
+
+    if warn:
+        return dict(
+            cid="PF-38", category="ArcGISPro", status="Warn", title=title,
+            result="Windows starts ArcGISPro.exe with compatibility settings: "
+                   "%s. %s" % (named(warn), SHIM_LIMITS),
+            observed=observed,
+            expected="No compatibility setting on ArcGISPro.exe.",
+            impact="An older-Windows or colour mode changes how Pro draws and "
+                   "starts. Run as administrator starts Pro elevated, and an "
+                   "elevated Pro can lose the drive letters mapped in the "
+                   "normal session (UNCONFIRMED), so project paths on them "
+                   "stop working.",
+            fix="Right-click ArcGISPro.exe, choose Properties, then "
+                "Compatibility, and untick the settings (also under Change "
+                "settings for all users). A setting stored for the whole "
+                "computer needs IT.",
+            autofixable=False)
+    if soft or unknown:
+        listed = named(soft + unknown)
+        return dict(
+            cid="PF-38", category="ArcGISPro", status="Info", title=title,
+            result="ArcGISPro.exe has compatibility settings that are not "
+                   "known to slow Pro: %s. %s" % (listed, SHIM_LIMITS),
+            observed=observed,
+            expected="No compatibility setting on ArcGISPro.exe.",
+            impact="A high-DPI setting is Esri's workaround for small pop-up "
+                   "text. Other settings were not graded because their effect "
+                   "on Pro is UNCONFIRMED.",
+            fix="Leave a high-DPI setting alone if the text size is right. "
+                "Otherwise clear the setting under the Compatibility tab of "
+                "ArcGISPro.exe's Properties.")
+    return dict(
+        cid="PF-38", category="ArcGISPro", status="Pass", title=title,
+        result="No compatibility setting is stored for ArcGISPro.exe. %s"
+               % SHIM_LIMITS,
+        observed=observed,
+        expected="No compatibility setting on ArcGISPro.exe.",
+        impact="A forced compatibility mode would show up here.")
+
+
+def dotnet_version(text):
+    """"10.0.11" -> ((10, 0, 11), False), or None when there are no digits.
+
+    The second item is True for a prerelease such as "10.0.0-rc.2.25502.107".
+    Parts compare as integers, so 10.0.9 is below 10.0.11. Only ASCII digits
+    count, and the result has at least three parts.
+    """
+    match = re.match(r"\s*([0-9]+(?:\.[0-9]+)*)(.*)$", "%s" % (text or ""))
+    if not match:
+        return None
+    parts = tuple([int(n) for n in match.group(1).split(".")])
+    return parts + (0,) * (3 - len(parts)), match.group(2).startswith("-")
+
+
+def runtime_qualifies(have, need, roll_forward):
+    """Whether an installed runtime satisfies a requirement.
+
+    have and need come from dotnet_version. Without a rollForward value the
+    rule is Minor: the same major version, at or above the requested one. A
+    prerelease never satisfies a release.
+    """
+    if have[1]:
+        return False
+    mode = (roll_forward or "minor").lower()
+    if mode == "disable":
+        return have[0] == need[0]
+    if mode in ("patch", "latestpatch"):
+        return have[0][:2] == need[0][:2] and have[0] >= need[0]
+    if mode in ("major", "latestmajor"):
+        return have[0] >= need[0]
+    return have[0][0] == need[0][0] and have[0] >= need[0]
+
+
+def parse_runtimeconfig(text):
+    """(frameworks, rollForward, problem) from ArcGISPro.runtimeconfig.json.
+
+    frameworks is [(name, version)]. problem is a sentence, or None.
+    """
+    lead = "ArcGISPro.runtimeconfig.json"
+    try:
+        data = json.loads((text or "").lstrip("\ufeff"))
+    except ValueError:
+        return [], None, lead + " is not valid JSON"
+    options = data.get("runtimeOptions") if isinstance(data, dict) else None
+    listed = options.get("frameworks") if isinstance(options, dict) else None
+    frameworks = []
+    for item in listed if isinstance(listed, list) else []:
+        name = item.get("name") if isinstance(item, dict) else None
+        version = item.get("version") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not dotnet_version(version):
+            return [], None, (lead + " has a framework entry with no name "
+                                     "or version")
+        frameworks.append((name, version))
+    if not frameworks:
+        return [], None, lead + " lists no frameworks"
+    roll = options.get("rollForward")
+    return frameworks, roll if isinstance(roll, str) else None, None
+
+
+def webview_version(pv):
+    """The WebView2 version as a tuple, or None for empty or 0.0.0.0."""
+    found = dotnet_version(pv)
+    if not found or not any(found[0]):
+        return None
+    return found[0]
+
+
+def _runtime_failure(name, need, versions, roll_forward):
+    """Why no installed version of one framework satisfies Pro, or None."""
+    parsed = [(v, dotnet_version(v)) for v in versions]
+    parsed = [(v, p) for v, p in parsed if p]
+    if any(runtime_qualifies(p, need, roll_forward) for _v, p in parsed):
+        return None
+    required = ".".join([str(n) for n in need[0]])
+    prerelease = [v for v, p in parsed if p[1] and p[0] >= need[0]
+                  and p[0][0] == need[0][0]]
+    higher = [v for v, p in parsed if not p[1] and p[0][0] > need[0][0]]
+    if prerelease:
+        why = ("only a prerelease is installed (%s)"
+               % ", ".join(prerelease))
+    elif higher:
+        why = ("only a newer major version is installed (%s), and %d.x does "
+               "not satisfy %d.x"
+               % (", ".join(higher), dotnet_version(higher[0])[0][0],
+                  need[0][0]))
+    elif versions:
+        why = "only older versions are installed (%s)" % ", ".join(versions)
+    else:
+        why = "no version is installed"
+    return "%s %s or later: %s" % (name, required, why)
+
+
+def decide_runtimes(problem, frameworks, roll_forward, installed, roots,
+                    webview, pro_release, per_machine):
+    """PF-39. The .NET Desktop Runtime and WebView2 this Pro release needs.
+
+    Pro names the runtimes it was built for in its runtimeconfig, and a newer
+    major version never stands in for them: Esri says .NET 11 does not satisfy
+    10. Pro 3.8 and later also needs WebView2 132 or later, and a per-machine
+    Pro needs a per-machine WebView2.
+
+    problem: a sentence saying why the runtimeconfig gave no frameworks, or
+    None. frameworks:
+    [(name, version)]. installed: {name: [version folder names]}. roots: the
+    .NET folders searched. webview: [(scope, pv)] for each key that holds one.
+    pro_release: (3, 8) or None. per_machine: True when Pro's InstallDir is in
+    HKLM, else None.
+    """
+    title = ".NET Desktop Runtime and WebView2"
+    if not problem and not roots:
+        problem = "no .NET install folder could be located"
+    valid = [(scope, webview_version(pv)) for scope, pv in webview]
+    valid = [(scope, version) for scope, version in valid if version]
+    shown = ["WebView2 %s = %s" % (scope, pv) for scope, pv in webview]
+    wv_warn, wv_info = [], []
+    if pro_release and pro_release >= WEBVIEW2_MIN_PRO:
+        if not valid:
+            wv_warn.append("WebView2 is not registered. A Fixed Version "
+                           "runtime has no registry key and would not show "
+                           "here")
+        elif max([v for _s, v in valid])[0] < WEBVIEW2_MIN_MAJOR:
+            wv_warn.append("WebView2 %s is older than %d"
+                           % (".".join([str(n) for n in max(
+                               [v for _s, v in valid])]), WEBVIEW2_MIN_MAJOR))
+    elif not valid:
+        wv_info.append("no WebView2 runtime is registered. Pro 3.8 and later "
+                       "needs %d or later, and a Fixed Version runtime has no "
+                       "registry key" % WEBVIEW2_MIN_MAJOR)
+    if per_machine and valid and not [s for s, _v in valid
+                                      if s.startswith("machine")]:
+        wv_warn.append("Pro is installed for all users, but WebView2 is "
+                       "installed for this user only. A per-machine Pro needs "
+                       "a per-machine WebView2")
+    if not shown:
+        shown = ["WebView2: no runtime registered"]
+
+    fails, observed = [], []
+    if problem:
+        observed.append(problem)
+    else:
+        mode = roll_forward or "Minor (the default)"
+        if roll_forward and roll_forward.lower() not in DOTNET_ROLL_FORWARD:
+            mode = ("%s, which is not a known value, so Minor was used"
+                    % roll_forward)
+        observed.append("roll-forward rule = %s" % mode)
+        observed.append(".NET folders searched: %s" % ", ".join(roots))
+        for name, version in frameworks:
+            have = sorted(installed.get(name, []))
+            observed.append("%s needs %s  installed: %s"
+                            % (name, version, ", ".join(have) or "<none>"))
+            fail = _runtime_failure(name, dotnet_version(version), have,
+                                    roll_forward)
+            if fail:
+                fails.append(fail)
+    observed.extend(shown)
+
+    expected = ("Every runtime named in Pro's runtimeconfig installed at the "
+                "same major version, and WebView2 %d or later." %
+                WEBVIEW2_MIN_MAJOR)
+    if fails:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Fail", title=title,
+            result="Pro needs a .NET runtime this computer does not have: "
+                   "%s. Searched: %s." % ("; ".join(fails), ", ".join(roots)),
+            observed=observed, expected=expected,
+            impact="Pro will not start without the runtime it was built for.",
+            fix="Install the .NET Desktop Runtime (x64) at the version named "
+                "above from Microsoft, or ask IT to deploy it. If Pro starts "
+                "anyway, its runtime is in a folder this check did not "
+                "search.")
+    if wv_warn:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Warn", title=title,
+            result="WebView2 does not meet what Pro needs: %s."
+                   % "; ".join(wv_warn),
+            observed=observed, expected=expected,
+            impact="Pro draws its panes and help with WebView2, so a missing "
+                   "or old runtime shows as blank or broken panes.",
+            fix="Install the WebView2 Evergreen runtime for all users. The "
+                "Evergreen standalone installer works on Server Core, where "
+                "the bootstrapper may not.")
+    if problem:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check the .NET runtimes: %s." % problem,
+            observed=observed, expected=expected,
+            fix="Run prostall as the editor, on a machine with ArcGIS Pro "
+                "installed.")
+    if wv_info:
+        return dict(
+            cid="PF-39", category="ArcGISPro", status="Info", title=title,
+            result="The .NET runtimes are installed, but %s." % wv_info[0],
+            observed=observed, expected=expected,
+            impact="Without WebView2 Pro's panes would not draw.",
+            fix="If Pro's panes draw, a Fixed Version runtime is in use and "
+                "nothing needs doing. Otherwise install the WebView2 "
+                "Evergreen runtime for all users.")
+    return dict(
+        cid="PF-39", category="ArcGISPro", status="Pass", title=title,
+        result="Every .NET runtime Pro names is installed (%s)."
+               % "; ".join(["%s %s" % (n, ", ".join(sorted(installed.get(n, []))))
+                            for n, _v in frameworks]),
+        observed=observed, expected=expected,
+        impact="A missing runtime would stop Pro from starting.")
+
+
+def path_key(path):
+    """A Windows path in the one spelling used to compare two of them."""
+    return ntpath.normcase(ntpath.normpath(path)).rstrip("\\")
+
+
+def inside_any(path, roots):
+    key = path_key(path)
+    return any(key == root or key.startswith(root + "\\") for root in roots)
+
+
+def decide_envvars(readable, found, roots, missing):
+    """PF-47. GIS and certificate variables that reach every process Pro runs.
+
+    A machine-wide PROJ_LIB left by a database installer makes pyproj, rasterio
+    and GDAL tools run with Pro's or a cloned Python read another install's
+    data. Its effect on Pro's own GDAL is UNCONFIRMED.
+
+    found: [(scope, name, value)] with the value expanded. roots: the folders
+    a GIS variable may point into. missing: path_key of each entry that is
+    not a folder on this computer.
+    """
+    title = "GIS and certificate environment variables"
+    if not readable:
+        return dict(
+            cid="PF-47", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: the registry holds no environment "
+                   "variables to look at.",
+            observed="Neither environment key answered, so no variable was "
+                     "looked up.",
+            expected="A readable registry.",
+            fix="Run prostall as the editor, on Windows.")
+    key_roots = [path_key(r) for r in roots]
+    bad, ca, conda = [], [], []
+    observed = []
+    for scope, name, value in found:
+        observed.append("%s = %s  (%s variable)" % (name, value, scope))
+        if name in GIS_ENV_VARIABLES:
+            entries = [e.strip() for e in value.split(";") if e.strip()]
+            outside = [e for e in entries if not inside_any(e, key_roots)]
+            gone = [e for e in entries if path_key(e) in missing]
+            if outside or gone:
+                bad.append("%s (%s) = %s%s%s" % (
+                    name, scope, value,
+                    "  outside Pro's folders" if outside else "",
+                    "  folder missing" if gone else ""))
+        elif name in CA_ENV_VARIABLES:
+            ca.append("%s (%s)" % (name, scope))
+        else:
+            conda.append("%s (%s)" % (name, scope))
+    if not found:
+        observed.append("none of %s is set"
+                        % ", ".join(GIS_ENV_VARIABLES + CA_ENV_VARIABLES
+                                    + CONDA_ENV_VARIABLES))
+    observed.append("allowed folders: %s" % "; ".join(roots))
+    expected = ("No PROJ or GDAL variable pointing outside Pro, and no "
+                "certificate or conda variable set for every program.")
+    if bad:
+        return dict(
+            cid="PF-47", category="ArcGISPro", status="Warn", title=title,
+            result="A variable points GIS libraries away from Pro: %s. This "
+                   "can break pyproj, rasterio and GDAL tools run with Pro's "
+                   "or a cloned Python." % "; ".join(bad),
+            observed=observed, expected=expected,
+            impact="Tools that read projection or GDAL data can fail with "
+                   "errors such as \"proj.db ... comes from another PROJ "
+                   "installation\", or draw in the wrong place.",
+            fix="Remove the variable under Settings > System > About > "
+                "Advanced system settings > Environment Variables, or set it "
+                "to a folder under Pro. A machine-wide one needs IT. Sign out "
+                "and back in afterwards.")
+    if ca or conda:
+        said = []
+        if ca:
+            said.append("%s can change which certificates Python and curl "
+                        "trust" % ", ".join(ca))
+        if conda:
+            said.append("%s is set for every program, and what it does to "
+                        "Pro's Python is UNCONFIRMED" % ", ".join(conda))
+        return dict(
+            cid="PF-47", category="ArcGISPro", status="Info", title=title,
+            result="No GIS variable points away from Pro. %s."
+                   % "; ".join(said),
+            observed=observed, expected=expected,
+            impact="A certificate bundle that lacks your organisation's root "
+                   "makes Python tools fail TLS checks against the portal.",
+            fix="Leave them if they were set on purpose. If Python tools "
+                "fail certificate checks, remove the variable and sign out "
+                "and back in.")
+    return dict(
+        cid="PF-47", category="ArcGISPro", status="Pass", title=title,
+        result="No PROJ, GDAL, certificate or conda variable is set for "
+               "every program, or each points into Pro's own folders.",
+        observed=observed, expected=expected,
+        impact="A foreign PROJ_LIB or GDAL_DATA breaks GIS libraries that "
+               "Pro's Python loads.")
+
+
+GPU_VENDORS = {"10de": "NVIDIA", "1002": "AMD", "8086": "Intel"}
+
+
+def adapter_record(desc, provider, version, date, device_id, vram, capped):
+    """One display adapter, classified from its ids and not from its name.
+
+    A name can be localized or supplied by the driver. The device id and the
+    provider are not. Real means a PCI or ACPI device: that excludes
+    root-enumerated virtual and indirect display drivers, software devices and
+    Hyper-V Video (a vmbus device). A Microsoft driver on a generic display
+    class id (basicdisplay, basicrender, pci\\cc_03..) is the fallback driver,
+    not a card. UNCONFIRMED: the exact basic-driver ids on every Windows
+    build, so a fallback driver on an unusual id can still count as real.
+
+    integrated is a heuristic, UNCONFIRMED for AMD: an Intel part is
+    integrated unless it is named like a discrete Arc model, and an AMD part is
+    integrated when its name ends in "Graphics".
+    """
+    low = (device_id or "").lower()
+    maker = (provider or "").lower()
+    found = re.search(r"ven_([0-9a-f]{4})", low)
+    vendor = GPU_VENDORS.get(found.group(1)) if found else None
+    name = (desc or "").lower().strip()
+    if not low.startswith(("pci\\", "acpi\\")):
+        real, reason = False, "a virtual or software device"
+    elif "microsoft" in maker and ("basicdisplay" in low or "basicrender" in low
+                                   or "\\cc_03" in low):
+        real, reason = False, "Microsoft basic display driver"
+    elif any([m in name for m in SOFTWARE_ADAPTER_MARKERS]):
+        # VMware SVGA is a PCI device, and a hypervisor card is no GPU
+        real, reason = False, "a software or emulated adapter, by its name"
+    else:
+        real, reason = True, ""
+    integrated = ((vendor == "Intel"
+                   and not re.search(r"\barc\b\D*\b[ab]\d{2,3}", name))
+                  or (vendor == "AMD" and name.endswith("graphics")))
+    return {"desc": desc, "provider": provider, "version": version,
+            "date": date, "id": device_id, "vram": vram, "capped": capped,
+            "real": real, "reason": reason, "vendor": vendor,
+            "integrated": integrated and real}
+
+
+def parse_driver_date(text):
+    """(year, month, day) from the registry's M-D-YYYY, or None.
+
+    The format is confirmed on an English workstation only. Anything that is
+    not three integers forming a real date gives no date, and so no verdict.
+    """
+    try:
+        month, day, year = [int(part) for part in ("%s" % text).split("-")]
+    except ValueError:
+        return None
+    if 1 <= month <= 12 and 1 <= day <= 31 and 1990 <= year <= 2200:
+        return year, month, day
+    return None
+
+
+def _adapter_line(adapter):
+    if not adapter["real"]:
+        return "%s: not a real adapter (%s)%s" % (
+            adapter["desc"], adapter["reason"],
+            ", " + adapter["provider"] if adapter["provider"] else "")
+    date = parse_driver_date(adapter["date"])
+    if adapter["vram"] and adapter["capped"]:
+        memory = ("video memory reads %.1f GB, a 32-bit value capped at 4 GB"
+                  % (adapter["vram"] / GIB))
+    elif adapter["vram"]:
+        memory = "%.1f GB video memory" % (adapter["vram"] / GIB)
+    else:
+        memory = "video memory not reported"
+    return "%s: real adapter, %s, driver %s dated %s, %s" % (
+        adapter["desc"], adapter["provider"] or "unknown maker",
+        adapter["version"] or "unknown",
+        "%04d-%02d-%02d" % date if date else "an unrecognised date", memory)
+
+
+def decide_graphics(adapters, modes, client_console, now):
+    """PF-59. Graphics adapter, video memory and driver.
+
+    adapters: adapter_record dicts, or None when the display class key could
+    not be read. modes: [(width, height, adapter name)] for the outputs on
+    the desktop, or None. client_console: True only when the session is a
+    local console on a client edition of Windows. now: epoch seconds.
+
+    Win32_VideoController.AdapterRAM and HardwareInformation.MemorySize are
+    32-bit and saturate near 4 GB, so a 12 GB card reads as 4 GB. Video memory
+    is judged only from the 64-bit qwMemorySize.
+    """
+    title = "Graphics adapter, video memory and driver"
+    if adapters is None:
+        return dict(
+            cid="PF-59", category="Hardware", status="Info", measured=False,
+            title=title,
+            result="Could not check: the graphics adapters could not be read.",
+            observed="The display adapter list in the registry could not be "
+                     "read, so no graphics verdict is given.",
+            expected="At least one real graphics card.",
+            fix="Look under Settings > System > Display > Advanced display.")
+    real = [a for a in adapters if a["real"]]
+    fake_names = set([a["desc"].lower() for a in adapters if not a["real"]])
+    real_names = set([a["desc"].lower() for a in real])
+    shown = [(w, h) for w, h, name in (modes or [])
+             if name.lower() not in fake_names or name.lower() in real_names]
+    pixels = sum([w * h for w, h in shown]) if shown else None
+    observed = [_adapter_line(a) for a in adapters]
+    if shown:
+        observed.append("displays on real adapters: %s"
+                        % ", ".join(["%dx%d" % size for size in shown]))
+    if not real:
+        warn = bool(client_console)
+        return dict(
+            cid="PF-59", category="Hardware", title=title,
+            status="Warn" if warn else "Info",
+            result="No real graphics adapter was found, so Pro uses an "
+                   "emulated GPU." if warn else
+                   "No real graphics adapter was found. On a server or a "
+                   "remote session that can be normal.",
+            observed=observed,
+            expected="A real graphics card with 8 GB or more of video memory.",
+            impact="Without a GPU, Pro draws on the CPU. Maps and scenes draw "
+                   "slowly, and 3D may not draw at all. WARP is the usual "
+                   "name for this fallback (UNCONFIRMED on Esri's page).",
+            fix="Install the graphics driver from the card maker, not the "
+                "Microsoft Basic Display Adapter. On a remote or virtual "
+                "desktop, ask IT for a GPU-backed session.")
+    findings = []
+    discrete = [a for a in real if not a["integrated"]]
+    if not discrete:
+        findings.append((
+            "Info", "Only an integrated graphics adapter was found (%s)."
+            % ", ".join([a["desc"] for a in real]),
+            "Esri recommends a discrete graphics card."))
+    exact = [a["vram"] for a in discrete if a["vram"] and not a["capped"]]
+    capped = [a for a in discrete if a["vram"] and a["capped"]]
+    notes = ""
+    if exact and max(exact) / GIB < GPU_VRAM_MIN_GB:
+        gb = max(exact) / GIB
+        big = pixels is not None and pixels >= GPU_4K_PIXELS
+        findings.append((
+            "Warn" if big else "Info",
+            "The largest graphics card has %.1f GB of video memory; Esri "
+            "recommends 8 GB or more%s." % (
+                gb, ", and more for 4K, which is what these displays total"
+                if big else ""),
+            "Use a card with 8 GB or more of video memory."))
+    elif not exact and capped:
+        notes = (" Video memory is only available as a value capped at 4 GB, "
+                 "so it was not judged.")
+    clock = time.gmtime(now)
+    now_months = clock.tm_year * 12 + clock.tm_mon
+    stale = []
+    for a in real:
+        date = parse_driver_date(a["date"])
+        if date and now_months - (date[0] * 12 + date[1]) > GPU_DRIVER_MAX_MONTHS:
+            stale.append(a["desc"])
+    if stale:
+        findings.append((
+            "Info", "The driver for %s is more than %d months old."
+            % (", ".join(stale), GPU_DRIVER_MAX_MONTHS),
+            "Install the current driver from the card maker's website."))
+    windows_update = [a["desc"] for a in real if a["vendor"]
+                      and "microsoft" in (a["provider"] or "").lower()]
+    if windows_update:
+        findings.append((
+            "Info", "%s uses a driver supplied by Microsoft, usually an older "
+            "one than the maker's." % ", ".join(windows_update),
+            "Install the driver from the card maker's website. Esri warns "
+            "that Windows Update recommends a much older driver."))
+    if not findings:
+        return dict(
+            cid="PF-59", category="Hardware", status="Pass", title=title,
+            result="Pro has a real graphics card: %s%s.%s" % (
+                ", ".join([a["desc"] for a in real]),
+                " with %.1f GB of video memory" % (max(exact) / GIB)
+                if exact else "", notes),
+            observed=observed,
+            expected="A real graphics card with 8 GB or more of video memory.")
+    status = "Warn" if [f for f in findings if f[0] == "Warn"] else "Info"
+    return dict(
+        cid="PF-59", category="Hardware", status=status, title=title,
+        result=" ".join([f[1] for f in findings]) + notes,
+        observed=observed,
+        expected="A real, discrete graphics card with 8 GB or more of video "
+                 "memory and the maker's current driver.",
+        impact="A weak card or an old driver makes maps and scenes draw "
+               "slowly, and an unstable driver can freeze Pro. It does not "
+               "affect saved data.",
+        fix=" ".join([f[2] for f in findings]))
+
+
+def session_protocol(name):
+    """The remote protocol named by SESSIONNAME, which carries no more."""
+    low = (name or "").lower()
+    if low.startswith("rdp-"):
+        return "RDP"
+    if low.startswith("ica-"):
+        return "Citrix"
+    return "remote"
+
+
+def decide_remote_session(session, counts, real_gpus):
+    """PF-34. Remote, virtual and multi-session hosts.
+
+    session: {"remote", "shadowed", "name", "install", "edition"}. remote and
+    shadowed are GetSystemMetrics values, None when they could not be asked.
+    counts: (active, disconnected) sessions other than session 0, or None.
+    real_gpus: the PF-59 real adapter count, None when PF-59 did not measure.
+
+    SM_REMOTESESSION is 0 for a console and also when the call fails, so only a
+    failed load is unreadable. PCoIP and Blast may leave it at 0 (UNCONFIRMED).
+    """
+    title = "Remote, virtual and multi-session hosts"
+    if session["remote"] is None:
+        return dict(
+            cid="PF-34", category="System", status="Info", measured=False,
+            title=title,
+            result="Could not check: the session type could not be read.",
+            observed="GetSystemMetrics could not be called, so it is unknown "
+                     "whether this is a remote session.",
+            expected="A local console session on one user's computer.",
+            fix="Run prostall in the editor's own session.")
+    remote = session["remote"] != 0
+    install = (session["install"] or "").lower()
+    edition = (session["edition"] or "").lower()
+    server = install.startswith("server") or edition == "serverrdsh"
+    kind = session_protocol(session["name"])
+    observed = ["session metric: %s (%s)" % (
+        session["remote"], "remote session" if remote else "console"),
+        "session name: %s" % (session["name"] or "<not set>"),
+        "Windows: installation type %s, edition %s"
+        % (session["install"] or "<absent>", session["edition"] or "<absent>")]
+    if session["shadowed"]:
+        observed.append("session is being shadowed (remote control)")
+    if counts is None:
+        observed.append("sessions: not counted")
+    else:
+        observed.append("sessions: %d active, %d disconnected"
+                        % (counts[0], counts[1]))
+    observed.append("real graphics adapters: %s" % (
+        "not assessed" if real_gpus is None else real_gpus))
+    findings = []
+    if server and counts is not None and counts[0] > 1:
+        findings.append((
+            "Warn", "This Windows Server may be multi-session: %d sessions "
+            "are active. Esri does not support several concurrent Pro "
+            "sessions on one server. Server allows two administrator RDP "
+            "sessions, so check who is signed in." % counts[0],
+            "Ask IT how many people run Pro on this host."))
+    if remote and real_gpus is None:
+        findings.append((
+            "Info", "This is a %s session. The GPU was not assessed." % kind,
+            ""))
+    elif remote and real_gpus == 0:
+        findings.append((
+            "Warn", "This is a %s session with no real graphics adapter. "
+            "Esri recommends GPU acceleration for virtual desktops." % kind,
+            "Ask IT for a GPU-backed virtual desktop."))
+    elif remote:
+        findings.append((
+            "Info", "This is a %s session with a real graphics adapter."
+            % kind, ""))
+    if not findings and server and counts is None:
+        return dict(
+            cid="PF-34", category="System", status="Info", measured=False,
+            title=title,
+            result="Could not check: the sessions on this server were not "
+                   "counted.",
+            observed=observed,
+            expected="One Pro session per Windows Server.",
+            fix="Run prostall in the editor's own session.")
+    expected = ("A local console session, or one Pro session per host with "
+                "a GPU.")
+    if not findings:
+        return dict(
+            cid="PF-34", category="System", status="Pass", title=title,
+            result="This is a local console session.", observed=observed,
+            expected=expected)
+    status = ("Warn" if [f for f in findings if f[0] == "Warn"] else "Info")
+    return dict(
+        cid="PF-34", category="System", status=status, title=title,
+        result=" ".join([f[1] for f in findings]), observed=observed,
+        expected=expected,
+        impact="Without a GPU, a remote desktop draws maps on the CPU, and "
+               "several Pro sessions on one server compete for it.",
+        fix=" ".join([f[2] for f in findings if f[2]]))
+def _lic_get(values, name):
+    """One Licensing value as text, or None when it is absent. Names are not
+    case-sensitive in the registry, so they are not here either."""
+    for key, data in values.items():
+        if key.upper() == name.upper():
+            return "" if data is None else "%s" % data
+    return None
+
+
+def _lic_set(values, name):
+    """The value as stripped text, "" when absent, blank or "@Not_Set"."""
+    text = (_lic_get(values, name) or "").strip()
+    return "" if text.lower() == "@not_set" else text
+
+
+def decide_licensing(pro_version, machine, user):
+    """PF-36. How Pro is licensed, and whether that is still valid.
+
+    Esri deprecated Concurrent Use on 2025-07-01 and says it is not valid from
+    Pro 3.7 on, so a Concurrent Use or Float setting left over from an older
+    release makes a current Pro fail or stall at sign-in. A blank
+    AUTHORIZATION_TYPE is read as Named User; Esri's text does not say so
+    (UNCONFIRMED). Values nobody documents are shown and never graded.
+
+    machine, user: {name: data} of the Licensing key in each hive, empty when
+    the key is missing. Nothing here probes a license server.
+    """
+    title = "Licensing mode"
+    if not machine and not user:
+        return dict(
+            cid="PF-36", category="ArcGISPro", status="Info", measured=False,
+            title=title,
+            result="Could not check: neither Licensing key exists.",
+            observed="Neither the machine nor the user Licensing key was found, "
+                     "so no licensing value was read.",
+            expected="A readable Licensing key.",
+            fix="Run prostall on the workstation where Pro is installed, in "
+                "the editor's own session.")
+    hives = (("machine", machine), ("user", user))
+    release = major_minor(pro_version)
+    modern = (release is not None
+              and tuple([int(n) for n in release.split(".")])
+              >= CONCURRENT_USE_ENDS)
+    modes = [(s, _lic_set(v, "AUTHORIZATION_TYPE")) for s, v in hives]
+    seats = [(s, _lic_set(v, "SEAT_PREFERENCE")) for s, v in hives]
+    concurrent = (["%s AUTHORIZATION_TYPE %s" % (s, t) for s, t in modes
+                   if t.upper() == "CONCURRENT_USE"]
+                  + ["%s SEAT_PREFERENCE %s" % (s, t) for s, t in seats
+                     if t.upper() == "FLOAT"])
+    server = (_lic_set(user, "LICENSE_SERVER")
+              or _lic_set(machine, "LICENSE_SERVER"))
+    offline = (_lic_set(user, "ARCPROWORKOFFLINE")
+               or _lic_set(machine, "ARCPROWORKOFFLINE")).upper() == "TRUE"
+    single = [s for s, v in hives if _lic_set(v, "SingleUse_Installed")]
+    fixed = [s for s, t in seats if t.upper() == "FIXED"]
+    blank_mode = all([not t for _s, t in modes])
+    odd = ([t for _s, t in modes
+            if t and t.upper() not in ("NAMED_USER", "SINGLE_USE",
+                                       "CONCURRENT_USE")]
+           + [t for _s, t in seats
+              if t and t.upper() not in ("FIXED", "FLOAT")])
+
+    observed = ["ArcGIS Pro release: %s" % (pro_version or "<unknown>")]
+    for name in LICENSING_VALUES:
+        cells = []
+        for scope, values in hives:
+            raw = _lic_get(values, name)
+            shown = ("<absent>" if raw is None else "<blank>" if not raw.strip()
+                     else raw.strip()[:60])
+            cells.append("%s=%s" % (scope, shown))
+        observed.append("%s  %s" % (name, "  ".join(cells)))
+    detail = ("Value names: Esri knowledge base article 000026114, "
+              "support.esri.com/en-us/knowledge-base/"
+              "how-to-lock-licensing-options-in-arcgis-pro-000026114. Esri "
+              "does not say whether the user or the machine value wins "
+              "(UNCONFIRMED), so both are shown. ARCPRO_AUTH_TYPE and SOFTWARE_TYPE "
+              "can hold values Esri does not list, and the last three values "
+              "are not documented at all, so they are shown as found and "
+              "never judged.")
+    expected = ("Named User, or a Single Use license, with no Concurrent Use "
+                "setting left over.")
+
+    if concurrent and modern:
+        return dict(
+            cid="PF-36", category="ArcGISPro", status="Warn", title=title,
+            result="Concurrent Use is still set (%s), and Esri says Concurrent "
+                   "Use licenses are not valid for Pro %s." % (
+                       ", ".join(concurrent), release),
+            observed=observed, detail=detail, expected=expected,
+            impact="Pro can stall at sign-in, or open unlicensed, so the "
+                   "project opens slowly or not at all.",
+            fix="Sign in to Pro with a Named User license (Project > "
+                "Licensing). Ask the ArcGIS administrator to remove the "
+                "AUTHORIZATION_TYPE and SEAT_PREFERENCE settings if a "
+                "deployment script sets them.")
+    notes = []
+    if concurrent and release is None:
+        notes.append("Concurrent Use is set (%s), and the Pro release is "
+                     "unknown, so it cannot be judged" % ", ".join(concurrent))
+    elif concurrent:
+        named = ("with license server %s (not contacted)" % server if server
+                 else "with no license server named")
+        notes.append("Concurrent Use is set (%s) and is valid before Pro "
+                     "%d.%d, %s" % (", ".join(concurrent),
+                                    CONCURRENT_USE_ENDS[0],
+                                    CONCURRENT_USE_ENDS[1], named))
+    if offline:
+        notes.append("the license is checked out to this machine for a set "
+                     "time and works only here until then")
+    leftovers = (["%s SingleUse_Installed" % s for s in single]
+                 + ["%s SEAT_PREFERENCE Fixed" % s for s in fixed])
+    if blank_mode and leftovers and not concurrent:
+        notes.append("Single Use values are set (%s) but AUTHORIZATION_TYPE is "
+                     "blank, so the mode is not stated. A blank is read as "
+                     "Named User, which Esri's text does not confirm"
+                     % ", ".join(leftovers))
+    if odd:
+        notes.append("a licensing mode value is not one prostall knows (%s)"
+                     % ", ".join(odd))
+    if notes:
+        return dict(
+            cid="PF-36", category="ArcGISPro", status="Info", title=title,
+            result="Licensing needs a look: %s." % "; ".join(notes),
+            observed=observed, detail=detail, expected=expected,
+            impact="A licensing setting that disagrees with the sign-in Pro "
+                   "uses is a possible cause of a slow or failed start.",
+            fix="Confirm the license type in Pro: Project > Licensing. Ask the "
+                "ArcGIS administrator if the values above are not what the "
+                "license should be.")
+    mode = ("Single Use" if "SINGLE_USE" in [t.upper() for _s, t in modes]
+            else "Named User")
+    return dict(
+        cid="PF-36", category="ArcGISPro", status="Pass", title=title,
+        result="The license reads as %s, and no Concurrent Use setting is "
+               "present." % mode,
+        observed=observed, detail=detail, expected=expected)
+
+
+def _service_text(start, state):
+    names = {2: "automatic", 3: "manual", 4: "disabled"}
+    return "start setting %s, state %s" % (
+        "unknown" if start is None else names.get(start, start),
+        {SERVICE_RUNNING: "running", SERVICE_STOPPED: "stopped",
+         None: "unknown"}.get(state, "changing"))
+
+
+def clock_skew(date_text, now):
+    """Seconds this clock is ahead of an HTTP Date header, or None.
+
+    The header is trusted only when it parses as a UTC time. Windows without a
+    zone, or in another zone, cannot be compared with the epoch, and a guess
+    would put a false Warn on a machine that is right.
+    """
+    if not date_text:
+        return None
+    try:
+        when = email.utils.parsedate_to_datetime(date_text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None or when.utcoffset().total_seconds() != 0:
+        return None
+    return now - when.timestamp()
+
+
+def decide_clock(start, ntype, server, state, domain, policy, portal, skew):
+    """PF-41. Whether this computer keeps its clock in step.
+
+    A Windows-authenticated database login uses Kerberos, which rejects a
+    clock more than five minutes from the domain controller's by default.
+    Everything here is read from the registry and the service manager, which
+    do not change with the Windows display language; no w32tm text is parsed.
+
+    start: the Windows Time service's Start value (2 automatic, 3 manual, 4
+    disabled). ntype, server: the sync Type and NtpServer, from a policy when
+    one is set. state: the service's dwCurrentState. domain: the primary DNS
+    suffix, whose absence is how a workgroup computer is told apart
+    (UNCONFIRMED: a suffix set by hand fools it). portal, skew: the host
+    named with --portal and how far this clock is ahead of its Date header.
+    """
+    title = "Clock synchronization"
+    try:
+        start = None if start is None else int(start)
+    except (TypeError, ValueError):
+        start = None
+    kind = ("%s" % (ntype or "")).strip().upper()
+    if start is None and not kind and state is None:
+        return dict(
+            cid="PF-41", category="System", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Windows Time settings and service "
+                   "were not readable.",
+            observed="Neither the Windows Time registry settings nor the "
+                     "service state returned a value.",
+            expected="Readable Windows Time settings.",
+            fix="Run prostall on the Windows workstation itself.")
+    stopped = state == SERVICE_STOPPED
+    problems = []
+    if start == 4:
+        problems.append("the Windows Time service is disabled")
+    if kind == "NOSYNC":
+        problems.append("Windows Time is set never to synchronize (Type "
+                        "NoSync)")
+    if start == 2 and stopped:
+        problems.append("Windows Time is set to automatic but not running")
+    off_by = skew is not None and round(abs(skew)) > CLOCK_SKEW_WARN_S
+    if off_by:
+        problems.append("the clock differs from the portal server by %d s; "
+                        "Windows-authenticated database logins may fail if it "
+                        "also differs from the domain controller"
+                        % round(abs(skew)))
+    notes = []
+    if start == 3 and stopped:
+        notes.append("Windows Time is stopped and starts on demand")
+    elif start is None and stopped:
+        notes.append("Windows Time is stopped and its start setting is "
+                     "unknown")
+    if kind == "NT5DS" and not (domain or "").strip():
+        notes.append("the sync Type is NT5DS (time from a domain controller) "
+                     "but this computer does not look domain-joined")
+    elif kind not in ("NTP", "NT5DS", "NOSYNC"):
+        notes.append("the sync Type is %s, which prostall does not judge"
+                     % (kind or "not set"))
+    if start is None and state is None:
+        notes.append("the service state is unknown")
+
+    observed = ["Windows Time service: %s" % _service_text(start, state),
+                "Sync type: %s%s" % ((ntype or "<not set>"),
+                                     "  (set by policy)" if policy else ""),
+                "Time server: %s" % (server or "<not set>"),
+                "Primary DNS suffix: %s" % ((domain or "").strip()
+                                            or "<none>")]
+    if not portal:
+        observed.append("Portal clock: compared only when --portal names a "
+                        "host")
+    elif skew is None:
+        observed.append("Portal clock (%s): no usable Date header, so no "
+                        "difference is shown" % portal)
+    else:
+        observed.append("Portal clock (%s): this clock is %+d s from the "
+                        "server's (approximate: caching and the request's "
+                        "travel time add to it)" % (portal, round(skew)))
+    expected = ("Windows Time running and set to sync, and a clock within %d "
+                "s of the portal server's." % CLOCK_SKEW_WARN_S)
+    if problems:
+        return dict(
+            cid="PF-41", category="System", status="Warn", title=title,
+            result="The clock may drift: %s." % "; ".join(problems),
+            observed=observed, expected=expected,
+            impact="Kerberos rejects a clock more than 5 minutes from the "
+                   "domain controller's by default, so a database login can "
+                   "fail and layers from that database do not load.",
+            fix="Set the Windows Time service to Automatic and start it "
+                "(Services > Windows Time). If the clock still differs, sync "
+                "it in Settings > Time & language > Date & time, and ask IT "
+                "if a policy sets the time source.")
+    if notes:
+        return dict(
+            cid="PF-41", category="System", status="Info", title=title,
+            result="Clock settings need a look: %s." % "; ".join(notes),
+            observed=observed, expected=expected,
+            impact="A clock that is not kept in step can break a "
+                   "Windows-authenticated database login.",
+            fix="Confirm the computer syncs its clock: Settings > Time & "
+                "language > Date & time. Ask IT if the source is not what "
+                "was meant.")
+    return dict(
+        cid="PF-41", category="System", status="Pass", title=title,
+        result="Windows Time is set to sync%s." % (
+            " and the clock is within %d s of the portal server's "
+            "(approximate)" % CLOCK_SKEW_WARN_S if skew is not None else ""),
+        observed=observed, expected=expected)
 
 
 # ------------------------------------------------ the causes added in 1.6
@@ -3078,6 +4894,57 @@ def stamp(epoch):
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(epoch))
 
 
+def _load_version_dll():
+    """version.dll with the argument types the three calls need.
+
+    Without argtypes and restype ctypes passes and returns C ints, which
+    truncates the 64-bit pointers in these calls.
+    """
+    import ctypes   # imported here so a non-Windows run never loads it
+    from ctypes import wintypes
+    version = ctypes.WinDLL("version", use_last_error=True)
+    version.GetFileVersionInfoSizeW.argtypes = [
+        wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+    version.GetFileVersionInfoW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID]
+    version.GetFileVersionInfoW.restype = wintypes.BOOL
+    version.VerQueryValueW.argtypes = [
+        wintypes.LPCVOID, wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.UINT)]
+    version.VerQueryValueW.restype = wintypes.BOOL
+    return version
+
+
+def read_file_version(load_dll, path):
+    """"a.b.c.d" from a file's fixed version block, or None on any failure.
+
+    load_dll returns the version.dll handle. It is a parameter so the self-test
+    can make each of the three calls fail in turn.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        version = load_dll()
+        size = version.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(path, 0, size, buffer):
+            return None
+        block = wintypes.LPVOID()
+        length = wintypes.UINT()
+        if not version.VerQueryValueW(buffer, "\\", ctypes.byref(block),
+                                      ctypes.byref(length)):
+            return None
+        if length.value < 52:   # sizeof(VS_FIXEDFILEINFO)
+            return None
+        return fixed_file_version(
+            (wintypes.DWORD * 13).from_address(block.value))
+    except Exception:
+        return None
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -3230,6 +5097,17 @@ class Env(object):
         except OSError:
             return False
 
+    def file_version(self, path):
+        """The numeric file version "a.b.c.d" of an executable, or None.
+
+        Reads the fixed version block, which is numbers and so does not
+        depend on the Windows display language. None means it could not be
+        read: no file, no version resource, or not Windows.
+        """
+        if not self.windows or not path:
+            return None
+        return read_file_version(_load_version_dll, path)
+
     def subdirs(self, path):
         """Immediate subdirectory names, newest first is not promised."""
         if not self.isdir(path):
@@ -3285,14 +5163,18 @@ class Env(object):
                                      os.path.isdir(path)))
         return entries, unreadable, False
 
-    def read_text(self, path):
-        """File contents, or None. Never called on a connection file."""
+    def read_text(self, path, limit=None):
+        """File contents, or None. Never called on a connection file.
+
+        limit bounds the bytes read, for a file on a share an administrator
+        controls. A file longer than the limit comes back cut off.
+        """
         try:
             handle = open(path, "rb")
         except (OSError, IOError):
             return None
         try:
-            return handle.read().decode("utf-8", "replace")
+            return handle.read(limit).decode("utf-8", "replace")
         finally:
             handle.close()
 
@@ -3312,6 +5194,22 @@ class Env(object):
         except OSError:
             return None
         return st.st_mtime, getattr(st, "st_file_attributes", 0)
+
+    def read_text_capped(self, path, max_bytes):
+        """(text, too_big) for a file, or None when it cannot be opened.
+
+        At most max_bytes are read, so a file far larger than the caller
+        expects is refused without being loaded.
+        """
+        try:
+            handle = open(path, "rb")
+        except (OSError, IOError):
+            return None
+        try:
+            data = handle.read(max_bytes + 1)
+        finally:
+            handle.close()
+        return data[:max_bytes].decode("utf-8", "replace"), len(data) > max_bytes
 
     def rename(self, src, dst):
         os.rename(src, dst)
@@ -3428,6 +5326,137 @@ class Env(object):
         except Exception:
             return None, None
 
+    def system_metric(self, index):
+        """GetSystemMetrics(index), or None when it could not be called.
+
+        The call returns 0 on failure too, so a 0 cannot be told from "no".
+        None means only that user32 or ctypes was unavailable.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            return int(ctypes.WinDLL("user32").GetSystemMetrics(index))
+        except Exception:
+            return None
+
+    def wts_session_count(self):
+        """(active, disconnected) sessions other than session 0, or None.
+
+        Counts only, never names. Asks the local server, which a standard user
+        may do. Listener entries are not sessions and are skipped.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class SessionInfo(ctypes.Structure):
+                _fields_ = [("SessionId", wintypes.DWORD),
+                            ("WinStationName", wintypes.LPWSTR),
+                            ("State", ctypes.c_int)]
+
+            wtsapi = ctypes.WinDLL("wtsapi32")
+            enum = wtsapi.WTSEnumerateSessionsW
+            enum.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                             ctypes.POINTER(ctypes.POINTER(SessionInfo)),
+                             ctypes.POINTER(wintypes.DWORD)]
+            enum.restype = wintypes.BOOL
+            release = wtsapi.WTSFreeMemory
+            release.argtypes = [ctypes.c_void_p]
+            release.restype = None
+            found = ctypes.POINTER(SessionInfo)()
+            count = wintypes.DWORD(0)
+            if not enum(None, 0, 1, ctypes.byref(found), ctypes.byref(count)):
+                return None
+            try:
+                states = [found[n].State for n in range(count.value)
+                          if found[n].SessionId != 0]
+            finally:
+                release(found)
+            return states.count(0), states.count(4)   # WTSActive, WTSDisconnected
+        except Exception:
+            return None
+
+    def display_modes(self):
+        """[(width, height, adapter name)] for each output on the desktop.
+
+        Mirroring drivers are skipped. These are physical pixels whatever this
+        process's DPI awareness. None when it could not be read.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class DisplayDevice(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("DeviceName", wintypes.WCHAR * 32),
+                            ("DeviceString", wintypes.WCHAR * 128),
+                            ("StateFlags", wintypes.DWORD),
+                            ("DeviceID", wintypes.WCHAR * 128),
+                            ("DeviceKey", wintypes.WCHAR * 128)]
+
+            class DevMode(ctypes.Structure):
+                _fields_ = [("dmDeviceName", wintypes.WCHAR * 32),
+                            ("dmSpecVersion", wintypes.WORD),
+                            ("dmDriverVersion", wintypes.WORD),
+                            ("dmSize", wintypes.WORD),
+                            ("dmDriverExtra", wintypes.WORD),
+                            ("dmFields", wintypes.DWORD),
+                            ("dmPrinterOrDisplayUnion", ctypes.c_short * 8),
+                            ("dmColor", ctypes.c_short),
+                            ("dmDuplex", ctypes.c_short),
+                            ("dmYResolution", ctypes.c_short),
+                            ("dmTTOption", ctypes.c_short),
+                            ("dmCollate", ctypes.c_short),
+                            ("dmFormName", wintypes.WCHAR * 32),
+                            ("dmLogPixels", wintypes.WORD),
+                            ("dmBitsPerPel", wintypes.DWORD),
+                            ("dmPelsWidth", wintypes.DWORD),
+                            ("dmPelsHeight", wintypes.DWORD),
+                            ("dmDisplayFlags", wintypes.DWORD),
+                            ("dmDisplayFrequency", wintypes.DWORD),
+                            ("dmICMMethod", wintypes.DWORD),
+                            ("dmICMIntent", wintypes.DWORD),
+                            ("dmMediaType", wintypes.DWORD),
+                            ("dmDitherType", wintypes.DWORD),
+                            ("dmReserved1", wintypes.DWORD),
+                            ("dmReserved2", wintypes.DWORD),
+                            ("dmPanningWidth", wintypes.DWORD),
+                            ("dmPanningHeight", wintypes.DWORD)]
+
+            user32 = ctypes.WinDLL("user32")
+            user32.EnumDisplayDevicesW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.POINTER(DisplayDevice), wintypes.DWORD]
+            user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+            user32.EnumDisplaySettingsW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DevMode)]
+            user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+            modes = []
+            for index in range(64):
+                device = DisplayDevice()
+                device.cb = ctypes.sizeof(DisplayDevice)
+                if not user32.EnumDisplayDevicesW(None, index,
+                                                  ctypes.byref(device), 0):
+                    break
+                # 1 attached to the desktop, 8 a mirroring driver
+                if not device.StateFlags & 1 or device.StateFlags & 8:
+                    continue
+                mode = DevMode()
+                mode.dmSize = ctypes.sizeof(DevMode)
+                if user32.EnumDisplaySettingsW(device.DeviceName, 0xFFFFFFFF,
+                                               ctypes.byref(mode)):
+                    modes.append((int(mode.dmPelsWidth),
+                                  int(mode.dmPelsHeight),
+                                  device.DeviceString))
+            return modes
+        except Exception:
+            return None
+
     def disk(self, root):
         """(total_bytes, free_bytes) for a volume, or None."""
         try:
@@ -3524,6 +5553,77 @@ class Env(object):
             if info[4][0] not in addresses:
                 addresses.append(info[4][0])
         return addresses, int((time.time() - started) * 1000), None
+
+    def service_state(self, name):
+        """A service's dwCurrentState (1 stopped, 4 running ...), or None.
+
+        Asked of the service manager, not of sc.exe, whose text is localized.
+        A standard user may connect and query a service's status, so no
+        elevation is needed. Any failure is None: an unknown state is not a
+        stopped service.
+        """
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+            advapi.OpenSCManagerW.restype = ctypes.c_void_p
+            advapi.OpenSCManagerW.argtypes = [wintypes.LPCWSTR,
+                                              wintypes.LPCWSTR, wintypes.DWORD]
+            advapi.OpenServiceW.restype = ctypes.c_void_p
+            advapi.OpenServiceW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                            wintypes.DWORD]
+            advapi.QueryServiceStatus.restype = wintypes.BOOL
+            advapi.QueryServiceStatus.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD * 7)]
+            advapi.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+            manager = advapi.OpenSCManagerW(None, None, 0x1)   # CONNECT
+            if not manager:
+                return None
+            try:
+                service = advapi.OpenServiceW(manager, name, 0x4)   # QUERY_STATUS
+                if not service:
+                    return None
+                try:
+                    status = (wintypes.DWORD * 7)()
+                    if not advapi.QueryServiceStatus(service,
+                                                     ctypes.byref(status)):
+                        return None
+                    return int(status[1])   # dwCurrentState
+                finally:
+                    advapi.CloseServiceHandle(service)
+            finally:
+                advapi.CloseServiceHandle(manager)
+        except Exception:
+            return None
+
+    # Replaced by the self-test, which must not open a real connection.
+    https_connection = None
+
+    def http_date(self, host, timeout_ms):
+        """The Date header of one HTTPS HEAD to the host, or None.
+
+        Certificates are verified, no redirect is followed, and the request
+        is bounded by the timeout. HEAD / is the lightest request that carries
+        the header and sends no credential. A 405, a missing header and any
+        error are all None: a clock nobody could read is not a wrong clock.
+        """
+        import http.client
+        connect = self.https_connection or http.client.HTTPSConnection
+        conn = None
+        try:
+            conn = connect(host, timeout=timeout_ms / 1000.0)
+            conn.request("HEAD", "/")
+            reply = conn.getresponse()
+            if reply.status == 405:
+                return None
+            return reply.getheader("Date")
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
 
     # -- read-only PowerShell, event log, share and project reads (1.6) ------
 
@@ -3671,12 +5771,47 @@ class Env(object):
 # THE PROBES. Each gathers facts and hands them to its decision function.
 # =============================================================================
 
+def pro_reg(env, name):
+    """A Pro registry value: the all-users key first, then the per-user key."""
+    return env.reg(PRO_REG_KEY, name) or env.reg(PRO_USER_KEY, name)
+
+
+def pro_exe_candidates(env):
+    """Every place ArcGISPro.exe may be, most specific first, no repeats.
+
+    The registry InstallDir comes first, the all-users key before the per-user
+    key, then the two default folders prostall.bat looks in.
+    """
+    exe = ntpath.join("bin", "ArcGISPro.exe")
+    found = []
+    for key in (PRO_REG_KEY, PRO_USER_KEY):
+        install = env.reg(key, "InstallDir")
+        if install:
+            found.append(ntpath.join(install.rstrip("\\/"), exe))
+    found.append(DEFAULT_PRO_EXE)
+    for var, tail in (("ProgramFiles", r"ArcGIS\Pro"),
+                      ("LOCALAPPDATA", r"Programs\ArcGIS\Pro")):
+        base = env.getenv(var)
+        if base:
+            found.append(ntpath.join(base, tail, exe))
+    out = []
+    for path in found:
+        if path.lower() not in [p.lower() for p in out]:
+            out.append(path)
+    return out
+
+
 def pro_exe_path(env):
-    """Where ArcGIS Pro is installed, falling back to the default location."""
-    install = env.reg(PRO_REG_KEY, "InstallDir")
-    if install:
-        return ntpath.join(install.rstrip("\\/"), "bin", "ArcGISPro.exe")
-    return DEFAULT_PRO_EXE
+    """The ArcGISPro.exe that exists, else the first place it should be.
+
+    A caller that needs the program to be there still has to ask isfile: the
+    fallback is a path for a message, not a promise.
+    """
+    candidates = pro_exe_candidates(env)
+    for path in candidates:
+        if env.isfile(path):
+            return path
+    return candidates[0]
 
 
 def user_config_path(env):
@@ -3698,7 +5833,42 @@ def user_config_path(env):
     if not candidates:
         return None
     candidates.sort(key=lambda e: e.mtime, reverse=True)
-    return candidates[0].path
+    # An upgrade leaves every earlier release's folder behind, and a settings
+    # file written last may belong to a release other than the installed one.
+    release = major_minor(pro_reg(env, "RealVersion")
+                          or pro_reg(env, "Version"))
+    matching = [e for e in candidates
+                if release and major_minor(
+                    ntpath.basename(ntpath.dirname(e.path))) == release]
+    return (matching or candidates)[0].path
+
+
+def admin_settings(env):
+    """The administrator's Pro.settingsConfig, as (settings, state).
+
+    state is "absent" when no administrator file is set up (Server and VDI
+    installs often have none, and that is not a finding), "ok", or
+    "unreadable". The folder comes from HKLM AdminSettingsPath, which needs no
+    admin rights to read. The sample in the XmlSamples folder under Pro's
+    Resources is Esri's, not the deployed file, and is never read. A path
+    with an unset variable left in it is unreadable, and the read is capped
+    at SETTINGS_CONFIG_MAX_BYTES, so a cut-off file fails to parse.
+    """
+    folder = ("%s" % (env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
+                      or "")).strip()
+    if not folder:
+        return {}, "absent"
+    path = ntpath.join(expand_vars(env, folder).rstrip("\\/"),
+                       SETTINGS_CONFIG_FILE)
+    if "%" in path:
+        return {}, "unreadable"
+    if not env.isfile(path):
+        return {}, "absent"
+    text = env.read_text(path, SETTINGS_CONFIG_MAX_BYTES)
+    if text is None:
+        return {}, "unreadable"
+    settings, unreadable = parse_settings_config(text)
+    return settings, "unreadable" if unreadable else "ok"
 
 
 def read_settings(env, path):
@@ -3926,6 +6096,7 @@ def probe_backup(env, facts):
     facts["user_config"] = path
     settings = read_settings(env, path)
     facts["settings"] = settings
+    facts["admin"], facts["admin_state"] = admin_settings(env)
     recent = facts.get("recent") or []
     home = recent[0][2] if recent else "unknown"
     return decide_backup(path, settings, home)
@@ -4069,6 +6240,7 @@ def probe_sde_files(env, facts):
             if "\\index\\connections\\" in e.path.lower().replace("/", "\\"):
                 index_copies += 1
     found.sort()
+    facts["sde_files"] = found
     return decide_sde_files(found, index_copies)
 
 
@@ -4112,20 +6284,26 @@ def probe_protemp(env, facts):
 
 
 def probe_pro_version(env, facts):
-    install = env.reg(PRO_REG_KEY, "InstallDir")
     exe = pro_exe_path(env)
     facts["pro_exe"] = exe
-    exe_version = None
-    if env.isfile(exe):
-        exe_version = "present on disk"
-    return decide_pro_version(env.reg(PRO_REG_KEY, "Version"),
-                              env.reg(PRO_REG_KEY, "RealVersion"),
-                              env.reg(PRO_REG_KEY, "BuildNumber"),
-                              install, exe_version)
+    exe_present = env.isfile(exe)
+    exe_version = env.file_version(exe) if exe_present else None
+    version = pro_reg(env, "Version")
+    real = pro_reg(env, "RealVersion")
+    facts["pro_release"] = pro_release(real, version, exe_version)
+    updates_key = PRO_REG_KEY + r"\Updates"
+    updates = [(name, env.reg(updates_key + "\\" + name, "Name"),
+                env.reg(updates_key + "\\" + name, "QFE_ID"))
+               for name in env.reg_subkeys(updates_key)]
+    return decide_pro_version(version, real, pro_reg(env, "BuildNumber"),
+                              pro_reg(env, "InstallDir"), exe_present,
+                              exe_version, updates)
 
 
 def probe_rendering(env, facts):
-    return decide_rendering(facts.get("user_config"), facts.get("settings"))
+    return decide_rendering(facts.get("user_config"), facts.get("settings"),
+                            facts.get("admin"),
+                            facts.get("admin_state", "absent"))
 
 
 def probe_caches(env, facts):
@@ -4166,15 +6344,87 @@ def probe_index(env, facts):
             if e.name.lower() == "status.cfg":
                 status_stamp = stamp(e.mtime)
     return decide_index(sum([e.size for e in files]), len(files), connections,
-                        status_stamp, facts.get("settings"))
+                        status_stamp, facts.get("settings"), facts.get("admin"),
+                        facts.get("admin_state", "absent"),
+                        facts.get("user_config"))
 
 
 def probe_gpu_preference(env, facts):
     exe = facts.get("pro_exe") or pro_exe_path(env)
     facts["pro_exe"] = exe
     facts["gpu_previous"] = env.reg(GPU_PREFERENCE_KEY, exe)
+    real = real_gpu_adapters(env)
     return decide_gpu_preference(exe, facts["gpu_previous"],
-                                env.registry_readable())
+                                env.registry_readable(), env.isfile(exe),
+                                None if real is None
+                                else [a["desc"] for a in real])
+
+
+def display_adapters(env):
+    """Every display adapter in the class key, or None when none was read.
+
+    Subkeys without a DriverDesc (Configuration, Properties) are not adapters,
+    and 0000 is not assumed to be the primary one. An empty list is None: the
+    key being unreadable and the key holding no adapter look the same here,
+    and only the first is a failed read.
+    """
+    if not env.registry_readable():
+        return None
+    adapters = []
+    for sub in env.reg_subkeys(DISPLAY_CLASS_KEY):
+        path = DISPLAY_CLASS_KEY + "\\" + sub
+        desc = env.reg(path, "DriverDesc")
+        if not desc:
+            continue
+        # The 64-bit value is the real size. The 32-bit one saturates at 4 GB
+        # and is used only when the 64-bit one is missing.
+        wide = env.reg(path, "HardwareInformation.qwMemorySize")
+        narrow = env.reg(path, "HardwareInformation.MemorySize")
+        if isinstance(wide, int) and wide > 0:
+            vram, capped = wide, False
+        elif isinstance(narrow, int) and narrow > 0:
+            vram, capped = narrow, True
+        else:
+            vram, capped = None, False
+        adapters.append(adapter_record(
+            "%s" % desc, env.reg(path, "ProviderName"),
+            env.reg(path, "DriverVersion"), env.reg(path, "DriverDate"),
+            env.reg(path, "MatchingDeviceId"), vram, capped))
+    return adapters or None
+
+
+def real_gpu_adapters(env):
+    """The real graphics adapters, or None when the list could not be read."""
+    adapters = display_adapters(env)
+    return None if adapters is None else [a for a in adapters if a["real"]]
+
+
+def session_facts(env, facts):
+    """What the session is, asked once per run and shared by PF-59 and PF-34."""
+    if "session" not in facts:
+        facts["session"] = {
+            "remote": env.system_metric(SM_REMOTESESSION),
+            "shadowed": env.system_metric(SM_REMOTECONTROL),
+            "name": env.getenv("SESSIONNAME"),
+            "install": env.reg(NT_VERSION_KEY, "InstallationType"),
+            "edition": env.reg(NT_VERSION_KEY, "EditionID")}
+    return facts["session"]
+
+
+def probe_graphics(env, facts):
+    adapters = display_adapters(env)
+    facts["real_gpus"] = (None if adapters is None
+                          else len([a for a in adapters if a["real"]]))
+    session = session_facts(env, facts)
+    console = (session["remote"] == 0
+               and (session["install"] or "").lower() == "client")
+    return decide_graphics(adapters, env.display_modes(), console, env.now())
+
+
+def probe_remote_session(env, facts):
+    session = session_facts(env, facts)
+    return decide_remote_session(session, env.wts_session_count(),
+                                 facts.get("real_gpus"))
 
 
 def probe_memory(env, facts):
@@ -4235,13 +6485,124 @@ def probe_roaming(env, facts):
 
 
 def probe_symbology(env, facts):
-    return decide_symbology(cfg(facts.get("settings"), "ManageFeatureCaching"))
+    return decide_symbology(facts.get("settings"), facts.get("admin"),
+                            facts.get("admin_state", "absent"),
+                            facts.get("user_config"))
+
+
+def parse_envs_dirs(text):
+    """The envs_dirs entries of a .condarc, read without a YAML parser.
+
+    Takes the block form ("- path" lines, indented or not) and the one-line
+    form "envs_dirs: [a, b]". A "#" starts a comment only at the start of a
+    line or after a space, so a path may hold one. shortcut: a list written
+    over several lines inside brackets is not followed. Upgrade to a real
+    parser if conda configs of that shape turn up.
+    """
+    lines = [re.sub(r"(^|\s)#.*$", "", line).rstrip()
+             for line in (text or "").lstrip(u"\ufeff").splitlines()]
+    out = []
+    reading = False
+    for line in lines:
+        if not line.strip():
+            continue
+        if line[0] not in " \t-":
+            match = re.match(r"envs_dirs\s*:\s*(.*)$", line)
+            reading = match is not None
+            if match and match.group(1).startswith("["):
+                out.extend(match.group(1).strip("[] ").split(","))
+        elif reading:
+            item = re.match(r"\s*-\s*(.+)$", line)
+            if item:
+                out.append(item.group(1))
+    return [e.strip().strip("'\"").strip() for e in out if e.strip()]
+
+
+def conda_envs_dirs(env):
+    """(folders, notes) from the envs_dirs of this user's .condarc files.
+
+    Reads the .condarc in the profile folder and a file %CONDARC% names.
+    Other .condarc locations and CONDA_ENVS_PATH are not read. Only absolute
+    folders are kept, once each, up to CONDA_ENVS_DIRS_MAX.
+    """
+    home = env.getenv("USERPROFILE") or ""
+    sources = [ntpath.join(home, ".condarc")] if home else []
+    rc = env.getenv("CONDARC")
+    if rc and env.isfile(rc):
+        sources.append(rc)
+    folders, seen, notes = [], set(), []
+    for path in sources:
+        text = env.read_text(path)
+        if text is None:
+            continue
+        found = parse_envs_dirs(text)
+        if not found:
+            notes.append("%s  holds no envs_dirs folder" % path)
+        for raw in found:
+            folder = expand_vars(env, raw)
+            if folder == "~" or folder[:2] in ("~\\", "~/"):
+                folder = home + folder[1:]
+            if (ntpath.isabs(folder) and path_key(folder) not in seen
+                    and len(folders) < CONDA_ENVS_DIRS_MAX):
+                seen.add(path_key(folder))
+                folders.append(folder)
+    return folders, notes
+
+
+def conda_environments(env, roots):
+    """(clones, archives, listed) over every conda environment folder.
+
+    clones is [(name, arcpy release or None)]. archives is [(path, size)] of
+    the .tar.bz2 files Pro leaves beside an environment it upgraded. listed
+    maps each root to its environment names, or None when it is not a folder.
+    """
+    clones, archives, listed = [], [], {}
+    for root in roots:
+        names = env.subdirs(root)
+        listed[root] = names if env.isdir(root) else None
+        for name in names:
+            meta = ntpath.join(root, name, "conda-meta")
+            entries, _, _ = env.scan(meta, depth=1, limit=5000)
+            clones.append((name, arcpy_version([e.name for e in entries])))
+        entries, _, _ = env.scan(root, depth=1, limit=5000)
+        archives += [(e.path, e.size) for e in entries
+                     if not e.isdir and e.name.lower().endswith(".tar.bz2")]
+    return clones, archives, listed
+
+
+def active_env_missing(env, active, roots):
+    """True when the environment Pro is set to use is nowhere, else None/False.
+
+    A path is tested as it is. A name is looked for under every conda
+    environment folder and in the envs folder of PythonCondaRoot. None means
+    it could not be told: Pro's own arcgispro-py3 lives under PythonCondaRoot,
+    so unless that envs folder can be listed, its absence from some other
+    folder proves nothing.
+    """
+    if not active:
+        return None
+    if ntpath.isabs(active):
+        return not env.isdir(active)
+    root = pro_reg(env, "PythonCondaRoot")
+    pro_envs = ntpath.join(root, "envs") if root else None
+    homes = list(roots) + ([pro_envs] if pro_envs else [])
+    if any([env.isdir(ntpath.join(home, active)) for home in homes]):
+        return False
+    if active.lower() == "arcgispro-py3" and not env.isdir(pro_envs):
+        return None
+    return True
 
 
 def probe_geoprocessing(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     appdata = env.getenv("APPDATA") or ""
     cache = facts.get("cache_path")
+    cache_source = None
+    admin_cache = (facts.get("admin") or {}).get(
+        (SETTING_SECTIONS["LocalCacheFolderPath"], "LocalCacheFolderPath"))
+    if admin_cache and admin_cache[0]:
+        cache = expand_vars(env, admin_cache[0])
+        cache_source = "set by administrator"
     gp_files = None
     if cache and env.isdir(cache):
         entries, unreadable, _ = env.scan(cache, depth=1, limit=30000)
@@ -4249,7 +6610,8 @@ def probe_geoprocessing(env, facts):
             now = env.now()
             gp_files = [(e.name, e.size, (now - e.mtime) / 86400.0)
                         for e in entries if not e.isdir
-                        and re.match(r"^g\d*\.cache$", e.name, re.IGNORECASE)]
+                        and re.match(r"^g\d+\..+\.cache$", e.name,
+                                     re.IGNORECASE)]
     python_vars = []
     for scope, key in ENVIRONMENT_KEYS:
         values = dict([(k.upper(), v) for k, v in env.reg_values(key).items()])
@@ -4258,12 +6620,11 @@ def probe_geoprocessing(env, facts):
                 python_vars.append((scope, name, values[name]))
     active = (env.reg(PRO_USER_KEY, "PythonCondaEnv")
               or env.reg(PRO_REG_KEY, "PythonCondaEnv"))
-    clones = []
     envs_root = ntpath.join(local, "ESRI", "conda", "envs") if local else ""
-    for name in env.subdirs(envs_root):
-        meta = ntpath.join(envs_root, name, "conda-meta")
-        entries, _, _ = env.scan(meta, depth=1, limit=5000)
-        clones.append((name, arcpy_version([e.name for e in entries])))
+    extra, notes = conda_envs_dirs(env)
+    roots = [envs_root] + extra if envs_root else extra
+    clones, archives, listed = conda_environments(env, roots)
+    extra_rows = [(root, listed[root]) for root in extra]
     history = None
     folder = ntpath.join(appdata, "ESRI", "ArcGISPro", "ArcToolbox", "History")
     if appdata and env.isdir(folder):
@@ -4271,8 +6632,11 @@ def probe_geoprocessing(env, facts):
         files = [e for e in entries if not e.isdir]
         history = (folder, len(files), sum([e.size for e in files]))
     facts["gp_history"] = history
-    return decide_geoprocessing(env.reg(PRO_REG_KEY, "Version"), cache,
-                                gp_files, python_vars, active, clones, history)
+    release = facts.get("pro_release") or pro_reg(env, "Version")
+    return decide_geoprocessing(
+        release, cache, gp_files, python_vars, active, clones, history,
+        cache_source, active_env_missing(env, active, roots), archives,
+        extra_rows, notes)
 
 
 def probe_odbc(env, facts, opts):
@@ -4310,6 +6674,256 @@ def probe_addins(env, facts):
                                     path_class(path, onedrive, network),
                                     env.isdir(path)))
     return decide_addins(folders, cache, len(env.subdirs(cache)))
+
+
+def probe_logs(env, facts):
+    folder = source = None
+    ignored = []
+    for label, key in (("HKLM", PRO_SETTINGS_MACHINE),
+                       ("HKCU", PRO_SETTINGS_USER)):
+        value = expand_vars(env, ("%s" % (env.reg(key, "EventLogLocation")
+                                          or "")).strip())
+        if not value:
+            continue
+        # Pro creates ArcGIS\Diagnostics itself, so the location is usable
+        # when the folder the registry names is there, whether or not a log
+        # has been written yet. An unusable HKLM value falls back to HKCU.
+        if env.isdir(value):
+            folder = ntpath.join(value, "ArcGIS", "Diagnostics")
+            source = "%s EventLogLocation" % label
+            break
+        ignored.append("%s EventLogLocation %s is not usable, so the next "
+                       "location was tried" % (label, value))
+    if folder is None:
+        docs = documents_path(env)
+        if docs:
+            folder = ntpath.join(docs, "ArcGIS", "Diagnostics")
+            source = "default, under Documents"
+    shortcut_off = ("%s" % env.reg(PRO_SETTINGS_MACHINE, "DisableDMShortcut")
+                    == "1")
+    if not folder:
+        return decide_logs(None, None, None, False, 0, 0, None, shortcut_off,
+                           ignored, [])
+    cls = path_class(folder, onedrive_roots(env), env.network_drives())
+    exists = env.isdir(folder)
+    logs = []
+    problems = []
+    if exists:
+        entries, problems, cut = env.scan(folder, depth=1, limit=5000)
+        logs = [e for e in entries if not e.isdir
+                and e.name.lower().startswith("arcgisprolog-")]
+        if cut and not logs:
+            problems = problems + ["%s: the listing stopped at 5000 entries "
+                                   "before any log was found" % folder]
+    newest = None
+    if logs:
+        newest = max(0, (env.now() - max([e.mtime for e in logs])) / 86400.0)
+    return decide_logs(folder, source, cls, exists, len(logs),
+                       sum([e.size for e in logs]), newest, shortcut_off,
+                       ignored, problems)
+
+
+def folder_candidates(env, values):
+    """Paths in one registry key's values, read from the name or the data.
+
+    An administrator registers a folder as a value name, a user often as the
+    data, as in PF-33. Whichever looks like a drive or share path is it.
+    """
+    out = []
+    for name, data in sorted(values.items()):
+        for candidate in (name, "%s" % (data or "")):
+            path = expand_vars(env, candidate.strip())
+            if (re.match(r"^(?:[A-Za-z]:\\|\\\\)", path)
+                    and path.lower() not in [p.lower() for p in out]):
+                out.append(path)
+    return out
+
+
+def probe_startup(env, facts):
+    if not env.registry_readable():
+        return decide_startup(False, [], [], [], [])
+    machine = env.reg_values(PRO_SETTINGS_MACHINE)
+    user = env.reg_values(PRO_SETTINGS_USER)
+    if not machine and not user:
+        # An absent key and an unreadable one both read back as no values, so
+        # empty Settings keys prove nothing about the start-up paths.
+        return decide_startup(False, [], [], [], [])
+    lower = dict([(k.lower(), v) for k, v in machine.items()])
+    onedrive = onedrive_roots(env)
+    network = env.network_drives()
+    paths = []
+    notes = []
+
+    def add(label, path, test_file=False):
+        cls = path_class(path, onedrive, network)
+        exists = None if "%" in path else env.isdir(path)
+        paths.append((label, path, cls, exists))
+        if (test_file and exists
+                and not env.isfile(ntpath.join(path, SETTINGS_CONFIG_FILE))):
+            notes.append("%s is not in %s" % (SETTINGS_CONFIG_FILE, path))
+
+    for name in ("AdminSettingsPath", "ConfigurationFolder"):
+        data = ("%s" % (lower.get(name.lower()) or "")).strip()
+        if data:
+            add(name, expand_vars(env, data), name == "AdminSettingsPath")
+    for path in folder_candidates(env, env.reg_values(PRO_CONFIG_FOLDERS_KEY)):
+        add("Configuration Folders", path)
+    configuration_name = ("%s" % (lower.get("configurationname") or "")).strip()
+    names = ([("ConfigurationName", configuration_name)]
+             if configuration_name else [])
+    allowed = set([n.lower() for n in PRO_SETTINGS_DOCUMENTED
+                   + PRO_SETTINGS_HOUSEKEEPING])
+    machine_only = set([n.lower() for n in PRO_SETTINGS_MACHINE_ONLY])
+    undocumented = []
+    for hive, values in (("HKLM", machine), ("HKCU", user)):
+        for name in sorted(values, key=lambda n: n.lower()):
+            low = name.lower()
+            if not name or (low in allowed
+                            and not (hive == "HKCU" and low in machine_only)):
+                continue
+            undocumented.append((hive, name, values[name]))
+    return decide_startup(True, paths, names, undocumented, notes)
+
+
+def probe_perf_settings(env, facts, opts):
+    # Index\Connections holds Pro's own copies of connection files, so only a
+    # user's favorites count as remote-data use.
+    favorites = [p for p, _c in (facts.get("sde_files") or [])
+                 if "\\index\\connections\\" not in p.lower().replace("/", "\\")]
+    remote = bool(opts.get("sde_server") or opts.get("portal") or favorites)
+    admin, state = admin_settings(env) if remote else ({}, "absent")
+    unreadable = state == "unreadable"
+    admin_file = None
+    folder = ("%s" % (env.reg(PRO_SETTINGS_MACHINE, "AdminSettingsPath")
+                      or "")).strip()
+    if remote and folder:
+        admin_file = ntpath.join(expand_vars(env, folder), SETTINGS_CONFIG_FILE)
+        if state == "absent":
+            admin_file += " (not found)"
+    return decide_perf_settings(remote, facts.get("user_config"),
+                                facts.get("settings") or {}, admin,
+                                unreadable, admin_file)
+
+
+def probe_shims(env, facts):
+    install = pro_reg(env, "InstallDir")
+    exe = facts.get("pro_exe") or pro_exe_path(env)
+    if not install and not env.isfile(exe):
+        exe = None
+    found = []
+    for scope, key in APPCOMPAT_LAYERS:
+        for name, data in sorted(env.reg_values(key).items()):
+            if exe and ntpath.normcase(name) == ntpath.normcase(exe):
+                found.append((scope, shim_tokens(data)))
+    return decide_shims(exe, env.registry_readable(), found)
+
+
+def dotnet_roots(env):
+    """The folders .NET may be installed under, in the order the host looks.
+
+    The 64-bit Program Files comes from ProgramW6432: ProgramFiles names the
+    x86 folder when a 32-bit Python runs.
+    """
+    program_files = env.getenv("ProgramW6432") or env.getenv("ProgramFiles")
+    roots, seen = [], set()
+    for root in (env.getenv("DOTNET_ROOT"),
+                 env.reg(DOTNET_INSTALLED_KEY, "InstallLocation"),
+                 program_files and ntpath.join(program_files, "dotnet")):
+        root = ("%s" % (root or "")).strip()
+        if root and path_key(root) not in seen:
+            seen.add(path_key(root))
+            roots.append(root)
+    return roots
+
+
+def probe_runtimes(env, facts):
+    folder = ntpath.dirname(facts.get("pro_exe") or pro_exe_path(env))
+    path = ntpath.join(folder, "ArcGISPro.runtimeconfig.json")
+    got = env.read_text_capped(path, RUNTIMECONFIG_MAX_BYTES)
+    frameworks, roll_forward, problem = [], None, None
+    if got is None:
+        problem = ("ArcGISPro.runtimeconfig.json %s"
+                   % ("cannot be opened" if env.isfile(path)
+                      else "was not found in %s" % folder))
+    elif got[1]:
+        problem = ("ArcGISPro.runtimeconfig.json is larger than %d KB, so it "
+                   "was left alone" % (RUNTIMECONFIG_MAX_BYTES // 1024))
+    else:
+        frameworks, roll_forward, problem = parse_runtimeconfig(got[0])
+    roots = dotnet_roots(env)
+    installed = {}
+    for name, _version in frameworks:
+        found = set()
+        for root in roots:
+            found.update(env.subdirs(ntpath.join(root, "shared", name)))
+        installed[name] = sorted(found)
+    webview = []
+    for scope, key in WEBVIEW2_KEYS:
+        pv = env.reg(key, "pv")
+        if pv:
+            webview.append((scope, "%s" % pv))
+    release = major_minor(facts.get("pro_release")
+                          or pro_reg(env, "RealVersion")
+                          or pro_reg(env, "Version"))
+    return decide_runtimes(
+        problem, frameworks, roll_forward, installed, roots, webview,
+        tuple([int(n) for n in release.split(".")]) if release else None,
+        True if env.reg(PRO_REG_KEY, "InstallDir") else None)
+
+
+def probe_envvars(env, facts):
+    found, missing = [], set()
+    anchored = False
+    for scope, key in ENVIRONMENT_KEYS:
+        values = dict([(k.upper(), v) for k, v in env.reg_values(key).items()])
+        # A machine's own environment key always holds Path. An empty one
+        # means the registry did not answer, not that nothing is set.
+        anchored = anchored or (scope == "machine" and bool(values))
+        for name in GIS_ENV_VARIABLES + CA_ENV_VARIABLES + CONDA_ENV_VARIABLES:
+            if values.get(name):
+                value = expand_vars(env, "%s" % values[name]).strip()
+                found.append((scope, name, value))
+                if name in GIS_ENV_VARIABLES:
+                    missing.update([path_key(e.strip())
+                                    for e in value.split(";")
+                                    if e.strip() and not env.isdir(e.strip())])
+    roots = [ntpath.dirname(ntpath.dirname(facts.get("pro_exe")
+                                           or pro_exe_path(env)))]
+    conda_root = pro_reg(env, "PythonCondaRoot")
+    if conda_root:
+        roots.append(conda_root.rstrip("\\/"))
+    local = env.getenv("LOCALAPPDATA")
+    if local:
+        roots.append(ntpath.join(local, "ESRI", "conda", "envs"))
+    return decide_envvars(env.registry_readable() and anchored, found, roots,
+                          missing)
+def probe_licensing(env, facts):
+    version = (facts.get("pro_release") or pro_reg(env, "RealVersion")
+               or pro_reg(env, "Version"))
+    machine, user = [env.reg_values(key) for _scope, key in LICENSING_KEYS]
+    return decide_licensing(version, machine, user)
+
+
+def probe_clock(env, facts, opts):
+    policy_type = env.reg(W32TIME_POLICY_KEY, "Type")
+    parameters = W32TIME_KEY + r"\Parameters"
+    try:
+        state = env.service_state("W32Time")
+    except Exception:
+        state = None
+    portal = opts.get("portal")
+    skew = None
+    if portal:
+        try:
+            skew = clock_skew(env.http_date(portal, opts["timeout"]), env.now())
+        except Exception:
+            skew = None
+    return decide_clock(
+        env.reg(W32TIME_KEY, "Start"),
+        policy_type or env.reg(parameters, "Type"),
+        (env.reg(W32TIME_POLICY_KEY, "NtpServer")
+         or env.reg(parameters, "NtpServer")),
+        state, env.reg(TCPIP_KEY, "Domain"), bool(policy_type), portal, skew)
 
 
 def probe_nic(env, facts):
@@ -4515,6 +7129,26 @@ def registrations(env, facts, opts):
          lambda: probe_dns(env, facts, opts)),
         ("PF-33", "ArcGISPro", "Add-ins loaded at start-up", False,
          lambda: probe_addins(env, facts)),
+        ("PF-38", "ArcGISPro", "Compatibility settings on ArcGISPro.exe", False,
+         lambda: probe_shims(env, facts)),
+        ("PF-39", "ArcGISPro", ".NET Desktop Runtime and WebView2", False,
+         lambda: probe_runtimes(env, facts)),
+        ("PF-47", "ArcGISPro", "GIS and certificate environment variables",
+         False, lambda: probe_envvars(env, facts)),
+        ("PF-48", "ArcGISPro", "Diagnostic Monitor logs", False,
+         lambda: probe_logs(env, facts)),
+        ("PF-49", "ArcGISPro", "Start-up paths and unlisted Pro settings",
+         False, lambda: probe_startup(env, facts)),
+        ("PF-50", "Display", "Esri-recommended settings for remote data",
+         False, lambda: probe_perf_settings(env, facts, opts)),
+        ("PF-59", "Hardware", "Graphics adapter, video memory and driver",
+         False, lambda: probe_graphics(env, facts)),
+        ("PF-34", "System", "Remote, virtual and multi-session hosts", False,
+         lambda: probe_remote_session(env, facts)),
+        ("PF-36", "ArcGISPro", "Licensing mode", False,
+         lambda: probe_licensing(env, facts)),
+        ("PF-41", "System", "Clock synchronization", False,
+         lambda: probe_clock(env, facts, opts)),
     ]
 
 
@@ -4652,10 +7286,11 @@ def fix_cache_aside(env, checks, facts):
 def fix_gpu_preference(env, checks, facts):
     """Pin ArcGIS Pro to the high-performance graphics adapter."""
     exe = facts.get("pro_exe")
-    if not exe:
+    if not exe or not env.isfile(exe):
         return None
     previous = facts.get("gpu_previous")
-    env.reg_write(GPU_PREFERENCE_KEY, exe, GPU_PREFERENCE_WANTED)
+    wanted = merge_gpu_preference(previous)
+    env.reg_write(GPU_PREFERENCE_KEY, exe, wanted)
     if previous:
         undo = ('reg add "%s" /v "%s" /t REG_SZ /d "%s" /f'
                 % (GPU_PREFERENCE_KEY, exe, previous))
@@ -4665,7 +7300,7 @@ def fix_gpu_preference(env, checks, facts):
             "what": "Pinned ArcGIS Pro to the high-performance graphics "
                     "adapter.",
             "result": "%s = %s  (previous: %s)"
-                      % (exe, GPU_PREFERENCE_WANTED, previous or "<none>"),
+                      % (exe, wanted, previous or "<none>"),
             "undo": undo,
             "when": stamp(env.now())}
 
@@ -5195,7 +7830,7 @@ _CACHE_GUARD = (
 _GP_FILES = (
     "    $files = @(Get-ChildItem -LiteralPath $cache -File -Filter 'g*.cache' "
     "-ErrorAction SilentlyContinue |\n"
-    "               Where-Object { $_.Name -match '^g\\d*\\.cache$' })\n"
+    "               Where-Object { $_.Name -match '^g\\d+\\..+\\.cache$' })\n"
     "    if (-not $files) {\n"
     "        Write-Host \"No geoprocessing cache files in $cache.\"\n"
     "        return\n"
@@ -6195,7 +8830,9 @@ class FakeEnv(Env):
                  tcp_map=None, envvars=None, text=None, user="editor",
                  admin=False, clock=1700000000.0, unreadable=(), ps=None,
                  events=None, listing=None, zips=None, netdrives=(),
-                 dns=None, blobs=None):
+                 dns=None, blobs=None, fileversions=None,
+                 metrics=None, sessions=None, modes=None, services=None,
+                 http=None):
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
                               for k, v in (subkeys or {}).items()])
@@ -6218,6 +8855,15 @@ class FakeEnv(Env):
         self._zips = dict([(_norm(k), v) for k, v in (zips or {}).items()])
         self._netdrives = list(netdrives)
         self._dns = dict(dns or {})
+        self._fileversions = dict([(_norm(k), v)
+                                   for k, v in (fileversions or {}).items()])
+        self._metrics = dict(metrics or {})
+        self._sessions = sessions
+        self._modes = modes
+        self._services = dict(services or {})
+        self._http = dict(http or {})
+        self.service_calls = []
+        self.http_calls = []
         self.zip_reads = []
         self.written = []
 
@@ -6253,6 +8899,9 @@ class FakeEnv(Env):
         if _norm(path) in self._tree:
             return "dir"
         return "unreadable" if _norm(path) in self._unreadable else "absent"
+
+    def file_version(self, path):
+        return self._fileversions.get(_norm(path))
 
     def isfile(self, path):
         if not path:
@@ -6296,8 +8945,9 @@ class FakeEnv(Env):
                     queue.append((_norm(path), level + 1))
         return entries, unreadable, False
 
-    def read_text(self, path):
-        return self._text.get(_norm(path))
+    def read_text(self, path, limit=None):
+        text = self._text.get(_norm(path))
+        return text if text is None or limit is None else text[:limit]
 
     def read_bytes(self, path, limit):
         found = self._blobs.get(_norm(path))
@@ -6311,6 +8961,13 @@ class FakeEnv(Env):
             if name.lower() == leaf and not is_dir:
                 return self._clock - age_days * 86400.0, attrs
         return None
+
+    def read_text_capped(self, path, max_bytes):
+        text = self._text.get(_norm(path))
+        if text is None:
+            return None
+        data = text.encode("utf-8")
+        return data[:max_bytes].decode("utf-8", "replace"), len(data) > max_bytes
 
     def rename(self, src, dst):
         key = _norm(src)
@@ -6350,6 +9007,15 @@ class FakeEnv(Env):
     def power_plan(self):
         return self._power
 
+    def system_metric(self, index):
+        return self._metrics.get(index)
+
+    def wts_session_count(self):
+        return self._sessions
+
+    def display_modes(self):
+        return self._modes
+
     def tcp(self, host, port, timeout_ms):
         if host in self._tcp:
             return self._tcp[host]
@@ -6363,6 +9029,20 @@ class FakeEnv(Env):
     def resolve(self, host):
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
                                               "machine"))
+
+    def service_state(self, name):
+        self.service_calls.append(name)
+        answer = self._services.get(name)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def http_date(self, host, timeout_ms):
+        self.http_calls.append((host, timeout_ms))
+        answer = self._http.get(host)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def _answer(self, key):
         return self._ps.get(key, (None, "not available on the stand-in machine"))
@@ -6421,6 +9101,56 @@ def with_recent(config_xml, *paths):
                '</ArrayOfString></value></setting>' % items)
     return config_xml.replace("</ArcGIS.Desktop.Settings>",
                               setting + "</ArcGIS.Desktop.Settings>")
+
+
+# The shapes Pro writes on this machine's 3.6 and 3.8, trimmed. 3.6 names the
+# rendering engine RenderingMode; 3.8 stores no display, index or cache
+# setting at all, and wraps long setting names over two lines.
+USER_CONFIG_36_XML = """<?xml version="1.0" encoding="utf-8"?>
+<configuration><userSettings><ArcGIS.Desktop.Settings>
+  <setting name="RenderingMode" serializeAs="String">
+    <value>DirectX12</value>
+  </setting>
+  <setting name="ClearCacheWhenAppClosing" serializeAs="String">
+    <value>True</value>
+  </setting>
+  <setting name="IndexNetworkConnections" serializeAs="String">
+    <value>False</value>
+  </setting>
+</ArcGIS.Desktop.Settings></userSettings></configuration>
+"""
+
+USER_CONFIG_38_XML = """<?xml version="1.0" encoding="utf-8"?>
+<configuration><userSettings><ArcGIS.Desktop.Settings>
+  <setting
+    name="PortalProjectOfflineLocationClearCacheOnClose"
+    serializeAs="String">
+    <value>True</value>
+  </setting>
+  <setting name="CreateProjectBackups" serializeAs="String">
+    <value>True</value>
+  </setting>
+</ArcGIS.Desktop.Settings></userSettings></configuration>
+"""
+
+ADMIN_SETTINGS_XML = """<?xml version="1.0" encoding="utf-8"?>
+<ArcGISProSettings
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://schemas.esri.com/ProSettings ProSettings.xsd"
+    xmlns="http://schemas.esri.com/ProSettings">
+  <Display>
+    <RenderingMode isLocked="true">DirectX</RenderingMode>
+    <StereoscopicMode>Off</StereoscopicMode>
+    <LocalCacheFolderPath>%LOCALAPPDATA%\\AdminCache</LocalCacheFolderPath>
+  </Display>
+  <MapAndScene>
+    <ManageFeatureCaching isLocked="false">true</ManageFeatureCaching>
+  </MapAndScene>
+  <Catalog>
+    <IndexNetworkConnections>true</IndexNetworkConnections>
+  </Catalog>
+</ArcGISProSettings>
+"""
 
 
 def event_xml(*events):
@@ -6529,7 +9259,63 @@ def aprx_texts(home, gdb, rate):
             ("Index/thumbnail.json", "not json at all")]
 
 
-def fake_healthy():
+def runtimeconfig_json(*frameworks, **options):
+    """A synthetic ArcGISPro.runtimeconfig.json naming these frameworks."""
+    body = dict(options, frameworks=[{"name": n, "version": v}
+                                     for n, v in frameworks])
+    return json.dumps({"runtimeOptions": dict(tfm="net10.0", **body)})
+
+
+def display_class(*cards):
+    """Registry fixtures for the display class key.
+
+    cards: (description, provider, device id, driver date, qwMemorySize or
+    None, MemorySize or None). Two subkeys that are not adapters come with
+    them, as on a real machine.
+    """
+    reg = {}
+    names = []
+    for number, (desc, provider, device_id, date, wide, narrow) in enumerate(
+            cards):
+        name = "%04d" % number
+        names.append(name)
+        values = {"DriverDesc": desc, "ProviderName": provider,
+                  "DriverVersion": "1.0.0.1", "DriverDate": date,
+                  "MatchingDeviceId": device_id}
+        if wide is not None:
+            values["HardwareInformation.qwMemorySize"] = wide
+        if narrow is not None:
+            values["HardwareInformation.MemorySize"] = narrow
+        reg[DISPLAY_CLASS_KEY + "\\" + name] = values
+    reg[DISPLAY_CLASS_KEY + r"\Configuration"] = {}
+    reg[DISPLAY_CLASS_KEY + r"\Properties"] = {}
+    return reg, names + ["Configuration", "Properties"]
+
+
+RTX_4070 = ("NVIDIA GeForce RTX 4070", "NVIDIA",
+            r"PCI\VEN_10DE&DEV_2786&SUBSYS_513B17AA", "5-5-2023",
+            12878610432, 4293918720)
+VIRTUAL_DISPLAY = ("Virtual Display Driver", "MikeTheTech", r"Root\MttVDD",
+                   "1-1-2023", None, None)
+
+
+def with_gpu(env, cards, modes, remote=0, name="Console", install="Client",
+             edition="Professional", sessions=(1, 0)):
+    """Give a stand-in machine its graphics adapters and its session."""
+    reg, names = display_class(*cards)
+    for path, values in reg.items():
+        env._reg[_norm(path)] = values
+    env._subkeys[_norm(DISPLAY_CLASS_KEY)] = names
+    env._reg[_norm(NT_VERSION_KEY)] = {"InstallationType": install,
+                                       "EditionID": edition}
+    env._env["SESSIONNAME"] = name
+    env._metrics = {SM_REMOTESESSION: remote, SM_REMOTECONTROL: 0}
+    env._sessions = sessions
+    env._modes = modes
+    return env
+
+
+def _healthy_machine():
     """A workstation with nothing wrong with it."""
     home = r"C:\Users\editor"
     docs = home + r"\Documents"
@@ -6552,8 +9338,15 @@ def fake_healthy():
                            "InstallDir": r"C:\Program Files\ArcGIS\Pro",
                            "PythonCondaEnv": "arcgispro-py3"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 0},
+             PRO_USER_KEY + r"\Licensing": {"AUTHORIZATION_TYPE": "SINGLE_USE",
+                                            "SEAT_PREFERENCE": "Fixed"},
+             W32TIME_KEY: {"Start": 2},
+             W32TIME_KEY + r"\Parameters": {"Type": "NTP",
+                                            "NtpServer": "time.windows.com,0x9"},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
+             ENVIRONMENT_KEYS[1][1]: {"Path": r"C:\Windows\system32"},
+             WEBVIEW2_KEYS[0][1]: {"pv": "158.0.4370.61"},
              GPU_PREFERENCE_KEY:
                  {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "GpuPreference=2;"},
@@ -6569,16 +9362,26 @@ def fake_healthy():
               docs: [("ArcGIS", 0, 0, 0, True)],
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
               projects: [("Roads.aprx", 240000, 2, 0, False)],
-              r"C:\Program Files\ArcGIS\Pro\bin": [("ArcGISPro.exe", 900000, 30, 0, False)],
-              cache: [("g1.cache", 1024, 2, 0, False),
-                      ("g2.cache", 2048, 3, 0, False)],
+              r"C:\Program Files\ArcGIS\Pro\bin":
+                  [("ArcGISPro.exe", 900000, 30, 0, False),
+                   ("ArcGISPro.runtimeconfig.json", 400, 30, 0, False)],
+              r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App":
+                  [("10.0.15", 0, 30, 0, True)],
+              r"C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App":
+                  [("10.0.15", 0, 30, 0, True)],
+              cache: [("g0.5D0326377D0E08B5.cache", 1024, 2, 0, False),
+                      ("g1.5D0326377D0E08B5.cache", 2048, 3, 0, False)],
               index: [("ResourceIndex", 0, 0, 0, True)],
               index + r"\ResourceIndex": [("seg0", 40960, 2, 0, False)],
               home + r"\AppData\Local\Temp": [],
               home + r"\AppData\Roaming\ESRI": [("settings.xml", 4096, 3, 0, False)]},
         text={home + r"\user.config": with_recent(
             USER_CONFIG_XML % ("False", "10", "OFF", "False"),
-            projects + r"\Roads.aprx")},
+            projects + r"\Roads.aprx"),
+              r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.runtimeconfig.json":
+                  runtimeconfig_json(("Microsoft.NETCore.App", "10.0.0"),
+                                     ("Microsoft.WindowsDesktop.App",
+                                      "10.0.0"))},
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
         power=(HIGH_PERFORMANCE_PLAN, "High performance"),
@@ -6595,11 +9398,14 @@ def fake_healthy():
                      "DirectoryCacheLifetime": 10,
                      "FileInfoCacheLifetime": 10, "SessionTimeout": 60}, None)},
         events=QUIET_LOGS,
+        fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
+                      "3.4.0.55405"},
+        services={"W32Time": SERVICE_RUNNING},
         zips={projects + r"\Roads.aprx": (aprx_texts(".", "Roads.gdb", 0),
                                           False)})
 
 
-def fake_sick():
+def _sick_machine():
     """The workstation from the story. Everything that can be wrong, is."""
     home = r"C:\Users\editor"
     docs = home + r"\OneDrive - Example\Documents"
@@ -6627,10 +9433,24 @@ def fake_sick():
              # 3.2: the two named causes of a cache rebuilt at every start
              r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27\ArcGIS10.8\Lib"},
              PRO_USER_KEY: {"PythonCondaEnv": conda + r"\arcgispro-py3-clone"},
+             # a compatibility setting nobody remembers, and a database
+             # installer's PROJ_LIB left set for the whole computer
+             APPCOMPAT_LAYERS[0][1]:
+                 {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
+                      "~ RUNASADMIN"},
+             ENVIRONMENT_KEYS[1][1]:
+                 {"Path": r"C:\Windows\system32",
+                  "PROJ_LIB": r"C:\Program Files\PostgreSQL\15\share"
+                              r"\contrib\postgis-3.6\proj"},
              r"HKCU\Software\ODBC\ODBC.INI\ODBC": {"Trace": "1"},
              PRO_REG_KEY + r"\Settings\Add-In Folders":
                  {r"\\files\gis\addins": ""},
+             PRO_SETTINGS_MACHINE: {"AdminSettingsPath": r"\\files\gis\proadmin"},
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 1},
+             PRO_REG_KEY + r"\Licensing": {"AUTHORIZATION_TYPE": "CONCURRENT_USE",
+                                           "LICENSE_SERVER": "@lic01"},
+             W32TIME_KEY: {"Start": 4},
+             W32TIME_KEY + r"\Parameters": {"Type": "NTP"},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"}},
@@ -6643,10 +9463,13 @@ def fake_sick():
               home: [("user.config", 900, 1, 0, False)],
               docs: [("ArcGIS", 0, 0, 0, True)],
               docs + r"\ArcGIS": [("Projects", 0, 0, 0, True)],
+              docs + r"\ArcGIS\Diagnostics":
+                  [("ArcGISProLog-4120~9f1c2e", 40000, 3, 0, False)],
               projects: [("Addresses.aprx", 240000, 1, 0, False),
                          ("Addresses.gdb", 0,
                           1, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, True)],
-              cache: [("g%d.cache" % n, 4096, 700, 0, False) for n in range(14)],
+              cache: [("g%d.5D0326377D0E08B5.cache" % n, 4096, 700, 0, False)
+                      for n in range(14)],
               index: [("ResourceIndex", 0, 0, 0, True),
                       ("Connections", 0, 0, 0, True)],
               index + r"\ResourceIndex": [("seg0", 400000, 400, 0, False)],
@@ -6683,10 +9506,13 @@ def fake_sick():
         text={home + r"\user.config": USER_CONFIG_XML % ("True", "3", "FULL",
                                                          "True")},
         procs=["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
+        fileversions={r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
+                      "3.4.0.55405"},
         mem=(8.0, 1.0),
         disks={"c:\\": (500 * 1024 ** 3, 5 * 1024 ** 3)},
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced"),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
+        services={"W32Time": SERVICE_STOPPED},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
         ps={"defender": ({"DisableRealtimeMonitoring": False,
@@ -6716,6 +9542,21 @@ def fake_sick():
                      "2026-09-02T14:29:55", [r"\\files\gis"], 3)), None)},
         zips={projects + r"\Addresses.aprx":
                   (aprx_texts(".", "Addresses.gdb", 30), False)})
+
+
+def fake_healthy():
+    """A workstation with nothing wrong with it, graphics and session included."""
+    return with_gpu(_healthy_machine(), [RTX_4070], [(2560, 1440, RTX_4070[0])])
+
+
+def fake_sick():
+    """The sick workstation, with a small card on a 4K display, over RDP."""
+    cards = [("Intel(R) UHD Graphics 630", "Intel",
+              r"PCI\VEN_8086&DEV_9BC4", "3-1-2019", None, 1073741824),
+             ("NVIDIA T600", "NVIDIA", r"PCI\VEN_10DE&DEV_1FB1", "5-5-2023",
+              4 * 1024 ** 3, 4293918720)]
+    return with_gpu(_sick_machine(), cards, [(3840, 2160, "NVIDIA T600")],
+                    remote=1, name="RDP-Tcp#3")
 
 
 def fake_bare():
@@ -6778,6 +9619,7 @@ def _self_test_body():
     import io
     import shutil
     import tempfile
+    from unittest import mock
 
     passed = [0]
     failed = []
@@ -7461,19 +10303,207 @@ def _self_test_body():
     check("10 more folder(s) not listed" in _join(many["observed"]),
           "and a long list is truncated with a count of what it left out")
 
-    check(decide_pro_version(None, None, None, None, None)["status"] == "Info",
+    p38_none = decide_pro_version(None, None, None, None, False, None, [])
+    check(p38_none["status"] == "Info" and p38_none["measured"] is False,
           "no Pro install found: undetermined, and no verdict on a version "
           "nobody read")
-    check(decide_pro_version("3.4", "3.4.0", "5", "d", "e")["status"] == "Info",
-          "a version is a fact, so this check never carries a verdict")
+    p38_blind = decide_pro_version(None, None, None, None, True, None, [])
+    check(p38_blind["measured"] is False
+          and "could not be read" in p38_blind["observed"],
+          "an executable whose version cannot be read and no registry value "
+          "is undetermined and says so, not a version taken from nowhere")
+    check(decide_pro_version("3.4", "3.4.0", "5", "d", True, "3.4.0.5",
+                             [])["status"] == "Info",
+          "a version that matches the registry is a fact, so it carries no "
+          "verdict")
+
+    p38_update = ("3.8_0_1", "ArcGIS Pro 3.8 Patch 1 (3.8.1)",
+                  "QFE-38-PRO-Update381")
+    p38_mine = decide_pro_version("3.8.0.4371", "3.8.0", "4371",
+                                  "C:\\Program Files\\ArcGIS\\Pro\\", True,
+                                  "3.8.1.4371", [p38_update])
+    check(p38_mine["result"] == "ArcGIS Pro 3.8.1 (file 3.8.1.4371; registry "
+                                "3.8.0; Patch 1 installed).",
+          "a patched 3.8 reports the executable's 3.8.1 and Patch 1, not the "
+          "3.8.0 the registry kept and not the words 'present on disk'  "
+          "<-- pinned defect")
+    check("present on disk" not in p38_mine["result"]
+          + _join(p38_mine["observed"]),
+          "the old placeholder for the file version is gone  "
+          "<-- pinned defect")
+    check("Update 3.8_0_1 = ArcGIS Pro 3.8 Patch 1 (3.8.1) "
+          "(QFE-38-PRO-Update381)" in _join(p38_mine["observed"]),
+          "the Updates entry is listed with its name and QFE id, for display")
+    check("cannot see newer patches offline" in p38_mine["expected"],
+          "the expected line says newer patches are not visible offline")
+    p38_old = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                                 "3.7.2.1", [])
+    check(p38_old["status"] == "Warn" and "3.7" in p38_old["result"]
+          and "3.8" in p38_old["result"] and p38_old["fix"],
+          "an executable from another release than the registry names is "
+          "Warn, with a fix: the install is inconsistent  <-- pinned defect")
+    check(decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                             "3.8.0.4371", [])["status"] == "Info",
+          "the same release in both is not a mismatch")
+    p38_bare = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                                  "3.8.1.4371", [])
+    check("Patch" not in p38_bare["result"]
+          and "no Updates key" in _join(p38_bare["observed"]),
+          "with no Updates key there is no patch line, and the observed "
+          "lines say the key was not there")
+    p38_unread = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", True,
+                                    None, [p38_update])
+    check(p38_unread["result"] == "ArcGIS Pro 3.8.0 (file version not read; "
+                                  "registry 3.8.0).",
+          "an executable whose version could not be read falls back to the "
+          "registry and says the file version was not read")
+    p38_exe_only = decide_pro_version(None, None, None, None, True,
+                                      "3.8.1.4371", [])
+    check(p38_exe_only["status"] == "Info" and p38_exe_only.get("measured") is not False
+          and "registry not read" in p38_exe_only["result"]
+          and p38_exe_only["result"].startswith("ArcGIS Pro 3.8.1"),
+          "the executable alone gives the version, and the result says the "
+          "registry was not read")
+    p38_no_exe = decide_pro_version("3.8.0.4371", "3.8.0", "4371", "d", False,
+                                    None, [])
+    check("ArcGISPro.exe not found" in p38_no_exe["result"]
+          and p38_no_exe["result"].startswith("ArcGIS Pro 3.8.0"),
+          "a registry version with no executable on disk is reported, with "
+          "the missing executable named")
+    p38_ten = decide_pro_version(
+        "3.8.0.1", "3.8.0", "1", "d", True, "3.8.10.1",
+        [("3.8_0_10", "n10", "q10"), ("3.8_0_2", "n2", "q2"),
+         ("3.8_0_1", "n1", "q1")])
+    p38_ten_lines = [line for line in p38_ten["observed"]
+                     if line.startswith("Update ")]
+    check([line.split(" ")[1] for line in p38_ten_lines]
+          == ["3.8_0_1", "3.8_0_2", "3.8_0_10"]
+          and "Patch 10 installed" in p38_ten["result"],
+          "Updates keys are ordered by their numbers, so patch 10 follows "
+          "patch 2 and is the newest  <-- pinned defect")
+    p38_newer = decide_pro_version("3.8.0.1", "3.8.0", "1", "d", True,
+                                   "3.8.2.1", [p38_update])
+    check("Patch" not in p38_newer["result"]
+          and "patch 2 but the newest Updates key for it is patch 1"
+          in _join(p38_newer["observed"]),
+          "an executable newer than the newest Updates key is said to "
+          "disagree, and no patch is claimed")
+    p38_behind = decide_pro_version("3.8.0.1", "3.8.0", "1", "d", True,
+                                    "3.8.1.1", [("3.8_0_2", "n", "q")])
+    check("patch 1 but the newest Updates key for it is patch 2"
+          in _join(p38_behind["observed"]),
+          "an Updates key newer than the executable is said to disagree too")
+    p38_other = decide_pro_version("3.8.0.1", "3.8.0", "1", "d", True,
+                                   "3.8.1.1", [("3.7_0_2", "n", "q")])
+    check("Patch" not in p38_other["result"]
+          and "no Updates key for this release" in _join(p38_other["observed"]),
+          "an Updates key left from an earlier release is not counted as a "
+          "patch of this one")
+    class P38Dll(object):
+        """version.dll with each of the three calls able to fail in turn."""
+        def __init__(self, size=100, info=True, query=True, length=52):
+            self.size, self.info, self.query = size, info, query
+            self.length = length
+
+        def GetFileVersionInfoSizeW(self, path, handle):
+            return self.size
+
+        def GetFileVersionInfoW(self, path, handle, size, buffer):
+            return self.info
+
+        def VerQueryValueW(self, buffer, sub_block, block, length):
+            length._obj.value = self.length
+            return self.query
+
+    def p38_dll(**kwargs):
+        return lambda: P38Dll(**kwargs)
+
+    def p38_boom():
+        raise OSError("version.dll is not there")
+
+    check(read_file_version(p38_dll(size=0), "x") is None
+          and read_file_version(p38_dll(info=False), "x") is None
+          and read_file_version(p38_dll(query=False), "x") is None
+          and read_file_version(p38_dll(length=51), "x") is None,
+          "a file with no version block, a failed read or a block shorter "
+          "than VS_FIXEDFILEINFO has no version")
+    check(read_file_version(p38_boom, "x") is None,
+          "a version.dll that cannot be loaded is no version, not a crash")
+    p38_block = [0xFEEF04BD, 0x10000, 0, 0, (3 << 16) | 8, (1 << 16) | 4371]
+    check(fixed_file_version(p38_block + [0] * 7) == "3.8.1.4371",
+          "the fixed block's two version DWORDs are split into four numbers")
+    check(fixed_file_version([0xDEADBEEF] + p38_block[1:] + [0] * 7) is None,
+          "a block without the VS_FIXEDFILEINFO signature is not trusted")
+    check(pro_release("3.8.0", "3.8.0.4371", "3.8.1.4371") == "3.8.1"
+          and pro_release("3.8.0", "3.8.0.4371", None) == "3.8.0"
+          and pro_release(None, "3.4", None) == "3.4"
+          and pro_release(None, None, "junk") is None,
+          "the release comes from the executable, then RealVersion, then "
+          "Version, and is None when none of them parses")
+
+    def p38_env(exe_version, subkeys=None, install=None):
+        install = install or "C:\\Program Files\\ArcGIS\\Pro\\"
+        exe = install.rstrip("\\") + "\\bin\\ArcGISPro.exe"
+        return FakeEnv(
+            reg={PRO_REG_KEY: {"Version": "3.8.0.4371",
+                               "RealVersion": "3.8.0",
+                               "BuildNumber": "4371",
+                               "InstallDir": install},
+                 PRO_REG_KEY + "\\Updates\\3.8_0_1":
+                     {"Name": "ArcGIS Pro 3.8 Patch 1 (3.8.1)",
+                      "QFE_ID": "QFE-38-PRO-Update381"},
+                 r"HKCU\Software\ESRI\ArcGISPro\Settings":
+                     {"ProductDisplayVersion": "ArcGIS Pro 3.5.2"}},
+            subkeys=subkeys if subkeys is not None
+            else {PRO_REG_KEY + "\\Updates": ["3.8_0_1"]},
+            tree={install.rstrip("\\") + "\\bin":
+                  [("ArcGISPro.exe", 900000, 30, 0, False)]},
+            fileversions={exe: exe_version} if exe_version else {})
+
+    p38_facts = {}
+    p38_live = probe_pro_version(p38_env("3.8.1.4371"), p38_facts)
+    check("3.8.1" in p38_live["result"] and "Patch 1" in p38_live["result"]
+          and p38_facts["pro_release"] == "3.8.1",
+          "this machine's values through the probe: 3.8.1, Patch 1, and the "
+          "release is kept for the checks that need it")
+    check("3.5.2" not in p38_live["result"] + _join(p38_live["observed"]),
+          "the stale display version in the user's registry is never read or "
+          "printed")
+    p38_unread_facts = {}
+    p38_unread_run = probe_pro_version(p38_env(None), p38_unread_facts)
+    check("file version not read" in p38_unread_run["result"]
+          and p38_unread_facts["pro_release"] == "3.8.0",
+          "when the file version cannot be read the probe falls back to "
+          "RealVersion and says so")
+    p38_custom = probe_pro_version(
+        p38_env("3.8.1.4371", install="D:\\Apps\\Pro\\"), {})
+    check("3.8.1" in p38_custom["result"],
+          "the executable is found under a non-default InstallDir")
+    p38_noupd = probe_pro_version(p38_env("3.8.1.4371", subkeys={}), {})
+    check("Patch" not in p38_noupd["result"],
+          "with no Updates subkeys the probe claims no patch")
+    p38_mixed = probe_pro_version(p38_env("3.7.2.1"), {})
+    check(p38_mixed["status"] == "Warn",
+          "an old executable under a newer registry is Warn through the "
+          "probe as well")
+    p38_gp = fake_sick()
+    check("Pro release = 3.8.1" in _join(
+              probe_geoprocessing(p38_gp, {"pro_release": "3.8.1"})["observed"])
+          and "Pro release = 3.4" in _join(
+              probe_geoprocessing(p38_gp, {})["observed"]),
+          "the geoprocessing check judges clones against the release PF-04 "
+          "read from the executable, and falls back to the registry Version "
+          "when PF-04 did not run  <-- pinned defect")
 
     check(decide_rendering(None, {})["status"] == "Info",
           "no settings file: the display settings are undetermined")
-    check(decide_rendering("c", {})["status"] == "Info",
+    check(decide_rendering("c", {"RenderingMode": "DirectX12"})["status"]
+          == "Info",
           "settings read, nothing alarming in them")
     check(decide_rendering("c", {"StereoscopicMode": "FULL"})["status"] == "Warn",
           "stereoscopic mode left on warns")
-    check("<absent>" in "\n".join(decide_rendering("c", {})["observed"]),
+    check(all([n in "\n".join(decide_rendering("c", {})["observed"])
+               for n in ("RenderingMode", "StereoscopicMode", "EnableVSync")]),
           "and every setting it looked for is listed, present or not, so the "
           "report can be diffed against a workstation that is known to be fast")
 
@@ -7512,9 +10542,10 @@ def _self_test_body():
     check(decide_index(0, 0, 12, "s", {})["status"] == "Warn",
           "a dozen cached connections warn")
     check(decide_index(0, 0, 0, "s",
-                       {"IndexNetworkConnections": "True"})["status"] == "Warn",
-          "indexing network connections warns on its own, because it walks the "
-          "share at every startup")
+                       {"IndexNetworkConnections": "True"})["status"] == "Info",
+          "indexing network connections alone is Info: Esri calls it "
+          "time-consuming and does not call it harmful, and the old Warn "
+          "claimed a start-up scan Esri does not state")
 
     nogpu = decide_gpu_preference("e", None)
     check(nogpu["status"] == "Warn",
@@ -8408,11 +11439,18 @@ def _self_test_body():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
+        "PF-38": "Warn", "PF-39": "Info", "PF-47": "Warn",
+        "PF-48": "Warn", "PF-49": "Warn", "PF-50": "Info",
+        "PF-34": "Info", "PF-59": "Warn",
+        "PF-36": "Info", "PF-41": "Warn",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
               "the sick workstation reports %s %s  [got %s]"
               % (cid, expected_run[cid], got.get(cid)))
+    check("file 3.4.0.55405" in [c for c in document["checks"]
+                                 if c["id"] == "PF-04"][0]["result"],
+          "the whole run reads the executable's file version into PF-04")
     check(len(document["checks"]) == len(expected_run),
           "every registered check produced exactly one record")
     check(len(set([c["id"] for c in document["checks"]]))
@@ -8577,6 +11615,251 @@ def _self_test_body():
           "than guessing at a path  <-- pinned defect")
     check(fix_gpu_preference(fake_sick(), [], {}) is None,
           "and so does the graphics fix")
+
+    # ------------------------------------------ where Pro is, and the GPU fix
+    print("-" * 70)
+    print("finding ArcGIS Pro, and the graphics preference")
+    home_dir = r"C:\Users\editor"
+    user_pro = home_dir + r"\AppData\Local\Programs\ArcGIS\Pro"
+    all_users_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+
+    def two_adapters(env):
+        env._subkeys[_norm(DISPLAY_CLASS_KEY)] = [
+            "0000", "0001", "Configuration", "Properties"]
+        env._reg[_norm(DISPLAY_CLASS_KEY + r"\0000")] = {
+            "DriverDesc": "Intel(R) UHD Graphics", "ProviderName": "Intel",
+            "MatchingDeviceId": r"PCI\VEN_8086&DEV_9BC4"}
+        env._reg[_norm(DISPLAY_CLASS_KEY + r"\0001")] = {
+            "DriverDesc": "NVIDIA GeForce RTX 4070", "ProviderName": "NVIDIA",
+            "MatchingDeviceId": RTX_4070[2]}
+        return env
+
+    def gpu_names(env):
+        real = real_gpu_adapters(env)
+        return None if real is None else [a["desc"] for a in real]
+
+    pro38 = fake_sick()
+    pro38._reg[_norm(PRO_REG_KEY)] = {
+        "Version": "3.8.0.4371", "RealVersion": "3.8.0",
+        "BuildNumber": "4371", "InstallDir": "C:\\Program Files\\ArcGIS\\Pro\\",
+        "PythonCondaEnv": "arcgispro-py3"}
+    pro38._fileversions[_norm(all_users_exe)] = "3.8.0.4371"
+    pro38_facts = {}
+    pro38_check = probe_pro_version(pro38, pro38_facts)
+    check(pro38_check["result"]
+          == "ArcGIS Pro 3.8.0 (file 3.8.0.4371; registry 3.8.0)."
+          and "BuildNumber = 4371" in pro38_check["observed"]
+          and pro38_facts["pro_release"] == "3.8.0",
+          "Pro 3.8.0.4371 is read as release 3.8.0, build 4371, from the "
+          "Version, RealVersion and BuildNumber values")
+    check("Version = 3.8.0.4371" in pro38_check["observed"]
+          and "InstallDir = C:\\Program Files\\ArcGIS\\Pro\\"
+          in pro38_check["observed"],
+          "and the report keeps the four-part version and the InstallDir, "
+          "trailing backslash and all")
+    check(pro38_facts["pro_exe"] == all_users_exe,
+          "an InstallDir with a trailing backslash resolves to bin\\ArcGISPro.exe "
+          "without a doubled separator")
+
+    per_user = fake_sick()
+    per_user._reg.pop(_norm(PRO_REG_KEY))
+    per_user._reg[_norm(PRO_USER_KEY)]["InstallDir"] = user_pro
+    per_user._tree.pop(_norm(r"C:\Program Files\ArcGIS\Pro\bin"))
+    per_user._tree[_norm(user_pro + r"\bin")] = (
+        user_pro + r"\bin", [("ArcGISPro.exe", 900000, 30, 0, False)])
+    check(pro_exe_path(per_user) == user_pro + r"\bin\ArcGISPro.exe",
+          "no all-users key and a per-user InstallDir: Pro is found under the "
+          "per-user key  <-- pinned defect")
+    custom_dir = r"D:\Apps\ArcGIS\Pro"
+    per_user._reg[_norm(PRO_USER_KEY)]["InstallDir"] = custom_dir
+    per_user._tree[_norm(custom_dir + r"\bin")] = (
+        custom_dir + r"\bin", [("ArcGISPro.exe", 900000, 30, 0, False)])
+    check(pro_exe_path(per_user) == custom_dir + r"\bin\ArcGISPro.exe",
+          "a per-user InstallDir outside every default folder is found from "
+          "the registry alone  <-- pinned defect")
+    per_user._reg[_norm(PRO_USER_KEY)].pop("InstallDir")
+    check(pro_exe_path(per_user) == user_pro + r"\bin\ArcGISPro.exe",
+          "with no InstallDir anywhere, the per-user default folder is "
+          "searched too  <-- pinned defect")
+    per_user._reg[_norm(PRO_USER_KEY)]["InstallDir"] = user_pro
+    per_user._fileversions[_norm(user_pro + r"\bin\ArcGISPro.exe")] = (
+        "3.4.0.55405")
+    per_user_run = run(per_user, opts_with())
+    check(user_pro in by_id(per_user_run["checks"], "PF-11")["observed"]
+          and by_id(per_user_run["checks"], "PF-11")["status"] == "Warn",
+          "a per-user install is judged at its own path, not at the Program "
+          "Files default  <-- pinned defect")
+    check(by_id(per_user_run["checks"], "PF-04")["measured"] is not False
+          and "file 3.4.0.55405" in by_id(per_user_run["checks"],
+                                          "PF-04")["result"],
+          "and PF-04 no longer says Pro is not installed: it reads the file "
+          "version of the per-user exe")
+    check(pro_reg(per_user, "InstallDir") == user_pro,
+          "the version values fall back to the per-user key the same way")
+    per_user._reg[_norm(PRO_USER_KEY)]["RealVersion"] = "3.4.0"
+    per_user._fileversions.clear()
+    per_user_facts = {}
+    probe_pro_version(per_user, per_user_facts)
+    check(per_user_facts["pro_release"] == "3.4.0",
+          "with no readable file version, the release PF-30 reads comes from "
+          "the per-user RealVersion, not from an all-users key that is not "
+          "there  <-- pinned defect")
+
+    both_keys = fake_sick()
+    both_keys._reg[_norm(PRO_USER_KEY)]["InstallDir"] = user_pro
+    both_keys._tree[_norm(user_pro + r"\bin")] = (
+        user_pro + r"\bin", [("ArcGISPro.exe", 900000, 30, 0, False)])
+    check(pro_exe_path(both_keys) == all_users_exe,
+          "with both keys set, the all-users install wins")
+    check(len(pro_exe_candidates(both_keys))
+          == len(set([c.lower() for c in pro_exe_candidates(both_keys)])),
+          "and no candidate path is listed twice")
+    absent_pro = FakeEnv(envvars={}, tree={})
+    check(pro_exe_path(absent_pro) == DEFAULT_PRO_EXE,
+          "with no key and no file, the default path is the one named in the "
+          "message")
+
+    no_pro = fake_sick()
+    no_pro._procs = []
+    no_pro._tree.pop(_norm(r"C:\Program Files\ArcGIS\Pro\bin"))
+    no_pro_run = run(no_pro, opts_with(apply=True))
+    no_pro_gpu = by_id(no_pro_run["checks"], "PF-11")
+    check(no_pro_gpu["status"] == "Info" and no_pro_gpu["measured"] is False
+          and not no_pro_gpu.get("autofixable"),
+          "Pro's exe missing gives PF-11 Info, unmeasured, with no fix "
+          "offered  <-- pinned defect")
+    check([n for n in no_pro_run["notes"] if n.startswith("skip [AP-02]")]
+          and "AP-02" not in [r["id"] for r in no_pro_run["applied"]]
+          and not [w for w in no_pro.written if w[0] == GPU_PREFERENCE_KEY],
+          "and --apply refuses AP-02 and writes no preference for a program "
+          "that is not there  <-- pinned defect")
+    check(fix_gpu_preference(no_pro, [], {"pro_exe": all_users_exe}) is None
+          and not [w for w in no_pro.written if w[0] == GPU_PREFERENCE_KEY],
+          "the fix itself also declines a missing exe, in case the gate is "
+          "ever bypassed  <-- pinned defect")
+
+    check(gpu_names(_sick_machine()) is None,
+          "an unreadable display class key is None, not zero adapters")
+    check(gpu_names(two_adapters(fake_sick()))
+          == ["Intel(R) UHD Graphics", "NVIDIA GeForce RTX 4070"],
+          "the display class key lists its four-digit adapters and skips the "
+          "Configuration and Properties subkeys")
+    virtual = fake_sick()
+    virtual._subkeys[_norm(DISPLAY_CLASS_KEY)] = ["0000", "0001", "0002"]
+    for number, desc, device in (
+            ("0000", "NVIDIA GeForce RTX 4070", RTX_4070[2]),
+            ("0001", "Virtual Display Driver", r"Root\MttVDD"),
+            ("0002", "Microsoft Remote Display Adapter", r"SWD\RemoteDisplay")):
+        virtual._reg[_norm(DISPLAY_CLASS_KEY + "\\" + number)] = {
+            "DriverDesc": desc, "MatchingDeviceId": device}
+    check(gpu_names(virtual) == ["NVIDIA GeForce RTX 4070"],
+          "a virtual display and a remote display adapter are not counted "
+          "as graphics cards, as on a machine with a virtual monitor "
+          "driver  <-- pinned defect")
+    basic = FakeEnv(subkeys={DISPLAY_CLASS_KEY: ["0000"]},
+                    reg={DISPLAY_CLASS_KEY + r"\0000":
+                         {"DriverDesc": "Microsoft Basic Display Adapter"}})
+    check(gpu_names(basic) == [],
+          "a machine with only the Basic Display Adapter has no hardware "
+          "adapter: an empty list, not None")
+    blank = FakeEnv(subkeys={DISPLAY_CLASS_KEY: ["0000", "0001"]},
+                    reg={DISPLAY_CLASS_KEY + r"\0000": {"DriverDesc": ""},
+                         DISPLAY_CLASS_KEY + r"\0001":
+                         {"DriverDesc": "NVIDIA GeForce RTX 4070",
+                          "MatchingDeviceId": RTX_4070[2]}})
+    check(gpu_names(blank) == ["NVIDIA GeForce RTX 4070"],
+          "a display subkey with an empty DriverDesc is skipped, not "
+          "listed as an unnamed adapter")
+    check(gpu_names(FakeEnv(
+              subkeys={DISPLAY_CLASS_KEY: ["0000"]},
+              reg={DISPLAY_CLASS_KEY + r"\0000": {"DriverDesc": ""}})) is None,
+          "display subkeys that all lack a DriverDesc are None, not zero "
+          "adapters")
+    vmware = FakeEnv(subkeys={DISPLAY_CLASS_KEY: ["0000"]},
+                     reg={DISPLAY_CLASS_KEY + r"\0000":
+                          {"DriverDesc": "VMware SVGA 3D",
+                           "ProviderName": "VMware, Inc.",
+                           "MatchingDeviceId": r"PCI\VEN_15AD&DEV_0405"}})
+    check(gpu_names(vmware) == [],
+          "a hypervisor's emulated card is not a graphics card, though it "
+          "sits on the PCI bus  <-- pinned defect")
+
+    one_card = decide_gpu_preference("e", None, adapters=["NVIDIA"])
+    check(one_card["status"] == "Info" and not one_card.get("autofixable"),
+          "one hardware adapter and no preference is Info with no fix: there "
+          "is no other card to choose  <-- pinned defect")
+    check(decide_gpu_preference("e", "GpuPreference=1;",
+                                adapters=["NVIDIA"])["status"] == "Info",
+          "and one adapter stays Info whatever value is stored")
+    check(decide_gpu_preference("e", None, adapters=[])["status"] == "Info",
+          "no hardware adapter at all is Info too, explaining the software "
+          "rendering")
+    check(decide_gpu_preference("e", None, adapters=["A", "B"])["status"]
+          == "Warn",
+          "two adapters and no preference still warns: the hybrid laptop "
+          "case")
+    check(decide_gpu_preference("e", None, adapters=None)["status"] == "Warn",
+          "an adapter count that could not be read keeps the earlier warning "
+          "rather than claiming a single card")
+    check(decide_gpu_preference("e", None, exe_found=False,
+                                adapters=["A", "B"])["status"] == "Info",
+          "a missing exe is Info before the adapter count is considered")
+    flags_only = decide_gpu_preference("e", "SwapEffectUpgradeEnable=1;",
+                                       adapters=["A", "B"])
+    check(flags_only["status"] == "Warn" and flags_only["autofixable"]
+          and "other than high performance" not in flags_only["result"],
+          "a value with other flags but no GpuPreference is reported as "
+          "unset, not as a different graphics option  <-- pinned defect")
+    check(decide_gpu_preference(
+              "e", "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+              adapters=["A", "B"])["status"] == "Pass",
+          "GpuPreference=2 among other flags passes")
+
+    check(merge_gpu_preference(None) == "GpuPreference=2;",
+          "with no value the preference is just GpuPreference=2;")
+    check(merge_gpu_preference("SwapEffectUpgradeEnable=1;")
+          == "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+          "another flag survives the merge  <-- pinned defect")
+    check(merge_gpu_preference("GpuPreference=1;SwapEffectUpgradeEnable=1;")
+          == "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+          "power saving is replaced and the other flag kept, with no "
+          "second GpuPreference")
+    check(merge_gpu_preference("gpupreference=2")
+          == "GpuPreference=2;",
+          "an existing preference is matched without case or a trailing "
+          "semicolon")
+
+    merged = two_adapters(fake_sick())
+    merged._procs = []
+    merged._reg[_norm(GPU_PREFERENCE_KEY)] = {
+        all_users_exe: "SwapEffectUpgradeEnable=1;"}
+    merged_run = run(merged, opts_with(apply=True))
+    check(merged._reg[_norm(GPU_PREFERENCE_KEY)][all_users_exe]
+          == "SwapEffectUpgradeEnable=1;GpuPreference=2;",
+          "--apply merges GpuPreference=2; into the stored value and "
+          "SwapEffectUpgradeEnable=1; survives  <-- pinned defect")
+    merged_undo = [r["undo"] for r in merged_run["applied"]
+                   if r["id"] == "AP-02"][0]
+    check('/d "SwapEffectUpgradeEnable=1;"' in merged_undo,
+          "and the undo restores the whole previous value, flags included")
+
+    single = fake_sick()
+    single._procs = []
+    single._subkeys[_norm(DISPLAY_CLASS_KEY)] = ["0000", "0001"]
+    single._reg[_norm(DISPLAY_CLASS_KEY + r"\0000")] = {
+        "DriverDesc": "NVIDIA GeForce RTX 4070",
+        "MatchingDeviceId": RTX_4070[2]}
+    single._reg[_norm(DISPLAY_CLASS_KEY + r"\0001")] = {
+        "DriverDesc": "Virtual Display Driver"}
+    single_run = run(single, opts_with(apply=True))
+    check(by_id(single_run["checks"], "PF-11")["status"] == "Info"
+          and "PF-11" not in single_run["fixable"],
+          "a one-card machine gets Info and no fix offered for PF-11  "
+          "<-- pinned defect")
+    check([n for n in single_run["notes"] if n.startswith("skip [AP-02]")]
+          and not [w for w in single.written if w[0] == GPU_PREFERENCE_KEY],
+          "and --apply writes no graphics preference on it  "
+          "<-- pinned defect")
     vanished = [make_check("DL-00", "c", "t", "Pass", "measured", dataloss=True),
                 make_check("DL-12", "c", "t", "Pass", "measured", dataloss=True),
                 make_check("PF-06", "c", "t", "Warn", "measured", fix="f",
@@ -8760,9 +12043,10 @@ def _self_test_body():
     bare_status = dict([(c["id"], c["status"]) for c in bare["checks"]])
     check(len(bare["checks"]) == len(expected_run),
           "a machine that answers nothing still produces every record")
-    check(exit_code(bare["checks"]) == 1,
-          "and exits 1, not 2: nothing it could still measure bears on lost "
-          "edits")
+    check(exit_code(bare["checks"]) == 3,
+          "and exits 3, not 1 or 2: it found nothing and measured nothing, "
+          "because a graphics warning for a Pro that is not installed was a "
+          "verdict on something nobody found  <-- pinned defect")
     check(bare["act_first"] == [],
           "nothing is promoted to the act-first list off an unread machine  "
           "<-- pinned defect")
@@ -8771,11 +12055,11 @@ def _self_test_body():
     check(bare_status["DL-06"] == "Info", "unreadable redirection is Info")
     check(bare_status["PF-15"] == "Info", "an unreadable power plan is Info")
     check(sorted([cid for cid, status in bare_status.items()
-                  if status in DETERMINED]) == ["DL-12", "PF-11"],
-          "exactly two checks can still answer on a machine that reads back "
-          "nothing: whether Pro is open, and a graphics preference whose "
-          "absence IS the finding. Every other check reports Info or Skipped "
-          "rather than a verdict  <-- pinned defect")
+                  if status in DETERMINED]) == ["DL-12"],
+          "exactly one check can still answer on a machine that reads back "
+          "nothing: whether Pro is open. The graphics preference is Info "
+          "with no Pro to set it for. Every other check reports Info or "
+          "Skipped rather than a verdict  <-- pinned defect")
     check(bare_status["DL-00"] == "Info",
           "the account check is Info when no profile folder can be found: "
           "it was a Pass that said no other account had Pro data, off a "
@@ -9249,6 +12533,8 @@ def _self_test_body():
               "a file is read")
         check(live.read_text(os.path.join(root, "nope")) is None,
               "and a missing one reads as None rather than raising")
+        check(live.read_text(os.path.join(root, "a.txt"), 2) == "he",
+              "a read can be bounded, and a longer file comes back cut off")
 
         live.rename(sub, sub + "-aside")
         check(live.isdir(sub + "-aside") and not live.isdir(sub),
@@ -9302,6 +12588,26 @@ def _self_test_body():
     guid, plan_name = live.power_plan()
     check((guid is None) == (plan_name is None),
           "and the power plan answers both parts or neither")
+    live_version = live.file_version(sys.executable)
+    check(live_version is None
+          or re.match(r"^\d+\.\d+\.\d+\.\d+$", live_version) is not None,
+          "a file version read answers four numbers or None, on either "
+          "platform, and never a traceback")
+    check(live.windows is False or live_version is not None,
+          "on Windows the running interpreter has a readable file version")
+    version_dir = tempfile.mkdtemp(prefix="prostall-version-")
+    try:
+        check(live.file_version(os.path.join(version_dir, "no-such.exe"))
+              is None, "a file that does not exist has no version")
+        live_plain = os.path.join(version_dir, "plain.txt")
+        with open(live_plain, "w") as handle:
+            handle.write("no version resource in here")
+        check(live.file_version(live_plain) is None
+              and live.file_version("") is None,
+              "a file with no version resource, and an empty path, answer "
+              "None")
+    finally:
+        shutil.rmtree(version_dir, ignore_errors=True)
 
     # The same reads with the platform switched off, so both hosts walk the
     # branch the other one takes.
@@ -9312,6 +12618,7 @@ def _self_test_body():
           and offline.processes("ArcGISPro.exe") is None
           and offline.network_drives() == []
           and offline.memory() == (None, None)
+          and offline.file_version(sys.executable) is None
           and offline.power_plan() == (None, None),
           "off Windows every Windows read answers absence, never a guess")
     check(offline.defender_preferences()[0] is None
@@ -11170,6 +14477,343 @@ def _self_test_body():
         finally:
             shutil.rmtree(box, ignore_errors=True)
 
+    # ------------------------------ Pro 3.8 settings: names and sources
+    print("-" * 70)
+    print("settings sources: user.config names, the administrator file")
+    admin, admin_bad = parse_settings_config(ADMIN_SETTINGS_XML)
+    check(not admin_bad and admin == {
+        ("Display", "RenderingMode"): ("DirectX", True),
+        ("Display", "StereoscopicMode"): ("Off", False),
+        ("Display", "LocalCacheFolderPath"):
+            (r"%LOCALAPPDATA%\AdminCache", False),
+        ("MapAndScene", "ManageFeatureCaching"): ("true", False),
+        ("Catalog", "IndexNetworkConnections"): ("true", False)},
+          "the administrator file is read with Esri's namespace: section, "
+          "name, raw value and whether it is locked")
+    check(parse_settings_config("") == ({}, True)
+          and parse_settings_config("  \n") == ({}, True),
+          "an empty administrator file is not a ProSettings document, so it "
+          "is named as unreadable instead of read as no overrides")
+    check(parse_settings_config("<ArcGISProSettings")
+          == ({}, True),
+          "a malformed administrator file is unreadable, not empty")
+    check(parse_settings_config(
+              "<ArcGISProSettings><Display><RenderingMode>X</RenderingMode>"
+              "</Display></ArcGISProSettings>") == ({}, True),
+          "a file with no Esri namespace is unreadable: the names are matched "
+          "with the namespace, so none of them would be found")
+    check(parse_settings_config(
+              "<ArcGISProSettings xmlns='http://schemas.esri.com/ProSettings'>"
+              "<Other xmlns='urn:x'><A>1</A></Other>"
+              "<Display><RenderingMode>A</RenderingMode>"
+              "<RenderingMode isLocked='TRUE'>B</RenderingMode>"
+              "<x:Foo xmlns:x='urn:x'>2</x:Foo></Display>"
+              "</ArcGISProSettings>")
+          == ({("Display", "RenderingMode"): ("A", False)}, False),
+          "elements outside Esri's namespace are ignored and the first of a "
+          "duplicate wins")
+    check(parse_settings_config(
+              "<ArcGISProSettings xmlns='http://schemas.esri.com/ProSettings'>"
+              "<Display><RenderingMode isLocked=' True '/></Display>"
+              "</ArcGISProSettings>")
+          == ({("Display", "RenderingMode"): ("", True)}, False),
+          "an empty element is an empty value, and a lock flag is read "
+          "without regard to case or spaces")
+    check(parse_user_config(USER_CONFIG_38_XML)
+          == {"PortalProjectOfflineLocationClearCacheOnClose": "True",
+              "CreateProjectBackups": "True"},
+          "a setting whose tag wraps over two lines is read the same as one "
+          "on a single line")
+
+    locked = {("Display", "StereoscopicMode"): ("Full", True)}
+    def line(name, user, admin_values):
+        return setting_line(name, user, admin_values, "c", "ok")
+
+    check(line("StereoscopicMode", {"StereoscopicMode": "Off"}, locked)
+          == ("Full", "StereoscopicMode = Full  (set by administrator, locked "
+              "(user.config holds Off, overridden))"),
+          "a locked administrator value overrides the user's and says so")
+    check(line("StereoscopicMode", {"StereoscopicMode": "Off"},
+               {("Display", "StereoscopicMode"): ("Full", False)})
+          == ("Off", "StereoscopicMode = Off  (user.config; administrator "
+              "default Full, not locked)"),
+          "an unlocked administrator value is a default for new installs: the "
+          "user's value wins and the default is shown beside it")
+    check(line("StereoscopicMode", {},
+               {("Display", "StereoscopicMode"): ("Full", False)})
+          == ("Full", "StereoscopicMode = Full  (set by administrator)"),
+          "an unlocked administrator value is used when user.config does not "
+          "store the setting")
+    check(line("StereoscopicMode", {"StereoscopicMode": "Full"}, locked)
+          == ("Full", "StereoscopicMode = Full  (set by administrator, "
+              "locked)"),
+          "an administrator value equal to the user's adds no note")
+    check(line("StereoscopicMode", {"StereoscopicMode": "Off"}, {})
+          == ("Off", "StereoscopicMode = Off  (user.config)")
+          and setting_line("StereoscopicMode", {}, None, None, "absent")[0]
+          is None,
+          "with no administrator file the user's value is used, and with "
+          "neither the answer is none")
+    check(line("EnableVSync", {"EnableVSync": "True"}, locked)
+          == ("True", "EnableVSync = True  (user.config)"),
+          "a setting with no administrator section is read from user.config "
+          "only")
+    check(setting_line("ManageFeatureCaching", {}, {}, None, "absent")
+          == (None, "ManageFeatureCaching = <absent>"),
+          "<absent> is printed only when neither source could be read")
+    check(setting_line("ManageFeatureCaching", {}, {}, "c", "ok")
+          == (None, "ManageFeatureCaching: not stored in user.config, not "
+              "set by administrator (Esri default false)"),
+          "a setting both readable sources lack is not stored, not absent  "
+          "<-- pinned defect")
+    check(setting_line("RenderingMode", {}, {}, "c", "unreadable")[1]
+          == "RenderingMode: not stored in user.config, the administrator "
+             "file is unreadable",
+          "an administrator file that could not be parsed is named, and no "
+          "default is claimed for a setting that has none")
+    check(setting_line("ManageFeatureCaching", {}, {}, None, "ok")[1]
+          == "ManageFeatureCaching: not set by administrator (Esri default "
+             "false)",
+          "with no user.config the administrator file alone is named")
+    check(setting_line("RenderingMode", None, {}, "c", "absent")[1]
+          == "RenderingMode: user.config could not be read or parsed",
+          "a user.config that could not be parsed is named as unread, not as "
+          "a file that lacks the setting  <-- pinned defect")
+    unread_rendering = decide_rendering("c", None, admin, "ok")
+    check(unread_rendering.get("measured", True) is not False
+          and "RenderingMode = DirectX  (set by administrator, locked)"
+          in unread_rendering["observed"],
+          "an unreadable user.config still reports the administrator's "
+          "display settings")
+    check(decide_index(0, 0, 0, "s", None, admin, "ok", "c")["status"]
+          == "Info"
+          and "network" in decide_index(0, 0, 0, "s", None, admin, "ok",
+                                        "c")["result"],
+          "an unreadable user.config still reports the administrator's "
+          "index setting")
+
+    # PF-05
+    view = lambda d: make_check(**d)
+    r36 = view(decide_rendering(r"C:\u\3.6.0.0\user.config",
+                                parse_user_config(USER_CONFIG_36_XML)))
+    check(r36["measured"] and r36["status"] == "Info"
+          and "RenderingMode = DirectX12  (user.config)" in r36["observed"],
+          "a 3.6 user.config shows RenderingMode, the name Pro 3.5 and later "
+          "write  <-- pinned defect")
+    check("version folder 3.6.0.0" in r36["observed"],
+          "and the report says which version folder it read")
+    r38 = view(decide_rendering(r"C:\u\3.8.0.0\user.config",
+                                parse_user_config(USER_CONFIG_38_XML)))
+    check(r38["status"] == "Info" and r38["measured"] is False
+          and "nothing unusual" not in r38["result"]
+          and "outside user.config" in r38["result"]
+          and "Project > Options > Display" in r38["result"]
+          and "RenderingMode: not stored in user.config" in r38["observed"],
+          "a 3.8 user.config holds no display setting, so PF-05 is Info and "
+          "unmeasured and never says nothing unusual  <-- pinned defect")
+    check("stable driver" not in r36["expected"],
+          "the expected text no longer promises a stable driver path")
+    check(view(decide_rendering(r"C:\u\user.config",
+                                {"RenderingEngine": "DirectX11"}))["measured"],
+          "the older RenderingEngine name still counts as a display setting")
+    stereo = view(decide_rendering(None, {}, locked, "ok"))
+    check(stereo["status"] == "Warn" and "administrator" in stereo["detail"]
+          and "(Full)" in stereo["result"],
+          "stereoscopic mode set by the administrator warns even with no "
+          "user.config")
+    over = view(decide_rendering(r"C:\u\user.config",
+                                 {"StereoscopicMode": "Off"}, locked, "ok"))
+    check(over["status"] == "Warn" and "overridden" in over["observed"],
+          "a locked administrator value overrides the user's Off")
+    check(view(decide_rendering(r"C:\u\user.config", {},
+                                {("Display", "RenderingMode"): ("DirectX",
+                                                                False)},
+                                "ok"))["measured"],
+          "an administrator RenderingMode of DirectX is shown as it is, not "
+          "compared with a list: Vulkan and DirectX are both valid")
+    check(view(decide_rendering(None, {}, {}, "ok"))["measured"] is False,
+          "no user.config and an administrator file with no display setting "
+          "is unmeasured")
+
+    # PF-08
+    net = view(decide_index(0, 0, 0, "s", {}, admin, "ok", "c"))
+    check(net["status"] == "Info" and "time-consuming" in net["result"]
+          and "Project > Options > Indexing" in net["fix"]
+          and "EnableIndexing" in net["fix"]
+          and "IndexNetworkConnections = true  (set by administrator)"
+          in net["observed"],
+          "the administrator's lower-case true is read, and network indexing "
+          "is Info with the current menu path")
+    both = view(decide_index(0, 0, 12, "s", {"IndexNetworkConnections": "True"}))
+    check(both["status"] == "Warn" and "network folders" in both["result"]
+          and "12 cached connection files" in both["result"],
+          "many connection copies still warn, and the result names both causes")
+    off = view(decide_index(0, 0, 0, "s", {"IndexNetworkConnections": "False"},
+                            config_path="c"))
+    check(off["status"] == "Info" and "look normal" in off["result"],
+          "an index setting that was read as off looks normal")
+    gone = view(decide_index(0, 0, 0, "s", {}, config_path="c"))
+    check(gone["status"] == "Info" and "look normal" not in gone["result"]
+          and "could not be confirmed" in gone["result"]
+          and "not stored in user.config" in gone["observed"]
+          and "Esri default false" in gone["observed"],
+          "an index setting that no source holds is not stored, never normal  "
+          "<-- pinned defect")
+
+    # PF-27
+    sym = lambda *a, **kw: view(decide_symbology(*a, **kw))
+    check("ManageFeatureCaching = true  (set by administrator)"
+          in sym({}, admin, "ok", "c")["observed"],
+          "PF-27 reads ManageFeatureCaching from the administrator file and "
+          "names it as the source")
+    check("ManageFeatureCaching = True  (user.config)"
+          in sym({"ManageFeatureCaching": "True"}, None, "absent",
+                 "c")["observed"],
+          "and from user.config when an older file holds it")
+    check("not set by administrator (Esri default false)"
+          in sym({}, {}, "ok", "c")["observed"],
+          "an administrator file that lacks it says so, with Esri's default  "
+          "<-- pinned defect")
+    check("ManageFeatureCaching = <absent>" in sym({})["observed"],
+          "with neither source readable the value is <absent>")
+    check(sym({}, {}, "ok", "c")["status"] == "Info",
+          "and PF-27 stays Info whatever the value")
+
+    # PF-30
+    gpc = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
+        pro_version="3.8", cache_path=r"C:\c", gp_files=[], python_vars=[],
+        active_env="arcgispro-py3", clones=[], history=None), **kw)))
+    nofile = gpc()
+    check(nofile["status"] == "Pass"
+          and r"none found in C:\c" in nofile["observed"]
+          and "no geoprocessing cache file yet" not in nofile["observed"],
+          "no geoprocessing cache file is reported as none found in the "
+          "folder and is never a cause for a Warn  <-- pinned defect")
+    check(r"none found in C:\c (set by administrator)"
+          in gpc(cache_source="set by administrator")["observed"],
+          "and an administrator-set cache folder is labelled")
+    check(r"C:\c (set by administrator)  1 geoprocessing cache file"
+          in gpc(cache_source="set by administrator",
+                 gp_files=[("g0.A.cache", 9, 1.0)])["observed"],
+          "including when the folder holds cache files")
+
+    def admin_env(xml, user_xml=USER_CONFIG_38_XML):
+        env = fake_healthy()
+        env._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+            "AdminSettingsPath": r"C:\Admin"}
+        env._tree[_norm(r"C:\Admin")] = (
+            r"C:\Admin", [("Pro.settingsConfig", 900, 1, 0, False)])
+        env._text[_norm(r"C:\Admin\Pro.settingsConfig")] = xml
+        env._text[_norm(r"C:\Users\editor\user.config")] = user_xml
+        return env
+
+    def gp_of(env):
+        return by_id(run(env, opts_with())["checks"], "PF-30")
+
+    check(r"'^g\d+\..+\.cache$'" in _GP_FILES
+          and r"'^g\d*\.cache$'" not in _GP_FILES,
+          "the cleanup script moves the same g<N>.<hash>.cache files the "
+          "check counts, not a name no Pro writes  <-- pinned defect")
+    cache_dir = r"C:\Users\editor\AppData\Local\ESRI\Local Caches"
+    named = fake_healthy()
+    named._tree[_norm(cache_dir)] = (cache_dir, [
+        ("g0.5D0326377D0E.cache", 100, 1, 0, False),
+        ("g2.36A62F0D.cache", 100, 1, 0, False),
+        ("g1.cache", 100, 1, 0, False), ("other.cache", 100, 1, 0, False),
+        ("gx.1.cache", 100, 1, 0, False)])
+    check("2 geoprocessing cache file(s)" in gp_of(named)["observed"],
+          "the real g<N>.<hash>.cache names are matched, and names that do "
+          "not follow that shape are not  <-- pinned defect")
+    empty = fake_healthy()
+    empty._tree[_norm(cache_dir)] = (cache_dir, [("notes.txt", 5, 1, 0, False)])
+    check(gp_of(empty)["status"] == "Pass"
+          and "none found in" in gp_of(empty)["observed"],
+          "a cache folder with no geoprocessing cache file does not warn")
+    aenv = admin_env(ADMIN_SETTINGS_XML)
+    admin_cache = r"C:\Users\editor\AppData\Local\AdminCache"
+    aenv._tree[_norm(admin_cache)] = (admin_cache,
+                                      [("g0.ABC123.cache", 10, 1, 0, False)])
+    found = gp_of(aenv)
+    check(admin_cache + " (set by administrator)  1 geoprocessing cache"
+          in found["observed"],
+          "the administrator's LocalCacheFolderPath, with its variables "
+          "expanded, is the folder searched")
+    blank = admin_env(ADMIN_SETTINGS_XML.replace(
+        r"%LOCALAPPDATA%\AdminCache", ""))
+    check("(set by administrator)" not in gp_of(blank)["observed"],
+          "an empty administrator cache path falls back to the cache folder "
+          "from the registry")
+
+    # the full run, per version of Pro
+    e38 = admin_env("<not xml", USER_CONFIG_38_XML)
+    e38._reg[_norm(r"HKCU\Software\ESRI\ArcGISPro\Settings")][
+        "RenderingEngine"] = "DirectX12"
+    rec = run(e38, opts_with())["checks"]
+    pf05, pf08, pf27 = by_id(rec, "PF-05"), by_id(rec, "PF-08"), \
+        by_id(rec, "PF-27")
+    check(pf05["status"] == "Info" and pf05["measured"] is False
+          and "DirectX12" not in pf05["observed"],
+          "a 3.8 profile gives PF-05 Info unmeasured, and the undocumented "
+          "HKCU RenderingEngine value is never read")
+    check("administrator file is unreadable" in pf27["observed"]
+          and "not stored in user.config" in pf27["observed"]
+          and "could not be confirmed" in pf08["result"],
+          "PF-08 and PF-27 report the settings as not stored, and name an "
+          "administrator file that did not parse")
+    e36 = admin_env(ADMIN_SETTINGS_XML, USER_CONFIG_36_XML)
+    rec = run(e36, opts_with())["checks"]
+    check("RenderingMode = DirectX  (set by administrator, locked (user.config "
+          "holds DirectX12, overridden))" in by_id(rec, "PF-05")["observed"]
+          and "ManageFeatureCaching = true  (set by administrator)"
+          in by_id(rec, "PF-27")["observed"]
+          and by_id(rec, "PF-08")["status"] == "Info",
+          "a locked administrator RenderingMode overrides the 3.6 user.config "
+          "in a whole run, and PF-27 reads ManageFeatureCaching from the file")
+
+    # the administrator file and the version folder
+    check(admin_settings(fake_healthy()) == ({}, "absent"),
+          "no AdminSettingsPath means no administrator file, which is not a "
+          "finding")
+    nofile_env = fake_healthy()
+    nofile_env._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+        "AdminSettingsPath": r"C:\Nowhere"}
+    check(admin_settings(nofile_env) == ({}, "absent"),
+          "a folder with no Pro.settingsConfig in it is absent too")
+    ok_env = admin_env(ADMIN_SETTINGS_XML)
+    ok_env._reg[_norm(PRO_REG_KEY + r"\Settings")] = {
+        "AdminSettingsPath": "%SystemDrive%\\Admin\\"}
+    ok_env._env["SystemDrive"] = "C:"
+    check(admin_settings(ok_env) == (admin, "ok"),
+          "the folder is expanded and a trailing backslash does not matter")
+    locked_env = admin_env(ADMIN_SETTINGS_XML)
+    del locked_env._text[_norm(r"C:\Admin\Pro.settingsConfig")]
+    check(admin_settings(locked_env) == ({}, "unreadable"),
+          "a file that is there but cannot be read is unreadable, not absent")
+
+    versions = FakeEnv(
+        envvars={"APPDATA": r"C:\A"},
+        reg={PRO_REG_KEY: {"Version": "3.8.0.4371", "RealVersion": "3.8.0"}},
+        tree={r"C:\A\Esri": [("ArcGISPro_StrongName_abc", 0, 0, 0, True)],
+              r"C:\A\Esri\ArcGISPro_StrongName_abc": [
+                  ("3.8.0.0", 0, 0, 0, True), ("3.6.0.0", 0, 0, 0, True)],
+              r"C:\A\Esri\ArcGISPro_StrongName_abc\3.8.0.0":
+                  [("user.config", 900, 5, 0, False)],
+              r"C:\A\Esri\ArcGISPro_StrongName_abc\3.6.0.0":
+                  [("user.config", 900, 1, 0, False)]})
+    check("3.8.0.0" in user_config_path(versions),
+          "the folder for the installed Pro release is read even when an "
+          "older release's file was written more recently  <-- pinned defect")
+    versions._reg[_norm(PRO_REG_KEY)] = {"Version": "3.9.0.1"}
+    check("3.6.0.0" in user_config_path(versions),
+          "and with no folder for the installed release the newest is used")
+    del versions._reg[_norm(PRO_REG_KEY)]
+    check("3.6.0.0" in user_config_path(versions),
+          "as it is when the installed release is unknown")
+    versions._reg[_norm(PRO_USER_KEY)] = {"RealVersion": "3.8.0"}
+    check("3.8.0.0" in user_config_path(versions),
+          "a per-user Pro install's release picks its version folder too  "
+          "<-- pinned defect")
+
     # --------------------------------- geoprocessing and database start-up
     print("-" * 70)
     print("geoprocessing and database start-up")
@@ -11179,7 +14823,7 @@ def _self_test_body():
           "an environment's release is read from its conda-meta record names, "
           "without starting its Python")
     gp = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
-        pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.cache", 9, 1.0)],
+        pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.5D0326377D0E.cache", 9, 1.0)],
         python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
         **kw)))
     check(gp()["status"] == "Pass", "a clean setup passes")
@@ -11207,6 +14851,12 @@ def _self_test_body():
           and "release" in no_release["result"],
           "clones with no Pro release to compare them with are Info, not a "
           "pass  <-- pinned defect")
+    archived = gp(pro_version=None, clones=[("old", "3.2")], active_env="old",
+                  archives=[(r"C:\e\old.tar.bz2", 5)])
+    check(archived["measured"] is False and "release" in archived["result"]
+          and "old.tar.bz2" in archived["observed"],
+          "an upgrade archive does not turn unmeasured clones into a "
+          "measured backup note, and the archive is still listed")
     check(gp(pro_version=None)["status"] == "Pass",
           "no Pro release and no clones leaves nothing to compare, and "
           "passes as before")
@@ -11269,6 +14919,870 @@ def _self_test_body():
           and r"\\fs\more" in found["observed"],
           "an add-in folder is read from the value name or the data, and one "
           "registered twice is listed once")
+
+    # -------------------------------- PF-48, PF-49, PF-50: start-up and logs
+    print("-" * 70)
+    print("Pro's start-up paths, its log folder and Esri's remote-data settings")
+    settings_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<!-- a comment --><MapAndScene>'
+        '<ManageFeatureCaching isLocked="true">true</ManageFeatureCaching>'
+        '<PermitMapTips isLocked="false">false</PermitMapTips>'
+        '<PermitMapTips isLocked="true">true</PermitMapTips>'
+        '</MapAndScene><Navigation>'
+        '<TransitionTime isLocked="TRUE"> 0 </TransitionTime></Navigation>'
+        '<Charts><Other xmlns="urn:other">x</Other>'
+        '<EnableServerSideProcessingByDefault>true'
+        '</EnableServerSideProcessingByDefault></Charts>'
+        '</ArcGISProSettings>')
+    parsed_cfg, parsed_bad = parse_settings_config(settings_xml)
+    check(parsed_bad is False
+          and parsed_cfg[("MapAndScene", "ManageFeatureCaching")]
+          == ("true", True),
+          "a settings file is read by section and name, with its lock flag")
+    check(parsed_cfg[("MapAndScene", "PermitMapTips")] == ("false", False),
+          "the first value of a repeated element wins")
+    check(parsed_cfg[("Navigation", "TransitionTime")] == ("0", True),
+          "the lock flag is read without regard to case, and the text is "
+          "trimmed")
+    check(parsed_cfg[("Charts", "EnableServerSideProcessingByDefault")]
+          == ("true", False) and ("Charts", "Other") not in parsed_cfg,
+          "an element with no flag is unlocked, and one outside Esri's "
+          "namespace is ignored")
+    check(parse_settings_config(
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<x xmlns="urn:other"><A>1</A></x><Table><DisableAutoRefresh>true'
+        '</DisableAutoRefresh></Table></ArcGISProSettings>')[0]
+        == {("Table", "DisableAutoRefresh"): ("true", False)},
+          "a section outside Esri's namespace is ignored with everything "
+          "in it")
+    check(parse_settings_config("<ArcGISProSettings")[1] is True
+          and parse_settings_config("")[1] is True
+          and parse_settings_config("<a><b>1</b></a>") == ({}, True),
+          "text that is not a ProSettings document is unreadable, which is "
+          "not the same answer as a file with no overrides  "
+          "<-- pinned defect")
+    hostile, hostile_bad = parse_settings_config(
+        '<!DOCTYPE x [<!ENTITY e SYSTEM "file:///C:/Windows/win.ini">]>'
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<A><B>&e;</B></A></ArcGISProSettings>')
+    check(hostile_bad is True or "[fonts]" not in "%s" % (hostile,),
+          "an external entity in the file is never fetched")
+
+    def logs_env(reg=None, tree=None, envvars=None, docs=None, **kw):
+        home = r"C:\Users\editor"
+        base_reg = {r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders":
+                        {"Personal": docs or home + r"\Documents"}}
+        base_reg.update(reg or {})
+        base_tree = {home + r"\Documents": []}
+        base_tree.update(tree or {})
+        return FakeEnv(envvars=envvars or {"OneDrive": home + r"\OneDrive"},
+                       reg=base_reg, tree=base_tree, **kw)
+
+    def logs_of(env):
+        return make_check(**probe_logs(env, {}))
+
+    home_docs = r"C:\Users\editor\Documents"
+    local_logs = home_docs + r"\ArcGIS\Diagnostics"
+    none_found = logs_of(logs_env())
+    check(none_found["status"] == "Pass" and none_found["measured"] is True,
+          "no Diagnostic Monitor logs passes")
+    check("left on" not in none_found["result"].lower()
+          and "left on" not in none_found["observed"].lower(),
+          "and the check never claims to see a debug level left on, because "
+          "where Pro stores it is unconfirmed")
+    machine_dir = r"D:\MachineLogs"
+    user_dir = r"E:\UserLogs"
+    both = logs_of(logs_env(
+        reg={PRO_SETTINGS_MACHINE: {"EventLogLocation": machine_dir},
+             PRO_SETTINGS_USER: {"EventLogLocation": user_dir}},
+        tree={machine_dir: [], user_dir: []}))
+    check(machine_dir + r"\ArcGIS\Diagnostics" in both["observed"]
+          and "HKLM EventLogLocation" in both["observed"]
+          and user_dir not in both["observed"],
+          "with both hives set, HKLM names the log folder")
+    fallback = logs_of(logs_env(
+        reg={PRO_SETTINGS_MACHINE: {"EventLogLocation": machine_dir},
+             PRO_SETTINGS_USER: {"EventLogLocation": user_dir}},
+        tree={user_dir: []}))
+    check(user_dir + r"\ArcGIS\Diagnostics" in fallback["observed"]
+          and "HKLM EventLogLocation D:\\MachineLogs is not usable"
+          in fallback["observed"],
+          "an HKLM folder that is not there falls back to HKCU, and says so  "
+          "<-- pinned defect")
+    expanded = logs_of(logs_env(
+        reg={PRO_SETTINGS_USER: {"EventLogLocation": r"%LOGROOT%\Esri"}},
+        tree={r"F:\x\Esri": []}, envvars={"LOGROOT": r"F:\x"}))
+    check(r"F:\x\Esri\ArcGIS\Diagnostics" in expanded["observed"],
+          "variables in EventLogLocation are expanded")
+    older = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-4120~9f1c", 5000, 3, 0, False)]}))
+    check(older["status"] == "Info" and older["measured"] is True
+          and "while the Diagnostic Monitor is open and logging"
+          in older["impact"],
+          "a log written three days ago in a local folder is Info, and the "
+          "cost named applies only while the monitor is open and logging")
+    in_onedrive = logs_of(logs_env(
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
+        docs=r"C:\Users\editor\OneDrive\Documents",
+        tree={r"C:\Users\editor\OneDrive\Documents\ArcGIS\Diagnostics": [
+            ("ArcGISProLog-4120~9f1c", 5000, 3, 0, False)]}))
+    check(in_onedrive["status"] == "Warn"
+          and "OneDrive" in in_onedrive["result"],
+          "a log written three days ago in a OneDrive Documents folder warns")
+    on_share = logs_of(logs_env(
+        reg={PRO_SETTINGS_USER: {"EventLogLocation": r"\\fs\logs"}},
+        tree={r"\\fs\logs": [],
+              r"\\fs\logs\ArcGIS\Diagnostics": [
+                  ("ArcGISProLog-1~1", 100, 1, 0, False)]}))
+    check(on_share["status"] == "Warn" and "network share"
+          in on_share["result"] and "network" in on_share["impact"],
+          "a recent log on a share warns, and names the share")
+    big_old = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-9~9", 2 * 1024 ** 3, 40, 0, False)]}))
+    check(big_old["status"] == "Info" and "2.00 GB" in big_old["result"],
+          "a 2 GB log written forty days ago is Info for its size")
+    old_in_onedrive = logs_of(logs_env(
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
+        docs=r"C:\Users\editor\OneDrive\Documents",
+        tree={r"C:\Users\editor\OneDrive\Documents\ArcGIS\Diagnostics": [
+            ("ArcGISProLog-9~9", 5000, 40, 0, False)]}))
+    check(old_in_onedrive["status"] == "Pass"
+          and "none written" in old_in_onedrive["result"],
+          "a small old log in OneDrive passes: old files do not slow Pro")
+    many = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-%d~x" % n, 1000, 60, 0, False) for n in range(16)]
+        + [("notes.txt", 5, 1, 0, False)]}))
+    check(many["status"] == "Pass" and "16 log file(s)" in many["observed"],
+          "sixteen old logs pass, and a file that is not a log is not "
+          "counted")
+    edge = lambda age: logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-1~1", 10, age, 0, False)]}))["status"]
+    check(edge(6) == "Info" and edge(7) == "Pass",
+          "a log counts as recent for fewer than seven days, not seven")
+    off_env = logs_env(reg={PRO_SETTINGS_MACHINE: {"DisableDMShortcut": 1}},
+                       tree={local_logs: [
+                           ("ArcGISProLog-1~1", 10, 2, 0, False)]})
+    off = logs_of(off_env)
+    check(off["status"] == "Info" and "Help tab" in off["fix"]
+          and "Ctrl+Alt+M" not in _join([off["fix"], off["result"],
+                                         off["observed"], off["impact"]]),
+          "with DisableDMShortcut set the advice names the Help tab and never "
+          "the keyboard shortcut that does nothing  <-- pinned defect")
+    check("Ctrl+Alt+M" in older["fix"],
+          "and without it the advice names the shortcut")
+    check(logs_of(logs_env(reg={PRO_SETTINGS_MACHINE:
+                                {"DisableDMShortcut": 1}}))["status"] == "Info",
+          "the disabled shortcut alone is Info")
+    worst = logs_of(logs_env(
+        reg={PRO_SETTINGS_MACHINE: {"DisableDMShortcut": 1}},
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"},
+        docs=r"C:\Users\editor\OneDrive\Documents",
+        tree={r"C:\Users\editor\OneDrive\Documents\ArcGIS\Diagnostics": [
+            ("ArcGISProLog-1~1", 10, 2, 0, False)]}))
+    check(worst["status"] == "Warn" and "keyboard shortcut" in worst["result"]
+          and "OneDrive" in worst["result"] and "Help tab" in worst["fix"],
+          "the worst status wins and every fact is listed  "
+          "<-- pinned defect")
+    on_share_docs = logs_of(logs_env(
+        docs=r"\\fs\home\Documents", tree={r"\\fs\home\Documents": []}))
+    check(on_share_docs["status"] == "Info"
+          and on_share_docs["measured"] is False,
+          "a default log folder on a share that is not there is unmeasured, "
+          "not a pass: the share may simply not answer  <-- pinned defect")
+    no_docs = logs_of(FakeEnv(envvars={}, tree={}))
+    check(no_docs["status"] == "Info" and no_docs["measured"] is False,
+          "no Documents folder and no EventLogLocation is unmeasured")
+    cut = logs_of(logs_env(tree={local_logs: [
+        ("ArcGISProLog-1~1", 10, 60, 0, False)]},
+        unreadable=[local_logs]))
+    check(cut["status"] == "Info" and cut["measured"] is False,
+          "a log folder the scan could not open is unmeasured, not clean  "
+          "<-- pinned defect")
+    check(diagnostic_monitor_advice(True) != diagnostic_monitor_advice(False)
+          and "Ctrl+Alt+M" not in diagnostic_monitor_advice(True),
+          "the advice differs when the shortcut is off")
+
+    def startup_env(machine=None, user=None, tree=None, folders=None,
+                    envvars=None, readable=True):
+        reg = {PRO_SETTINGS_MACHINE: machine or {},
+               PRO_SETTINGS_USER: {"Cache Path": r"D:\Cache"}
+               if user is None else user}
+        if folders is not None:
+            reg[PRO_CONFIG_FOLDERS_KEY] = folders
+        env = FakeEnv(reg=reg, tree=tree or {},
+                      envvars=envvars or {"USERNAME": "editor"})
+        if not readable:
+            env.registry_readable = lambda: False
+        return env
+
+    def startup_of(*args, **kw):
+        return make_check(**probe_startup(startup_env(*args, **kw), {}))
+
+    quiet = startup_of()
+    check(quiet["status"] == "Pass" and "No start-up paths" in quiet["result"],
+          "nothing set passes")
+    share_admin = startup_of(machine={"AdminSettingsPath": r"\\fs01\proadmin"})
+    check(share_admin["status"] == "Warn"
+          and "slow or unreachable share" in share_admin["result"]
+          and "<missing>" in share_admin["observed"],
+          "a start-up folder on a share that is not reachable warns, with the "
+          "condition and not a verdict on shares")
+    reachable_share = startup_of(
+        machine={"AdminSettingsPath": r"\\fs01\proadmin"},
+        tree={r"\\fs01\proadmin": [("Pro.settingsConfig", 900, 1, 0, False)]})
+    check(reachable_share["status"] == "Warn"
+          and "on a network share" in reachable_share["result"],
+          "and a start-up folder on a share that answers still warns, as it "
+          "is read at every start")
+    check(startup_of(machine={"ConfigurationFolder": r"D:\gone"})["status"]
+          == "Warn", "a configuration folder that is not there warns")
+    check(startup_of(machine={"ConfigurationFolder": r"D:\here"},
+                     tree={r"D:\here": []})["status"] == "Pass",
+          "and one that is local and present passes")
+    no_file = startup_of(machine={"AdminSettingsPath": r"D:\admin"},
+                         tree={r"D:\admin": []})
+    check(no_file["status"] == "Info"
+          and "Pro.settingsConfig is not in D:\\admin" in no_file["observed"],
+          "an admin folder with no Pro.settingsConfig in it is Info")
+    check(startup_of(machine={"AdminSettingsPath": r"D:\admin"},
+                     tree={r"D:\admin": [("Pro.settingsConfig", 9, 1, 0,
+                                          False)]})["status"] == "Pass",
+          "and with the file in it, passes")
+    in_cloud = startup_of(
+        machine={"ConfigurationFolder": r"C:\Users\editor\OneDrive\cfg"},
+        tree={r"C:\Users\editor\OneDrive\cfg": []},
+        envvars={"OneDrive": r"C:\Users\editor\OneDrive"})
+    check(in_cloud["status"] == "Warn" and "OneDrive" in in_cloud["result"],
+          "a configuration folder inside OneDrive warns")
+    unset = startup_of(machine={"AdminSettingsPath": r"%NOPE%\admin"})
+    check(unset["status"] == "Info" and "not tested" in unset["observed"],
+          "a path with an unset variable is untested, not reported missing  "
+          "<-- pinned defect")
+    expanded_admin = startup_of(
+        machine={"AdminSettingsPath": r"D:\%USERNAME%\admin"},
+        tree={r"D:\editor\admin": []})
+    check(r"D:\editor\admin" in expanded_admin["observed"],
+          "variables in AdminSettingsPath are expanded")
+    name_form = startup_of(folders={r"\\fs\cfg": ""})
+    data_form = startup_of(folders={"cfg1": r"D:\cfg-gone"})
+    check(name_form["status"] == "Warn" and data_form["status"] == "Warn"
+          and r"\\fs\cfg" in name_form["observed"]
+          and r"D:\cfg-gone" in data_form["observed"],
+          "a Configuration Folders path is read from the value name or the "
+          "data")
+    named = startup_of(machine={"ConfigurationName": "Pro Team"})
+    check(named["status"] == "Pass"
+          and "ConfigurationName = Pro Team" in named["observed"],
+          "a configuration name is shown and never tested as a path")
+    odd = startup_of(user={"MaxMemoryUsage": 8192, "RenderingEngine": "DX12"})
+    odd_text = _join([odd["result"], odd["observed"], odd["detail"],
+                      odd["fix"], odd["impact"]]).lower()
+    check(odd["status"] == "Info" and "maxmemoryusage" in odd_text
+          and "renderingengine" in odd_text
+          and "does not say Pro reads" in odd["result"],
+          "values Esri does not list are Info, and say Esri does not document "
+          "them")
+    check(not [w for w in ("improve", "tweak", "unsupported", "speed")
+               if w in odd_text],
+          "and never say they improve, tweak or are unsupported")
+    listed = startup_of(
+        machine={"BlockAddins": 1, "UsePublicConfigurationFolders": 1,
+                 "DisableDMShortcut": 0},
+        user={"Cache Path": r"D:\c", "AddinFolders": "x", "PythonCondaEnv": "p",
+              "EventLogLocation": r"D:\l"})
+    check(listed["status"] == "Pass",
+          "documented and housekeeping names are not listed, whatever their "
+          "case, and Cache Path is one of them")
+    hkcu_admin = startup_of(user={"AdminSettingsPath": r"\\fs01\proadmin",
+                                  "AdminAddInLock": 1})
+    check(hkcu_admin["status"] == "Info"
+          and "HKCU AdminSettingsPath" in hkcu_admin["result"]
+          and "start-up path (" not in hkcu_admin["observed"],
+          "an HKCU copy of a value Esri documents under HKLM is Info, never a "
+          "start-up path  <-- pinned defect")
+    flood = startup_of(user=dict([("Extra%02d" % n, n) for n in range(30)]))
+    check("and 15 more" in flood["result"] and flood["result"].count("Extra") == 15
+          and flood["detail"].count("Extra") == 30,
+          "thirty unlisted values show fifteen names, and the detail has them "
+          "all")
+    long_value = startup_of(user={"Blob": "x" * 500})
+    check("x" * 100 not in long_value["detail"]
+          and "HKCU Blob" in long_value["detail"],
+          "a long unlisted value is cut in the detail")
+    empty = startup_of(user={})
+    check(empty["status"] == "Info" and empty["measured"] is False,
+          "Settings keys with no values at all are unmeasured, not a pass: "
+          "an absent key and an unreadable one look the same  "
+          "<-- pinned defect")
+    check(startup_of(readable=False)["measured"] is False,
+          "an unreadable registry is unmeasured")
+
+    def perf_env(admin_text=None, folder=r"D:\admin"):
+        tree = {}
+        text = {}
+        reg = {}
+        if folder:
+            reg[PRO_SETTINGS_MACHINE] = {"AdminSettingsPath": folder}
+        if admin_text is not None:
+            tree[folder] = [("Pro.settingsConfig", 9, 1, 0, False)]
+            text[folder + r"\Pro.settingsConfig"] = admin_text
+        return FakeEnv(reg=reg, tree=tree, text=text,
+                       envvars={"USERNAME": "editor"})
+
+    def user_xml_of(**values):
+        body = "".join(['<setting name="%s" serializeAs="String"><value>%s'
+                        '</value></setting>' % (k, v)
+                        for k, v in sorted(values.items())])
+        return ("<configuration><userSettings><ArcGIS.Desktop.Settings>%s"
+                "</ArcGIS.Desktop.Settings></userSettings></configuration>"
+                % body)
+
+    all_good = dict(EnableServerSideProcessingByDefault="True",
+                    ManageFeatureCaching="True", PermitMapTips="False",
+                    DisplayTheseScalesWhenZooming="True",
+                    DisableAutoRefresh="True", TransitionTime="0.0",
+                    EnablePanningGestures="False")
+
+    def perf_of(env=None, remote=True, stored=None, **kw):
+        env = env or perf_env()
+        path = r"C:\Users\editor\user.config"
+        settings = parse_user_config(user_xml_of(**(stored or {"Other": 1})))
+        facts = {"user_config": path, "settings": settings,
+                 "sde_files": kw.pop("sde_files", [])}
+        opts = {"sde_server": "db" if remote else None, "portal": None}
+        opts.update(kw)
+        return make_check(**probe_perf_settings(env, facts, opts))
+
+    skipped = perf_of(remote=False)
+    check(skipped["status"] == "Skipped" and skipped["measured"] is False,
+          "with no remote data the settings are not judged")
+    check(perf_of(remote=False, portal="gis.example.org")["status"] == "Info",
+          "a portal counts as remote data")
+    check(perf_of(remote=False, sde_files=[
+        (r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro\Favorites\p.sde",
+         "LOCAL")])["status"] == "Info",
+          "and so does a connection file the user keeps")
+    check(perf_of(remote=False, sde_files=[
+        (r"C:\Users\editor\AppData\Local\ESRI\Index\Connections\c.sde",
+         "LOCAL")])["status"] == "Skipped",
+          "but a copy under Pro's search index does not: Pro made it, the "
+          "user did not  <-- pinned defect")
+    tip = perf_of(stored=dict(all_good, PermitMapTips="True"))
+    check(tip["status"] == "Info" and "PermitMapTips" in tip["result"]
+          and "PermitMapTips = True (user.config), recommended false"
+          in tip["observed"],
+          "a stored value off Esri's recommendation is Info, with its source")
+    check(perf_of(stored=all_good)["status"] == "Pass",
+          "all seven stored at the recommended values pass, whatever the case "
+          "and the number format")
+    absent = perf_of()
+    check(absent["status"] == "Info"
+          and "4 of Esri's 7" in absent["result"]
+          and "at Esri's default" in absent["result"]
+          and "EnableServerSideProcessingByDefault = false (Esri default, not "
+          "stored), recommended true" in absent["observed"]
+          and "PermitMapTips" not in absent["result"],
+          "settings that are not stored are read at Esri's default, and the "
+          "four defaults below the recommendation are listed  "
+          "<-- pinned defect")
+    check("misconfigured" not in _join([absent["result"], absent["observed"],
+                                       absent["fix"]]).lower(),
+          "and never called misconfigured")
+    locked_admin = perf_of(
+        env=perf_env(admin_text=settings_xml),
+        stored=dict(all_good, ManageFeatureCaching="False"))
+    check(locked_admin["status"] == "Pass"
+          and "ManageFeatureCaching = true (admin Pro.settingsConfig, locked)"
+          in locked_admin["observed"],
+          "a locked admin value overrides what user.config stores")
+    unlocked_admin = perf_of(
+        env=perf_env(admin_text=settings_xml),
+        stored=dict(all_good, PermitMapTips="True"))
+    check(unlocked_admin["status"] == "Info"
+          and "PermitMapTips = True (user.config)" in unlocked_admin["observed"],
+          "an unlocked admin value does not mask a different user value  "
+          "<-- pinned defect")
+    admin_default = perf_of(env=perf_env(admin_text=(
+        '<ArcGISProSettings xmlns="http://schemas.esri.com/ProSettings">'
+        '<Navigation><EnablePanningGestures isLocked="false">false'
+        '</EnablePanningGestures></Navigation></ArcGISProSettings>')))
+    check("EnablePanningGestures = false (admin Pro.settingsConfig, unlocked "
+          "default for new installs)" in admin_default["observed"]
+          and "EnablePanningGestures" not in admin_default["result"],
+          "an unlocked admin value stands in for the default when the user "
+          "stores nothing")
+    broken_admin = perf_of(env=perf_env(admin_text="<not xml"),
+                           stored=all_good)
+    check(broken_admin["status"] == "Info"
+          and "could not be read" in broken_admin["result"],
+          "a malformed admin file is never a pass, even when user.config "
+          "matches: a locked value in it could differ  "
+          "<-- pinned defect")
+    broken_part = perf_of(env=perf_env(admin_text="<not xml"),
+                          stored={"PermitMapTips": "True"})
+    check("PermitMapTips" in broken_part["result"]
+          and "not stored; the admin settings file is unreadable"
+          in broken_part["observed"]
+          and "6 could not be judged" in broken_part["result"],
+          "and the settings user.config does not store are named as not "
+          "judged, while a stored one still counts")
+    padded = settings_xml.replace(
+        "<!-- a comment -->",
+        "<!--" + "x" * (SETTINGS_CONFIG_MAX_BYTES + 10) + "-->")
+    check(parse_settings_config(padded)[1] is False
+          and perf_of(env=perf_env(admin_text=settings_xml),
+                      stored=all_good)["status"] == "Pass"
+          and perf_of(env=perf_env(admin_text=padded),
+                      stored=all_good)["status"] == "Info",
+          "an admin file longer than the read cap is unreadable, not "
+          "half-parsed, though the same file under the cap is read  "
+          "<-- pinned defect")
+    favorite_env = fake_healthy()
+    favorites_dir = r"C:\Users\editor\AppData\Roaming\ESRI\ArcGISPro\Favorites"
+    favorite_env._tree[_norm(favorites_dir)] = (
+        favorites_dir, [("prod.sde", 900, 40, 0, False)])
+    check(by_id(run(favorite_env, opts_with())["checks"], "PF-50")["status"]
+          == "Info" and by_id(run(fake_healthy(), opts_with())["checks"],
+                              "PF-50")["status"] == "Skipped",
+          "in a whole run a connection file in the favorites folder opens the "
+          "remote-data gate, and with none it stays shut  <-- pinned defect")
+    locked_file = perf_env(admin_text="x")
+    del locked_file._text[_norm(r"D:\admin\Pro.settingsConfig")]
+    check(perf_of(env=locked_file, stored=all_good)["status"] == "Info",
+          "an admin file that is there but cannot be opened is unreadable, "
+          "never a pass")
+    absent_file = perf_of(env=perf_env(folder=r"D:\nothing"), stored=all_good)
+    check(absent_file["status"] == "Pass"
+          and r"D:\nothing\Pro.settingsConfig (not found)"
+          in absent_file["observed"],
+          "an admin folder with no file in it adds no values and says so")
+    unexpanded = perf_of(env=perf_env(folder=r"%NOPE%\admin"), stored=all_good)
+    check(unexpanded["status"] == "Info",
+          "an admin path with an unset variable cannot be read, so it is "
+          "never a pass")
+    no_config = make_check(**probe_perf_settings(
+        perf_env(), {"settings": {}}, {"sde_server": "db"}))
+    check(no_config["status"] == "Info" and no_config["measured"] is False,
+          "with no user.config the stored settings are unmeasured")
+    check(make_check(**probe_perf_settings(
+        perf_env(), {"user_config": "x", "settings": {}},
+        {"sde_server": "db"}))["measured"] is False,
+          "and so is one that parsed to nothing")
+    check(_setting_matches("0.0", "0") and _setting_matches("TRUE", "true")
+          and not _setting_matches("yes", "true")
+          and not _setting_matches("", "0"),
+          "values compare as numbers or as lowercase text, and nothing else "
+          "matches")
+    def licensing_and_clock_tests():
+        # ------------------------------------------------ PF-36, licensing mode
+        print("-" * 70)
+        print("PF-36 licensing mode and PF-41 clock synchronization")
+        lic = lambda version="3.8.0", machine=None, user=None: make_check(
+            **decide_licensing(version, machine or {}, user or {}))
+        blank = {"AUTHORIZATION_TYPE": "", "SEAT_PREFERENCE": "",
+                 "LICENSE_SERVER": "@Not_Set"}
+        check(lic(machine=blank)["status"] == "Pass"
+              and "Named User" in lic(machine=blank)["result"],
+              "every licensing value blank reads as a consistent Named User")
+        check(lic(machine={"AUTHORIZATION_TYPE": "SINGLE_USE"},
+                  user={"SEAT_PREFERENCE": "Fixed"})["status"] == "Pass"
+              and "Single Use" in lic(machine={"AUTHORIZATION_TYPE": "SINGLE_USE"},
+                                      user={"SEAT_PREFERENCE": "Fixed"})["result"],
+              "Single Use in one hive and Fixed in the other is consistent")
+        check(lic(machine={"AUTHORIZATION_TYPE": "NAMED_USER"})["status"] == "Pass",
+              "an explicit NAMED_USER passes too")
+        warn = lic(user={"AUTHORIZATION_TYPE": "CONCURRENT_USE"})
+        check(warn["status"] == "Warn" and "user AUTHORIZATION_TYPE" in warn["result"]
+              and "not valid for Pro 3.8" in warn["result"],
+              "Concurrent Use in the user hive warns on Pro 3.8 and names the hive")
+        check(not warn["autofixable"] and warn["fix"],
+              "and the warning offers advice but no automatic fix")
+        old = lic("3.6.0", user={"AUTHORIZATION_TYPE": "CONCURRENT_USE",
+                                 "LICENSE_SERVER": "@lic01"})
+        check(old["status"] == "Info" and "@lic01" in old["result"]
+              and "not contacted" in old["result"],
+              "Concurrent Use on Pro 3.6 is still valid: Info, naming the license "
+              "server without contacting it")
+        check("no license server named" in lic("3.6", user={
+            "AUTHORIZATION_TYPE": "CONCURRENT_USE",
+            "LICENSE_SERVER": "@Not_Set"})["result"],
+              "and an @Not_Set server counts as none, in either letter case  "
+              "<-- pinned defect")
+        check(lic("3.7.0", machine={"SEAT_PREFERENCE": "Float"})["status"] == "Warn"
+              and lic("3.7", machine={"SEAT_PREFERENCE": "float"})["status"]
+              == "Warn",
+              "Float on Pro 3.7 warns, whatever its letter case  <-- pinned defect")
+        check(lic("3.6.9", machine={"SEAT_PREFERENCE": "Float"})["status"] == "Info"
+              and lic("3.7.0.4000", machine={"SEAT_PREFERENCE": "Float"})["status"]
+              == "Warn",
+              "the cut-off is Pro 3.7 exactly")
+        check(lic("3.10.0", machine={"SEAT_PREFERENCE": "Float"})["status"] == "Warn",
+              "Pro 3.10 is later than 3.7: releases compare as numbers, not text  "
+              "<-- pinned defect")
+        check(lic("3.8", machine={"authorization_type": "concurrent_use"})["status"]
+              == "Warn",
+              "value names and values are matched in any letter case  "
+              "<-- pinned defect")
+        unknown = lic(None, user={"AUTHORIZATION_TYPE": "CONCURRENT_USE"})
+        check(unknown["status"] == "Info" and "release is unknown" in
+              unknown["result"],
+              "Concurrent Use with no Pro release is Info, not a guess either way  "
+              "<-- pinned defect")
+        away = lic(user={"ARCPROWORKOFFLINE": "TRUE"})
+        check(away["status"] == "Info"
+              and "checked out to this machine for a set time" in away["result"]
+              and "borrow" not in away["result"].lower(),
+              "an offline license is Info, worded as a check-out and never as a "
+              "borrow, which is not Esri's word")
+        check(lic(machine={"ARCPROWORKOFFLINE": "TRUE"})["status"] == "Info"
+              and lic(machine={"ARCPROWORKOFFLINE": "TRUE"},
+                      user={"ARCPROWORKOFFLINE": "FALSE"})["status"] == "Pass"
+              and lic(machine={"ARCPROWORKOFFLINE": "FALSE"},
+                      user={"ARCPROWORKOFFLINE": "true"})["status"] == "Info",
+              "the user's offline setting wins over the machine's when both are "
+              "set  <-- pinned defect")
+        mixed = lic(machine={"AUTHORIZATION_TYPE": ""},
+                    user={"SEAT_PREFERENCE": "Fixed", "SingleUse_Installed":
+                          "Professional", "LICENSE_SERVER": "@Not_Set",
+                          "ARCPROWORKOFFLINE": "FALSE"})
+        check(mixed["status"] == "Info" and "AUTHORIZATION_TYPE is blank"
+              in mixed["result"] and mixed["measured"] is True,
+              "Single Use leftovers beside a blank mode are Info: this "
+              "workstation's own mix")
+        check(lic(machine={"SingleUse_Installed": "Professional"})["status"]
+              == "Info" and lic(user={"SEAT_PREFERENCE": "Fixed"})["status"]
+              == "Info",
+              "either leftover alone is enough for Info")
+        raw = lic(user={"AUTHORIZATION_TYPE": "SINGLE_USE",
+                        "ARCPRO_AUTH_TYPE": "STANDARD", "SOFTWARE_TYPE": "ArcPro",
+                        "FlexNetService": "False", "DESKTOP_CONFIG": "TRUE",
+                        "LICENSE_SERVER_PRO_ON_PREMISE": "none"})
+        check(raw["status"] == "Pass" and "ARCPRO_AUTH_TYPE  machine=<absent>  "
+              "user=STANDARD" in raw["observed"]
+              and "SOFTWARE_TYPE  machine=<absent>  user=ArcPro" in raw["observed"]
+              and "FlexNetService  machine=<absent>  user=False" in raw["observed"],
+              "values Esri does not document are shown as found and never graded")
+        check("000026114" in raw["detail"] and "UNCONFIRMED" in raw["detail"],
+              "the check cites Esri's article and says which hive wins is "
+              "unconfirmed")
+        check(lic(user={"AUTHORIZATION_TYPE": "FUTURE_MODE"})["status"] == "Info",
+              "a mode value prostall does not know is Info, never a verdict")
+        nokeys = lic(machine={}, user={})
+        check(nokeys["status"] == "Info" and nokeys["measured"] is False,
+              "no Licensing key at all is unmeasured, not a pass  "
+              "<-- pinned defect")
+        check(len(set(LICENSING_VALUES)) == len(LICENSING_VALUES) == 13,
+              "thirteen licensing values are shown, each once")
+
+        class Spy(FakeEnv):
+            """Records the network and the child processes a probe reaches for."""
+            def tcp(self, host, port, timeout_ms):
+                self.reached = getattr(self, "reached", []) + [("tcp", host)]
+                return FakeEnv.tcp(self, host, port, timeout_ms)
+
+            def _run(self, argv, timeout=120):
+                self.reached = getattr(self, "reached", []) + [("run", argv)]
+                return 1, "", "spy"
+
+        spy = Spy()
+        spy.tcp("host", 443, 10)
+        spy._run(["w32tm"])
+        check(spy.reached == [("tcp", "host"), ("run", ["w32tm"])],
+              "the spy records a connect and a child process, so an empty "
+              "record below means something")
+        lic_env = Spy(reg={PRO_REG_KEY: {"RealVersion": "3.8.0", "Version":
+                                         "3.8.0.4371"},
+                           LICENSING_KEYS[1][1]: {"AUTHORIZATION_TYPE":
+                                                  "CONCURRENT_USE"}})
+        check(probe_licensing(lic_env, {})["status"] == "Warn"
+              and getattr(lic_env, "reached", []) == [],
+              "the probe reads RealVersion and both hives, and reaches no server, "
+              "no process and no command  <-- pinned defect")
+        check(probe_licensing(lic_env, {"pro_release": "3.6.1"})["status"] == "Info",
+              "a release from PF-04's facts takes precedence")
+        check(probe_licensing(FakeEnv(reg={
+            PRO_REG_KEY: {"Version": "3.8.0.4371"},
+            LICENSING_KEYS[0][1]: {"SEAT_PREFERENCE": "Float"}}), {})["status"]
+              == "Warn",
+              "and Version is the fallback when RealVersion is absent")
+        check(probe_licensing(FakeEnv(reg={
+            PRO_USER_KEY: {"RealVersion": "3.8.0"},
+            LICENSING_KEYS[1][1]: {"AUTHORIZATION_TYPE": "CONCURRENT_USE"}}),
+            {})["status"] == "Warn",
+              "and a per-user Pro install gives the release when PF-04 did "
+              "not run")
+
+        # ------------------------------------------------ PF-41, clock skew
+        skew_now = 1700000000.0
+        http_date_text = lambda ahead: email.utils.formatdate(skew_now - ahead,
+                                                              usegmt=True)
+        check(abs(clock_skew(http_date_text(0), skew_now)) < 1e-6
+              and abs(clock_skew(http_date_text(400), skew_now) - 400) < 1e-6
+              and abs(clock_skew(http_date_text(-400), skew_now) + 400) < 1e-6,
+              "a UTC Date header gives the seconds this clock is ahead, and a "
+              "clock behind gives a negative number")
+        check(clock_skew("Tue, 14 Nov 2023 22:13:20 +0000", skew_now) == 0.0,
+              "a +0000 zone is UTC")
+        check(clock_skew("Tue, 14 Nov 2023 23:13:20 +0100", skew_now) is None
+              and clock_skew("Tue, 14 Nov 2023 22:13:20 -0000", skew_now) is None,
+              "a Date in another zone, or with no zone, is not trusted  "
+              "<-- pinned defect")
+        check(clock_skew("not a date", skew_now) is None
+              and clock_skew("", skew_now) is None
+              and clock_skew(None, skew_now) is None
+              and clock_skew("Fri, 99 Zzz 2023 99:99:99 GMT", skew_now) is None,
+              "a missing or malformed Date is unknown  <-- pinned defect")
+        clock = lambda **kw: make_check(**decide_clock(**dict(dict(
+            start=2, ntype="NTP", server="time.windows.com,0x9",
+            state=SERVICE_RUNNING, domain="", policy=False, portal=None,
+            skew=None), **kw)))
+        check(clock()["status"] == "Pass" and clock(start=3)["status"] == "Pass",
+              "an NTP clock with a running service passes, automatic or manual")
+        check(clock(start=4, state=SERVICE_STOPPED)["status"] == "Warn"
+              and "disabled" in clock(start=4)["result"],
+              "a disabled Windows Time service warns")
+        check(clock(ntype="NoSync")["status"] == "Warn"
+              and clock(ntype="nosync")["status"] == "Warn",
+              "Type NoSync warns, in any letter case")
+        check(clock(start=3, state=SERVICE_STOPPED)["status"] == "Info"
+              and "starts on demand" in clock(start=3,
+                                              state=SERVICE_STOPPED)["result"],
+              "a stopped service that starts on demand is Info")
+        check(clock(start=2, state=SERVICE_STOPPED)["status"] == "Warn"
+              and "set to automatic but not running"
+              in clock(start=2, state=SERVICE_STOPPED)["result"],
+              "an automatic service that is not running warns")
+        check(clock(start=None, state=SERVICE_STOPPED)["status"] == "Info",
+              "a stopped service with an unreadable start setting is Info")
+        check(clock(ntype="NT5DS", domain="corp.example.org")["status"] == "Pass"
+              and clock(ntype="NT5DS", domain="")["status"] == "Info"
+              and clock(ntype="NT5DS", domain=None)["status"] == "Info",
+              "domain time passes on a domain member and is Info on a workgroup "
+              "computer, which has no domain controller to sync from")
+        check(clock(ntype="AllSync")["status"] == "Info"
+              and clock(ntype=None)["status"] == "Info"
+              and clock(ntype="Weird")["status"] == "Info",
+              "AllSync, a missing Type and an unknown Type are Info")
+        check(clock(start=4, ntype=None, state=None)["status"] == "Warn",
+              "with only the start setting readable, a disabled service still "
+              "warns")
+        check(clock(start="4")["status"] == "Warn"
+              and clock(start="x")["status"] == "Pass",
+              "a start value is read as a number, and text that is not one is "
+              "unknown")
+        check(clock(start=2, ntype=None, state=None)["status"] == "Info",
+              "a clock with no Type and no service state is Info")
+        check(clock(start=None, ntype="NTP", state=None)["status"] == "Info"
+              and clock(start=2, ntype="NTP", state=None)["status"] == "Pass",
+              "NTP with neither a start setting nor a service state is Info, and "
+              "with the start setting alone it passes")
+        nothing = clock(start=None, ntype=None, state=None)
+        check(nothing["status"] == "Info" and nothing["measured"] is False,
+              "no registry value and no service state is unmeasured  "
+              "<-- pinned defect")
+        check(clock(portal="p", skew=400)["status"] == "Warn"
+              and clock(portal="p", skew=-400)["status"] == "Warn",
+              "a portal clock 400 s apart warns, in either direction  "
+              "<-- pinned defect")
+        check([clock(portal="p", skew=s)["status"]
+               for s in (299, 300, 301)] == ["Pass", "Pass", "Warn"]
+              and clock(portal="p", skew=300.4)["status"] == "Pass",
+              "the allowance is inclusive at 300 s and the figure shown is the "
+              "figure graded  <-- pinned defect")
+        far = clock(portal="gis.example.org", skew=400.2)
+        check("by 400 s" in far["result"] and "domain controller" in far["result"]
+              and "Kerberos" not in far["result"] and "approximate"
+              in far["observed"],
+              "the skew warning says what was compared and that it is approximate, "
+              "without claiming Kerberos failed")
+        check("no usable Date header" in clock(portal="p", skew=None)["observed"]
+              and clock(portal="p", skew=None)["status"] == "Pass",
+              "a portal with no usable Date is shown as such and is never a Warn")
+        check("compared only when --portal" in clock()["observed"],
+              "without --portal the report says the portal clock was not compared")
+        check(clock(policy=True)["observed"].count("(set by policy)") == 1,
+              "a sync Type set by policy is labelled as such")
+
+        clock_env = lambda start=2, ntype="NTP", policy_type=None, state=SERVICE_RUNNING, **kw: Spy(
+            reg={W32TIME_KEY: {"Start": start},
+                 W32TIME_KEY + r"\Parameters": {"Type": ntype,
+                                                "NtpServer": "svc.example"},
+                 W32TIME_POLICY_KEY: dict(
+                     [("Type", policy_type)] if policy_type else [],
+                     NtpServer="policy.example") if policy_type else {},
+                 TCPIP_KEY: {"Domain": ""}},
+            services={"W32Time": state}, **kw)
+        plain = clock_env()
+        found = make_check(**probe_clock(plain, {}, opts_with()))
+        check(found["status"] == "Pass" and plain.http_calls == []
+              and plain.service_calls == ["W32Time"],
+              "without --portal the clock probe makes no HTTP request and no "
+              "other network or process call  <-- pinned defect")
+        check(getattr(plain, "reached", []) == [],
+              "and it never starts w32tm or any other child process  "
+              "<-- pinned defect")
+        check("svc.example" in found["observed"]
+              and "(set by policy)" not in found["observed"],
+              "the service's own settings are used when no policy is set")
+        policy_env = clock_env(ntype="NoSync", policy_type="NTP")
+        pol = make_check(**probe_clock(policy_env, {}, opts_with()))
+        check(pol["status"] == "Pass" and "(set by policy)" in pol["observed"]
+              and "policy.example" in pol["observed"],
+              "a Windows Time policy overrides the service's own Type and server  "
+              "<-- pinned defect")
+        check(probe_clock(clock_env(ntype="NTP", policy_type="NoSync"), {},
+                          opts_with())["status"] == "Warn",
+              "and a policy can turn sync off over a service set to NTP")
+        check(probe_clock(clock_env(start=4), {}, opts_with())["status"] == "Warn"
+              and probe_clock(clock_env(start=3, state=SERVICE_STOPPED), {},
+                              opts_with())["status"] == "Info",
+              "the probe passes the start setting and state through")
+        broken = Spy(reg={W32TIME_KEY: {"Start": 2},
+                          W32TIME_KEY + r"\Parameters": {"Type": "NTP"}},
+                     services={"W32Time": OSError("access denied")})
+        check(probe_clock(broken, {}, opts_with())["status"] == "Pass",
+              "a service query that raises is an unknown state: the start setting "
+              "alone decides, and nothing is called Warn  <-- pinned defect")
+        portal_env = clock_env(http={"gis.example.org": http_date_text(400)},
+                               clock=skew_now)
+        check(probe_clock(portal_env, {}, opts_with(portal="gis.example.org",
+                                                    timeout=1234))["status"]
+              == "Warn" and portal_env.http_calls == [("gis.example.org", 1234)],
+              "with --portal one request is made, bounded by --timeout, and a "
+              "clock 400 s off warns")
+        check(probe_clock(clock_env(http={"gis.example.org": http_date_text(300)},
+                                    clock=skew_now), {},
+                          opts_with(portal="gis.example.org"))["status"] == "Pass",
+              "300 s off passes through the whole probe")
+        check(probe_clock(clock_env(http={"gis.example.org": http_date_text(-301)},
+                                    clock=skew_now), {},
+                          opts_with(portal="gis.example.org"))["status"] == "Warn",
+              "a server clock 301 s ahead of this one warns: the difference is "
+              "an absolute value  <-- pinned defect")
+        for bad in (None, "garbage", "Tue, 14 Nov 2023 23:13:20 +0100",
+                    OSError("timed out")):
+            got = make_check(**probe_clock(
+                clock_env(http={"gis.example.org": bad}, clock=skew_now), {},
+                opts_with(portal="gis.example.org")))
+            check(got["status"] == "Pass"
+                  and "no usable Date header" in got["observed"],
+                  "a portal reply that gives no usable time (%r) is never a Warn  "
+                  "<-- pinned defect" % (bad,))
+
+        class FakeConnection(object):
+            """Stands in for HTTPSConnection: no socket is opened."""
+            status = 200
+            date = "Tue, 14 Nov 2023 22:13:20 GMT"
+            fail = False
+            made = []
+
+            def __init__(self, host, timeout=None):
+                if FakeConnection.fail == "connect":
+                    raise OSError("no route")
+                FakeConnection.made.append((host, timeout))
+                self.closed = False
+                FakeConnection.last = self
+
+            def request(self, method, path):
+                self.sent = (method, path)
+                if FakeConnection.fail == "request":
+                    raise OSError("reset")
+
+            def getresponse(self):
+                return self
+
+            def getheader(self, name):
+                return FakeConnection.date if name == "Date" else None
+
+            def close(self):
+                self.closed = True
+
+        wire = Env()
+        wire.https_connection = FakeConnection
+        check(wire.http_date("gis.example.org", 2500) == FakeConnection.date
+              and FakeConnection.made == [("gis.example.org", 2.5)]
+              and FakeConnection.last.sent == ("HEAD", "/")
+              and FakeConnection.last.closed,
+              "the live probe sends one HEAD / bounded by the timeout in seconds, "
+              "returns the Date text, and closes the connection")
+        FakeConnection.status = 405
+        check(wire.http_date("gis.example.org", 2500) is None,
+              "a 405 reply is unknown, even though it carries a Date")
+        FakeConnection.status = 200
+        FakeConnection.fail = "request"
+        check(wire.http_date("gis.example.org", 2500) is None
+              and FakeConnection.last.closed,
+              "a failed request is unknown, and the connection is still closed")
+        FakeConnection.fail = "connect"
+        check(wire.http_date("gis.example.org", 2500) is None,
+              "a connection that cannot be made is unknown")
+        FakeConnection.fail = False
+        mute = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        mute.bind(("127.0.0.1", 0))
+        mute.listen(1)
+        try:
+            started = time.time()
+            check(live.http_date("127.0.0.1:%d" % mute.getsockname()[1], 300)
+                  is None and time.time() - started < 5,
+                  "a server that never completes the TLS handshake is unknown, "
+                  "and the request returns inside its timeout")
+        finally:
+            mute.close()
+        check(offline.service_state("W32Time") is None,
+              "off Windows a service state is absence, never a guess")
+        state = live.service_state("W32Time")
+        check(state is None or state in (1, 2, 3, 4, 5, 6, 7),
+              "a service state is a winsvc.h number, or None when it could not "
+              "be asked")
+        check(not live.windows or live.service_state("prostall-no-such-service")
+              is None,
+              "a service that does not exist is unknown, not stopped  "
+              "<-- pinned defect")
+        check(not live.windows or live.service_state(7) is None,
+              "a name the service manager call refuses is unknown, not a "
+              "traceback")
+
+        class Call(object):
+            def __init__(self, answer):
+                self.answer, self.calls = answer, 0
+
+            def __call__(self, *args):
+                self.calls += 1
+                return self.answer
+
+        def advapi(manager, service, queried):
+            lib = Call(None)
+            lib.OpenSCManagerW = Call(manager)
+            lib.OpenServiceW = Call(service)
+            lib.QueryServiceStatus = Call(queried)
+            lib.CloseServiceHandle = Call(1)
+            return lib
+
+        import ctypes
+        had_dll = hasattr(ctypes, "WinDLL")
+        real_dll = getattr(ctypes, "WinDLL", None)
+        forced = Env()
+        forced.windows = True
+        try:
+            for answers, closed, step in (((0, 0, 0), 0, "connecting"),
+                                          ((1, 0, 0), 1, "opening the service"),
+                                          ((1, 2, 0), 2, "querying it")):
+                lib = advapi(*answers)
+                ctypes.WinDLL = lambda name, use_last_error=False, lib=lib: lib
+                check(forced.service_state("W32Time") is None
+                      and lib.CloseServiceHandle.calls == closed,
+                      "a service manager that fails at %s is unknown, and "
+                      "every handle opened is closed (%d)" % (step, closed))
+        finally:
+            if had_dll:
+                ctypes.WinDLL = real_dll
+            else:
+                del ctypes.WinDLL
+
+
+    licensing_and_clock_tests()
     check("Nothing needs fixing" in healthy_html,
           "a healthy run says nothing needs fixing")
     check("Almost nothing could be checked"
@@ -11341,6 +15855,344 @@ def _self_test_body():
     finally:
         globals()["OPEN_HTML"] = quiet_open
         shutil.rmtree(html_dir, ignore_errors=True)
+
+    # ------------------------------------------ graphics and remote sessions
+    print("-" * 70)
+    print("graphics adapter, video memory, driver and remote sessions")
+    def graphics_and_sessions():
+        gb = float(1024 ** 3)
+
+        def card(desc, device_id, vram=None, capped=False, provider="NVIDIA",
+                 date="5-5-2023"):
+            return adapter_record(desc, provider, "1.0", date, device_id, vram,
+                                  capped)
+
+        nv = r"PCI\VEN_10DE&DEV_2786"
+        gfx = lambda adapters, modes=None, console=True: make_check(
+            **decide_graphics(adapters, modes, console, 1700000000.0))
+        stand_in = with_gpu(FakeEnv(), [RTX_4070, VIRTUAL_DISPLAY],
+                            [(2560, 1440, RTX_4070[0])])
+        found_adapters = display_adapters(stand_in)
+        check(len(found_adapters) == 2,
+              "the Configuration and Properties subkeys have no DriverDesc, so "
+              "they are not adapters")
+        check(len(real_gpu_adapters(stand_in)) == 1
+              and real_gpu_adapters(stand_in)[0]["desc"] == RTX_4070[0],
+              "of the card and the virtual display driver, only the card is real")
+        found = gfx(found_adapters, stand_in.display_modes())
+        check(found["status"] == "Pass" and "12.0 GB" in found["result"],
+              "a 12 GB card whose 32-bit memory value reads 4 GB passes and "
+              "reports 12 GB: the 64-bit value is the size, the 32-bit one "
+              "saturates at 4 GB  <-- pinned defect")
+        check("Virtual Display Driver: not a real adapter" in found["observed"],
+              "and the virtual display driver is listed as not real")
+        check(display_adapters(FakeEnv()) is None
+              and display_adapters(with_gpu(FakeEnv(), [], None)) is None,
+              "no adapter in the key is an unread list, not a machine without a "
+              "card")
+        check(gfx(None)["status"] == "Info" and gfx(None)["measured"] is False,
+              "an unreadable adapter list is unmeasured")
+
+        check(not card("a", r"Root\MttVDD")["real"]
+              and not card("a", r"VMBUS\{5620e0c7}")["real"]
+              and not card("a", r"SWD\BASICDISPLAY")["real"],
+              "root, vmbus and software devices are not real adapters")
+        check(card("a", r"ACPI\QCOM0E04")["real"] and card("a", nv)["real"],
+              "an ACPI device (Snapdragon) and a PCI device are real")
+        check(not card("a", r"PCI\CC_030000", provider="Microsoft")["real"]
+              and card("a", nv, provider="Microsoft")["real"],
+              "a Microsoft driver on a generic display class id is the fallback "
+              "driver, but one on a named NVIDIA device is a real card")
+        check(not card("Microsoft Basic Display Adapter", r"Root\BasicDisplay",
+                       provider="Microsoft")["real"],
+              "the basic display driver is not a real adapter")
+
+        basic = card("Microsoft Basic Display Adapter", r"PCI\CC_030000",
+                     provider="Microsoft")
+        check(gfx([basic])["status"] == "Warn"
+              and "emulated" in gfx([basic])["result"],
+              "only the basic display driver on a client console warns that Pro "
+              "uses an emulated GPU")
+        check(gfx([basic], console=False)["status"] == "Info"
+              and gfx([basic], console=None)["status"] == "Info",
+              "the same on a server or a remote session, or when the session is "
+              "unknown, is Info")
+        check(gfx([card("a", nv, 4 * 1024 ** 3)],
+                  [(3840, 2160, "a")])["status"] == "Warn",
+              "4 GB of video memory on a 4K display warns")
+        check(gfx([card("a", nv, 6 * 1024 ** 3)],
+                  [(1920, 1080, "a")])["status"] == "Info",
+              "6 GB on a smaller display is Info: Esri recommends 8 GB")
+        check(gfx([card("a", nv, 4 * 1024 ** 3)], [(1920, 1080, "a")])["status"]
+              == "Info" and gfx([card("a", nv, 4 * 1024 ** 3)])["status"] == "Info",
+              "and so is a small card when the displays are small or unknown")
+        check(gfx([card("a", nv, 8573157376)])["status"] == "Pass"
+              and gfx([card("a", nv, int(7.49 * gb))])["status"] == "Info"
+              and gfx([card("a", nv, int(7.5 * gb))])["status"] == "Pass",
+              "an 8 GB card reports a little under 8 GiB and passes: the floor is "
+              "7.5 GB, inclusive")
+        capped = gfx([card("a", nv, 4293918720, capped=True)],
+                     [(3840, 2160, "a")])
+        check(capped["status"] == "Pass" and "capped" in capped["result"],
+              "when only the 32-bit value exists, video memory is not judged, even "
+              "on a 4K display, and the text says it is capped")
+        check(gfx([card("a", nv)])["status"] == "Pass",
+              "a card that reports no video memory is not judged either")
+        mixed = [card("a", nv, 4 * 1024 ** 3), card("Virtual Display Driver",
+                                                     r"Root\MttVDD")]
+        check(gfx(mixed, [(1920, 1080, "a"), (3840, 2160,
+                                              "Virtual Display Driver")]
+                  )["status"] == "Info",
+              "an output on a virtual display driver adds no pixels, so it cannot "
+              "turn a small card on one monitor into a 4K warning")
+        check(gfx([card("a", nv, 4 * 1024 ** 3)],
+                  [(1920, 1080, "a"), (1920, 1080, "a"), (1920, 1080, "a"),
+                   (1920, 1080, "a")])["status"] == "Warn",
+              "four 1080p displays total at least one 4K display")
+
+        old = lambda date: gfx([card("a", nv, 12 * 1024 ** 3, date=date)])
+        check(old("9-1-2021")["status"] == "Info"
+              and old("10-1-2021")["status"] == "Info"
+              and old("11-1-2021")["status"] == "Pass",
+              "a driver more than 24 months old is Info, and exactly 24 months "
+              "is not")
+        check(old("2023/05/05")["status"] == "Pass"
+              and old("13-1-2023")["status"] == "Pass"
+              and old(None)["status"] == "Pass" and old("a-b-c")["status"]
+              == "Pass",
+              "a driver date that is not M-D-YYYY gives no date verdict")
+        check(parse_driver_date("5-5-2026") == (2026, 5, 5)
+              and parse_driver_date("5-5") is None,
+              "the registry date is month, day, year")
+        check(gfx([card("NVIDIA GeForce", nv, 12 * 1024 ** 3,
+                        provider="Microsoft")])["status"] == "Info"
+              and "Microsoft" in gfx([card("NVIDIA GeForce", nv, 12 * 1024 ** 3,
+                                           provider="Microsoft")])["result"],
+              "a Microsoft driver on an NVIDIA card is Info: Windows Update "
+              "supplies an older driver than the maker's")
+        check(gfx([card("Virtual", r"Root\X", 12 * 1024 ** 3,
+                        provider="Microsoft")])["status"] == "Warn",
+              "a Microsoft driver on a device that is not real is not judged as "
+              "a card")
+
+        uhd = card("Intel(R) UHD Graphics 630", r"PCI\VEN_8086&DEV_9BC4",
+                   provider="Intel")
+        check(uhd["integrated"] is True
+              and card("Intel(R) Arc(TM) Graphics", r"PCI\VEN_8086&DEV_7D55",
+                       provider="Intel")["integrated"] is True
+              and card("AMD Radeon(TM) Graphics", r"PCI\VEN_1002&DEV_1638",
+                       provider="AMD")["integrated"] is True,
+              "Intel and AMD integrated graphics are told by name")
+        check(card("Intel(R) Arc(TM) A770 Graphics", r"PCI\VEN_8086&DEV_56A0",
+                   provider="Intel")["integrated"] is False
+              and card("AMD Radeon RX 7800 XT", r"PCI\VEN_1002&DEV_747E",
+                       provider="AMD")["integrated"] is False
+              and card("a", nv)["integrated"] is False,
+              "a discrete Arc, a Radeon RX and an NVIDIA card are not integrated")
+        check(gfx([uhd])["status"] == "Info"
+              and "integrated" in gfx([uhd])["result"],
+              "integrated graphics alone is Info: Esri recommends a discrete card")
+        hybrid = gfx([uhd, card("a", nv, 12 * 1024 ** 3)])
+        check(hybrid["status"] == "Pass",
+              "an integrated adapter beside a discrete one is the normal laptop "
+              "and passes, judged on the discrete card")
+        check(gfx([uhd, card("a", nv, 4 * 1024 ** 3)],
+                  [(3840, 2160, "a")])["status"] == "Warn",
+              "and a small discrete card beside it still warns on 4K")
+
+        quiet = FakeEnv()
+        check(probe_graphics(quiet, {})["measured"] is False,
+              "a machine whose adapters cannot be read is unmeasured")
+        probe_facts = {}
+        probe_graphics(with_gpu(FakeEnv(), [RTX_4070, VIRTUAL_DISPLAY], None),
+                       probe_facts)
+        check(probe_facts["real_gpus"] == 1 and "session" in probe_facts,
+              "the probe leaves the real adapter count and the session for PF-34")
+
+        # ---------------------------------------------------- PF-34, the session
+
+        def sess(remote=0, name="Console", install="Client",
+                 edition="Professional", shadowed=0):
+            return {"remote": remote, "shadowed": shadowed, "name": name,
+                    "install": install, "edition": edition}
+
+        ses = lambda session, counts=(1, 0), gpus=1: make_check(
+            **decide_remote_session(session, counts, gpus))
+        check(ses(sess())["status"] == "Pass",
+              "a console session on a client edition passes")
+        rdp = sess(remote=1, name="RDP-Tcp#3")
+        check(ses(rdp, gpus=0)["status"] == "Warn"
+              and "Esri recommends GPU acceleration" in ses(rdp, gpus=0)["result"],
+              "a remote session with no real graphics adapter warns")
+        check(ses(rdp, gpus=1)["status"] == "Info"
+              and "RDP" in ses(rdp, gpus=1)["result"],
+              "with a real adapter it is Info, and names the protocol")
+        check(ses(rdp, gpus=None)["status"] == "Info"
+              and "not assessed" in ses(rdp, gpus=None)["result"],
+              "without the adapter facts it is Info and says the GPU was not "
+              "assessed, never a Warn")
+        check("Citrix" in ses(sess(remote=1, name="ICA-tcp#7"))["result"]
+              and "remote session" in ses(sess(remote=1, name="PCoIP-1"))
+              ["result"] and session_protocol(None) == "remote",
+              "an ICA session is Citrix, and an unknown name is a remote session")
+        check(ses(sess(remote=None))["status"] == "Info"
+              and ses(sess(remote=None))["measured"] is False,
+              "a session metric that could not be called is unmeasured")
+        server = sess(install="Server", edition="ServerStandard")
+        check(ses(server, (4, 0))["status"] == "Warn"
+              and "multi-session" in ses(server, (4, 0))["result"],
+              "a server with four active sessions may be multi-session and warns")
+        check(ses(sess(install="Client", edition="ServerRdsh"), (2, 0))["status"]
+              == "Warn",
+              "a multi-session edition with two sessions warns")
+        check(ses(server, (1, 0))["status"] == "Pass"
+              and ses(server, (1, 3))["status"] == "Pass"
+              and "3 disconnected" in ses(server, (1, 3))["observed"],
+              "one active session on a server does not warn, and disconnected "
+              "sessions are shown and not counted")
+        check(ses(sess(), (3, 0))["status"] == "Pass"
+              and ses(sess(install="Server Core"), (2, 0))["status"] == "Warn",
+              "several sessions on a client edition do not warn, and Server Core "
+              "counts as a server")
+        check(ses(server, None)["status"] == "Info"
+              and ses(server, None)["measured"] is False
+              and ses(sess(), None)["status"] == "Pass",
+              "a server whose sessions could not be counted is unmeasured, and "
+              "a client does not need the count")
+        check(ses(sess(shadowed=1))["observed"].count("shadowed") == 1,
+              "a session that is being shadowed says so")
+        check(ses(server, (2, 0), gpus=0)["status"] == "Warn"
+              and ses(sess(remote=1, name="RDP-Tcp#1", install="Server"),
+                      (2, 0), gpus=0)["result"].count("Esri") == 2,
+              "a multi-session warning and a no-GPU warning both reach the text")
+        remote_env = with_gpu(FakeEnv(), [RTX_4070], None, remote=1,
+                              name="RDP-Tcp#3")
+        remote_facts = {"real_gpus": 0}
+        check(probe_remote_session(remote_env, remote_facts)["status"] == "Warn"
+              and remote_facts["session"]["name"] == "RDP-Tcp#3",
+              "the probe reads the session from the stand-in machine")
+        check(probe_remote_session(FakeEnv(), {})["measured"] is False,
+              "and a machine that answers nothing is unmeasured")
+        check(CHECKS_ENABLED["PF-59"] and CHECKS_ENABLED["PF-34"]
+              and check_ids().index("PF-59") < check_ids().index("PF-34"),
+              "PF-59 runs before PF-34, so the adapter facts exist when it runs")
+
+        real_modes = Env().display_modes()
+        real_count = Env().wts_session_count()
+        real_metric = Env().system_metric(SM_REMOTESESSION)
+        check(real_modes is None
+              or all([len(m) == 3 and m[0] > 0 and m[1] > 0
+                      for m in real_modes]),
+              "the displays of the machine running this come back as sizes "
+              "with a positive width and height, or not at all")
+        check(not Env.windows or (real_count is not None
+                                  and real_metric in (0, 1)),
+              "and on Windows the session count and the remote metric are "
+              "readable")
+
+        class OffWindows(Env):
+            windows = False
+
+        off = OffWindows()
+        check(off.display_modes() is None and off.wts_session_count() is None
+              and off.system_metric(SM_REMOTESESSION) is None,
+              "off Windows none of the three reads answers")
+
+        class OnWindows(Env):
+            windows = True
+
+        class Function(object):
+            def __init__(self, impl):
+                self.impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self.impl(*args)
+
+        keep = []
+
+        class StandInDll(object):
+            """user32 and wtsapi32, answering from tables, so the readers'
+            own counting is tested on every platform."""
+
+            sessions = [(0, 0), (1, 0), (2, 0), (3, 4), (4, 6)]
+            outputs = [(1, 800, 600), (9, 1, 1), (0, 1, 1), (1, 640, 480)]
+            endless = False
+
+            def __init__(self, name):
+                self.name = name
+
+            def __getattr__(self, attr):
+                return Function(getattr(self, "_" + attr))
+
+            def _GetSystemMetrics(self, index):
+                return 1 if index == SM_REMOTESESSION else 0
+
+            def _WTSEnumerateSessionsW(self, server, reserved, version, found,
+                                       count):
+                kind = found._obj._type_
+                array = (kind * len(self.sessions))(
+                    *[kind(sid, "s%d" % sid, state)
+                      for sid, state in self.sessions])
+                keep.append(array)
+                found._obj.contents = array[0]
+                count._obj.value = len(self.sessions)
+                return 1
+
+            def _WTSFreeMemory(self, pointer):
+                keep.append("released")
+
+            def _EnumDisplayDevicesW(self, name, index, ref, flags):
+                if self.endless:
+                    return 1
+                if index >= len(self.outputs):
+                    return 0
+                ref._obj.StateFlags = self.outputs[index][0]
+                ref._obj.DeviceName = "DISPLAY%d" % index
+                ref._obj.DeviceString = "Stand-in %d" % index
+                return 1
+
+            def _EnumDisplaySettingsW(self, name, mode, ref):
+                index = int(name[len("DISPLAY"):])
+                ref._obj.dmPelsWidth = self.outputs[index][1]
+                ref._obj.dmPelsHeight = self.outputs[index][2]
+                return index != 3
+
+        class Unavailable(object):
+            def __init__(self, name):
+                raise OSError("no such library")
+
+        from unittest import mock
+        with mock.patch.object(ctypes, "WinDLL", StandInDll, create=True):
+            on = OnWindows()
+            check(on.system_metric(SM_REMOTESESSION) == 1
+                  and on.system_metric(SM_REMOTECONTROL) == 0,
+                  "the metric is whatever user32 answers for that index")
+            check(on.wts_session_count() == (2, 1) and "released" in keep,
+                  "sessions are counted by state, session 0 and the listener "
+                  "are not sessions, and the list is released  "
+                  "<-- pinned defect")
+            check(on.display_modes() == [(800, 600, "Stand-in 0")],
+                  "an output counts only when it is attached to the desktop "
+                  "and is not a mirroring driver, and one whose settings "
+                  "cannot be read is skipped")
+            StandInDll.sessions = []
+            StandInDll._WTSEnumerateSessionsW = (
+                lambda self, server, reserved, version, found, count: 0)
+            check(on.wts_session_count() is None,
+                  "a failed enumeration is unread, not zero sessions")
+            StandInDll.endless = True
+            check(on.display_modes() == [],
+                  "an enumeration that never ends is cut off at 64 outputs")
+        with mock.patch.object(ctypes, "WinDLL", Unavailable, create=True):
+            check(on.system_metric(SM_REMOTESESSION) is None
+                  and on.wts_session_count() is None
+                  and on.display_modes() is None,
+                  "a library that cannot be loaded leaves all three unread, "
+                  "never a verdict")
+
+    graphics_and_sessions()
 
     # ------------------------------------------------- the one-click launcher
     def launcher_checks(launcher):
@@ -11524,6 +16376,594 @@ def _self_test_body():
           and "reg delete" in applied_html,
           "every change --apply made is in the HTML report, with its undo "
           "and a Copy button")
+
+    # ------------------------------------------ Pro's runtime and environment
+    print("-" * 70)
+    print("Pro's runtime: compatibility settings, .NET, WebView2, variables")
+    pro_exe = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+
+    def shims(user=None, machine=None, wow=None, env=None):
+        env = env or fake_healthy()
+        for (_scope, key), values in zip(APPCOMPAT_LAYERS,
+                                         (user, machine, wow)):
+            if values is not None:
+                env._reg[_norm(key)] = values
+        return by_id(run(env, opts_with())["checks"], "PF-38")
+
+    check(shims()["status"] == "Pass"
+          and "Group Policy" in shims()["result"],
+          "no compatibility setting on Pro is a pass, and says what the check "
+          "cannot see")
+    check(shims(user={pro_exe: "~ RUNASADMIN"})["status"] == "Warn"
+          and shims(user={pro_exe: "~ WIN7RTM"})["status"] == "Warn",
+          "run as administrator, and an older-Windows mode, warn")
+    check(all([shims(user={pro_exe: "~ " + token})["status"] == "Warn"
+               for token in sorted(SHIM_WARN)]),
+          "every setting in the warn list warns, including the colour and "
+          "window modes")
+    check(shims(user={pro_exe: "~ HIGHDPIAWARE"})["status"] == "Info"
+          and shims(user={pro_exe: "~ DPIUNAWARE"})["status"] == "Info"
+          and shims(user={pro_exe: "~ GDIDPISCALING"})["status"] == "Info",
+          "a high-DPI setting alone is Info, as it is Esri's own workaround")
+    check(shims(wow={pro_exe: "$ DISABLEDXMAXIMIZEDWINDOWEDMODE"})["status"]
+          == "Warn"
+          and "32-bit view" in shims(wow={pro_exe: "$ WIN7RTM"})["observed"],
+          "the 32-bit machine key is read, and named in the evidence")
+    check(shims(machine={pro_exe: "~ RUNASADMIN"})["status"] == "Warn"
+          and "(machine)" in shims(machine={pro_exe: "~ RUNASADMIN"})["result"],
+          "a setting stored for the whole computer warns, and says so")
+    check(shims(user={pro_exe.lower(): "~ RUNASADMIN"})["status"] == "Warn"
+          and shims(user={pro_exe.replace(chr(92), "/"): "~ RUNASADMIN"})
+          ["status"] == "Warn",
+          "the program path matches whatever its case or slash direction "
+          "<-- pinned defect")
+    check(shims(user={r"C:\Games\Other.exe": "$ IgnoreFreeLibrary<x.dll>",
+                      r"C:\Tools\Pro\ArcGISPro.exe": "~ RUNASADMIN"})
+          ["status"] == "Pass",
+          "settings stored for another program, or another copy of "
+          "ArcGISPro.exe, are not Pro's")
+    check(shims(user={pro_exe: "~ HIGHDPIAWARE RUNASADMIN"})["status"]
+          == "Warn",
+          "a high-DPI setting beside run as administrator still warns")
+    check(shims(user={pro_exe: "~"})["status"] == "Pass"
+          and shims(user={pro_exe: "~ RUNASINVOKER"})["status"] == "Pass",
+          "a lone marker, and run as invoker, change nothing")
+    unknown_shim = shims(user={pro_exe: "~ HIGHESTAVAILABLE"})
+    check(unknown_shim["status"] == "Info"
+          and "HIGHESTAVAILABLE" in unknown_shim["result"],
+          "a setting this check does not know is listed as Info, not graded")
+    check("IgnoreFreeLibrary<x.dll>" in shims(
+              user={pro_exe: "$ IgnoreFreeLibrary<x.dll>"})["result"],
+          "a token with a bracketed argument stays whole")
+    warned_shim = shims(user={pro_exe: "~ RUNASADMIN"})
+    check("can lose" in warned_shim["impact"]
+          and "UNCONFIRMED" in warned_shim["impact"]
+          and "Group Policy" in warned_shim["result"],
+          "the mapped-drive effect is worded as a possibility, and the limits "
+          "are stated")
+    off_windows = fake_healthy()
+    off_windows.windows = False
+    check(shims(env=off_windows)["status"] == "Info"
+          and shims(env=off_windows)["measured"] is False,
+          "an unreadable registry is unmeasured, not a pass")
+    check(make_check(**decide_shims(None, True, []))["measured"] is False,
+          "with Pro's folder unknown there is no program path to look up")
+
+    config_path = pro_exe.replace("ArcGISPro.exe", "ArcGISPro.runtimeconfig.json")
+    desktop = r"C:\Program Files\dotnet\shared\Microsoft.WindowsDesktop.App"
+    netcore = r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App"
+
+    def dotnet(shared=None, webview=None, release="3.8.0", text=None,
+               envvars=None, mutate=None):
+        """PF-39 on the healthy machine, with the runtimes and WebView2 set."""
+        env = fake_healthy()
+        env._reg[_norm(PRO_REG_KEY)]["RealVersion"] = release
+        # PF-04 reads the release from the exe, and PF-39 uses that reading
+        env._fileversions[_norm(pro_exe)] = release + ".4371"
+        for key in [k for k in env._tree if "dotnet" in k]:
+            del env._tree[key]
+        for path, names in (shared if shared is not None else {
+                netcore: ["10.0.15"], desktop: ["10.0.15"]}).items():
+            env._tree[_norm(path)] = (path, [(n, 0, 30, 0, True)
+                                             for n in names])
+        for index, pv in (webview or {}).items():
+            if pv is None:
+                env._reg.pop(_norm(WEBVIEW2_KEYS[index][1]), None)
+            else:
+                env._reg[_norm(WEBVIEW2_KEYS[index][1])] = {"pv": pv}
+        for name, value in (envvars or {}).items():
+            if value is None:
+                env._env.pop(name, None)
+            else:
+                env._env[name] = value
+        if text is not None:
+            env._text[_norm(config_path)] = text
+        if mutate:
+            mutate(env)
+        return by_id(run(env, opts_with())["checks"], "PF-39")
+
+    passing = dotnet(shared={netcore: ["10.0.15"],
+                             desktop: ["6.0.36", "10.0.15", "10.0.11"]})
+    check(passing["status"] == "Pass" and "10.0.11, 10.0.15" in passing["result"]
+          and dotnet()["status"] == "Pass",
+          "a 10.x runtime beside older ones, and a current WebView2, pass, "
+          "and every version found is listed")
+    only_eleven = dotnet(shared={netcore: ["8.0.34", "11.0.1"],
+                                 desktop: ["8.0.34", "11.0.1"]})
+    check(only_eleven["status"] == "Fail"
+          and "11.x does not satisfy 10.x" in only_eleven["result"],
+          "a newer major version never stands in for the one Pro needs: only "
+          "8 and 11 installed is a Fail  <-- pinned defect")
+    rc_only = dotnet(shared={netcore: ["10.0.15"],
+                             desktop: ["10.0.0-rc.2.25502.107"]})
+    check(rc_only["status"] == "Fail" and "prerelease" in rc_only["result"],
+          "a prerelease alone does not satisfy a release")
+    missing_desktop = dotnet(shared={netcore: ["10.0.15"]})
+    check(missing_desktop["status"] == "Fail"
+          and "Microsoft.WindowsDesktop.App" in missing_desktop["result"]
+          and "no version is installed" in missing_desktop["result"],
+          "a framework with no folder at all is named")
+    check("only older versions" in dotnet(
+              shared={netcore: ["10.0.15"], desktop: ["8.0.34"]})["result"],
+          "and so is a framework with only older versions")
+    ten = runtimeconfig_json(("Microsoft.NETCore.App", "10.0.0"),
+                             ("Microsoft.WindowsDesktop.App", "10.0.10"))
+    check(dotnet(shared={netcore: ["10.0.15"], desktop: ["10.0.9"]},
+                 text=ten)["status"] == "Fail"
+          and dotnet(shared={netcore: ["10.0.15"], desktop: ["10.0.11"]},
+                     text=ten)["status"] == "Pass",
+          "versions compare as numbers: 10.0.9 is below 10.0.10, and 10.0.11 "
+          "is above it  <-- pinned defect")
+    check(dotnet(webview={0: "131.0.2903.9"})["status"] == "Warn"
+          and dotnet(webview={0: "132.0.1.0"})["status"] == "Pass"
+          and dotnet(webview={0: "0.0.0.0"})["status"] == "Warn",
+          "WebView2 131 and 0.0.0.0 warn on Pro 3.8, and exactly 132 passes")
+    check(dotnet(webview={0: "131.0.2903.9"}, release="3.6.0")["status"]
+          == "Pass",
+          "an old WebView2 does not warn for a Pro release below 3.8")
+    check(dotnet(webview={0: None})["status"] == "Warn"
+          and "Fixed Version" in dotnet(webview={0: None})["result"]
+          and dotnet(webview={0: None}, release="3.6.0")["status"] == "Info",
+          "no registered WebView2 warns on 3.8 and says a Fixed Version "
+          "runtime would not show; below 3.8 it is Info")
+    def drop_release(env):
+        env._reg[_norm(PRO_REG_KEY)].pop("RealVersion")
+        env._reg[_norm(PRO_REG_KEY)].pop("Version")
+        env._fileversions.pop(_norm(pro_exe), None)
+
+    check(dotnet(webview={0: None}, mutate=drop_release)["status"] == "Info",
+          "with Pro's release unknown the WebView2 floor is not applied")
+    user_only = dotnet(webview={0: None, 2: "158.0.4370.61"})
+    check(user_only["status"] == "Warn"
+          and "this user only" in user_only["result"],
+          "a per-machine Pro with a WebView2 installed for one user warns")
+    check(dotnet(webview={0: None, 2: "158.0.4370.61"},
+                 mutate=lambda e: e._reg[_norm(PRO_REG_KEY)].pop(
+                     "InstallDir"))["status"] == "Pass",
+          "and with the install type unknown that warning is skipped")
+    check(dotnet(webview={0: None, 1: "158.0.4370.61"})["status"] == "Pass",
+          "WebView2 under the plain machine key counts as per-machine")
+    def remove_config(env):
+        env._text.pop(_norm(config_path))
+        env._tree[_norm(ntpath.dirname(config_path))] = (
+            ntpath.dirname(config_path), [("ArcGISPro.exe", 9, 30, 0, False)])
+
+    nothing = dotnet(mutate=remove_config)
+    check(nothing["status"] == "Info" and nothing["measured"] is False
+          and "was not found" in nothing["result"],
+          "no runtimeconfig is Info, unmeasured")
+    locked = dotnet(mutate=lambda e: e._text.pop(_norm(config_path)))
+    check(locked["status"] == "Info" and locked["measured"] is False
+          and "cannot be opened" in locked["result"],
+          "and one that is there but cannot be opened is told apart from one "
+          "that is missing")
+    oversized = " " * (RUNTIMECONFIG_MAX_BYTES + 1)
+    for label, bad in (("invalid JSON", "{ not json"),
+                       ("an oversized file", oversized),
+                       ("no frameworks", runtimeconfig_json()),
+                       ("a framework with no version",
+                        json.dumps({"runtimeOptions": {"frameworks": [
+                            {"name": "Microsoft.NETCore.App"}]}})),
+                       ("a list instead of an object", "[1, 2]")):
+        got = dotnet(text=bad)
+        check(got["status"] == "Info" and got["measured"] is False,
+              "%s in the runtimeconfig is Info, unmeasured" % label)
+    check("larger than 64 KB" in dotnet(text=oversized)["result"],
+          "and an oversized one is refused by name")
+    check(dotnet(text=u"\ufeff" + runtimeconfig_json(
+              ("Microsoft.NETCore.App", "10.0.0")))["status"] == "Pass",
+          "a runtimeconfig that starts with a byte order mark still parses")
+    check(dotnet(webview={0: "131.0.1"}, text="{ not json")["status"]
+          == "Warn",
+          "a WebView2 that is too old is not hidden by an unusable "
+          "runtimeconfig")
+    other_arch = dotnet(envvars={"ProgramFiles": r"C:\Program Files (x86)",
+                                 "ProgramW6432": r"C:\Program Files"})
+    check(other_arch["status"] == "Pass"
+          and r"C:\Program Files\dotnet" in other_arch["observed"]
+          and r"(x86)\dotnet" not in other_arch["observed"],
+          "a 32-bit Python's ProgramFiles is ignored for ProgramW6432  "
+          "<-- pinned defect")
+    check(dotnet(envvars={"ProgramFiles": r"C:\Program Files (x86)",
+                          "ProgramW6432": None})["status"] == "Fail",
+          "with only the x86 folder named, the x64 runtimes are not found")
+    custom = dotnet(shared={r"D:\dotnet\shared\Microsoft.NETCore.App":
+                                ["10.0.2"],
+                            r"D:\dotnet\shared\Microsoft.WindowsDesktop.App":
+                                ["10.0.2"]},
+                    envvars={"DOTNET_ROOT": r"D:\dotnet"})
+    check(custom["status"] == "Pass" and r"D:\dotnet" in custom["observed"],
+          "a DOTNET_ROOT folder is searched, and listed as searched")
+    registered = dotnet(
+        shared={r"E:\rt\shared\Microsoft.NETCore.App": ["10.0.2"],
+                r"E:\rt\shared\Microsoft.WindowsDesktop.App": ["10.0.2"]},
+        mutate=lambda e: e._reg.__setitem__(
+            _norm(DOTNET_INSTALLED_KEY), {"InstallLocation": r"E:\rt" + chr(92)}))
+    check(registered["status"] == "Pass" and r"E:\rt" in registered["observed"],
+          "the registered install location is searched, trailing slash and "
+          "all")
+    twice = fake_healthy()
+    twice._env["DOTNET_ROOT"] = "c:/program files/DOTNET/"
+    check(len(dotnet_roots(twice)) == 1,
+          "one root named twice, in another case, is searched once")
+    no_root = dotnet(envvars={"ProgramFiles": None})
+    check(no_root["status"] == "Info" and no_root["measured"] is False
+          and "no .NET install folder" in no_root["result"],
+          "with no .NET folder to look in the result is unmeasured, not a "
+          "Fail")
+    for roll, shared_versions, want in (
+            ("Major", ["11.0.1"], "Pass"), ("Disable", ["10.0.15"], "Fail"),
+            ("Disable", ["10.0.0"], "Pass"), ("LatestPatch", ["10.1.0"], "Fail"),
+            ("LatestPatch", ["10.0.5"], "Pass"), ("Minor", ["11.0.1"], "Fail")):
+        got = dotnet(shared={netcore: shared_versions,
+                             desktop: shared_versions},
+                     text=runtimeconfig_json(
+                         ("Microsoft.NETCore.App", "10.0.0"),
+                         ("Microsoft.WindowsDesktop.App", "10.0.0"),
+                         rollForward=roll))
+        check(got["status"] == want and "roll-forward rule = %s" % roll
+              in got["observed"],
+              "rollForward %s with %s installed gives %s"
+              % (roll, shared_versions[0], want))
+    check("not a known value" in dotnet(text=runtimeconfig_json(
+              ("Microsoft.NETCore.App", "10.0.0"), rollForward="Sideways"))
+          ["observed"],
+          "a rollForward value this check does not know is said to be "
+          "treated as Minor")
+    aspnet = dotnet(text=runtimeconfig_json(
+        ("Microsoft.NETCore.App", "10.0.0"),
+        ("Microsoft.AspNetCore.App", "10.0.0")))
+    check(aspnet["status"] == "Fail"
+          and "Microsoft.AspNetCore.App" in aspnet["result"],
+          "any framework in the runtimeconfig is checked the same way")
+    check(dotnet_version("10.0.9") < dotnet_version("10.0.11")
+          and dotnet_version("10.0.0-rc.2")[1] is True
+          and dotnet_version("10.0.0+abc")[1] is False
+          and dotnet_version("10")[0] == (10, 0, 0)
+          and dotnet_version("rc") is None
+          and webview_version("0.0.0.0") is None
+          and webview_version("") is None,
+          "versions parse as integers, flag a prerelease, and treat empty "
+          "and 0.0.0.0 WebView2 versions as absent")
+
+    class FakeWinreg(object):
+        """Just enough winreg to see which registry view a read asks for."""
+        HKEY_LOCAL_MACHINE = "HKLM"
+        HKEY_CURRENT_USER = "HKCU"
+        HKEY_CLASSES_ROOT = "HKCR"
+        HKEY_USERS = "HKU"
+        KEY_READ = 0x20019
+        KEY_WOW64_64KEY = 0x100
+        opened = []
+
+        @classmethod
+        def OpenKey(cls, hive, sub, reserved, access):
+            cls.opened.append((hive, sub, access))
+            return cls()
+
+        def Close(self):
+            return None
+
+        @staticmethod
+        def QueryValueEx(key, name):
+            return ("158.0.4370.61", 1)
+
+    reader = Env()
+    reader.windows = True
+    with mock.patch.dict(sys.modules, {"winreg": FakeWinreg}):
+        value = reader.reg(WEBVIEW2_KEYS[0][1], "pv")
+    check(value == "158.0.4370.61" and len(FakeWinreg.opened) == 1
+          and FakeWinreg.opened[0][2] & FakeWinreg.KEY_WOW64_64KEY
+          and "WOW6432Node" in FakeWinreg.opened[0][1],
+          "a registry read always asks for the 64-bit view, so a 32-bit "
+          "Python still reads the WOW6432Node key as written and not a "
+          "redirected copy of it")
+    cap_dir = tempfile.mkdtemp(prefix="prostall-cap-")
+    try:
+        big = os.path.join(cap_dir, "big.json")
+        handle = open(big, "wb")
+        try:
+            handle.write(b"x" * 100)
+        finally:
+            handle.close()
+        real = Env()
+        check(real.read_text_capped(big, 10) == ("x" * 10, True)
+              and real.read_text_capped(big, 100) == ("x" * 100, False)
+              and real.read_text_capped(os.path.join(cap_dir, "none"), 10)
+              is None,
+              "a file over the cap is cut at the cap and reported as too "
+              "big, one at the cap is not, and a missing one is None")
+    finally:
+        shutil.rmtree(cap_dir, ignore_errors=True)
+    fake_cap = FakeEnv(text={r"C:\a.json": "x" * 100})
+    check(fake_cap.read_text_capped(r"C:\a.json", 10) == ("x" * 10, True)
+          and fake_cap.read_text_capped(r"C:\none.json", 10) is None,
+          "the stand-in machine caps a read the same way")
+
+    user_env_key, machine_env_key = ENVIRONMENT_KEYS[0][1], ENVIRONMENT_KEYS[1][1]
+    pro_dir = r"C:\Program Files\ArcGIS\Pro"
+
+    def variables(machine=None, user=None, folders=(), mutate=None):
+        """PF-47 on the healthy machine, with these variables set."""
+        env = fake_healthy()
+        env._reg[_norm(machine_env_key)] = dict(
+            {"Path": r"C:\Windows\system32"}, **(machine or {}))
+        if user is not None:
+            env._reg[_norm(user_env_key)] = user
+        for path in folders:
+            env._tree[_norm(path)] = (path, [])
+        if mutate:
+            mutate(env)
+        return by_id(run(env, opts_with())["checks"], "PF-47")
+
+    check(variables()["status"] == "Pass",
+          "no GIS, certificate or conda variable is a pass")
+    postgres = variables(machine={"PROJ_LIB": r"C:\Program Files\PostgreSQL"
+                                              r"\15\share\contrib\proj"},
+                         folders=[r"C:\Program Files\PostgreSQL\15\share"
+                                  r"\contrib\proj"])
+    check(postgres["status"] == "Warn" and "pyproj" in postgres["result"]
+          and "(machine)" in postgres["result"]
+          and "outside Pro's folders" in postgres["result"]
+          and "UNCONFIRMED" not in postgres["result"],
+          "a machine-wide PROJ_LIB under PostgreSQL warns, naming the "
+          "variable, its scope and its value, and claims nothing about Pro's "
+          "own GDAL")
+    check(variables(machine={"PROJ_DATA": pro_dir + r"\bin"})["status"]
+          == "Pass",
+          "PROJ_DATA inside the Pro install passes")
+    check(variables(user={"proj_lib": r"D:\x"})["status"] == "Warn"
+          and "(user)" in variables(user={"proj_lib": r"D:\x"})["result"],
+          "a lowercase variable name matches, and a user-scope variable says "
+          "so")
+    check(variables(machine={"GDAL_DATA": r"%ProgramFiles%\ArcGIS\Pro\bin"})
+          ["status"] == "Pass",
+          "a variable written with %ProgramFiles% is expanded before it is "
+          "compared")
+    check(variables(machine={"GDAL_DATA": pro_dir + r"\bin;D:\other"},
+                    folders=[r"D:\other"])["status"] == "Warn",
+          "one entry outside Pro, in a list of several, warns")
+    check(variables(machine={"GDAL_DATA": pro_dir + "\\bin" + chr(92)})
+          ["status"] == "Pass"
+          and variables(machine={"GDAL_DATA": "C:/Program Files/ArcGIS/Pro/bin"})
+          ["status"] == "Pass"
+          and variables(machine={"GDAL_DATA": pro_dir.lower() + r"\BIN"})
+          ["status"] == "Pass",
+          "a trailing backslash, forward slashes and another case all compare "
+          "equal")
+    clone_proj = (r"C:\Users\editor\AppData\Local\ESRI\conda\envs\clone"
+                  r"\Library\share\proj")
+    check(variables(machine={"PROJ_LIB": clone_proj},
+                    folders=[clone_proj])["status"] == "Pass",
+          "a cloned environment's own PROJ folder is allowed")
+    conda_proj = r"D:\conda\envs\x\Library\share\proj"
+    check(variables(machine={"PROJ_LIB": conda_proj}, folders=[conda_proj],
+                    mutate=lambda e: e._reg[_norm(PRO_REG_KEY)].__setitem__(
+                        "PythonCondaRoot", r"D:\conda"))["status"] == "Pass",
+          "and so is a folder under PythonCondaRoot")
+    gone = variables(machine={"PROJ_LIB": pro_dir + r"\nowhere"})
+    check(gone["status"] == "Warn" and "folder missing" in gone["result"]
+          and "outside" not in gone["result"],
+          "a folder under Pro that is not there warns as missing, not as "
+          "outside")
+    check(variables(machine={"PROJ_LIB": ""})["status"] == "Pass"
+          and variables(machine={"ARCTMPDIR": r"D:\tmp"})["status"] == "Pass",
+          "an empty value is not set, and ARCTMPDIR belongs to another check")
+    for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE",
+                 "CONDA_PREFIX", "CONDA_DEFAULT_ENV"):
+        check(variables(user={name: r"D:\x"})["status"] == "Info"
+              and name in variables(user={name: r"D:\x"})["result"],
+              "%s set for every program is Info, and named" % name)
+    bundle = variables(user={"SSL_CERT_FILE": r"D:\x\ca.pem"})
+    check("replace" not in bundle["result"].lower()
+          and "can change which certificates" in bundle["result"],
+          "SSL_CERT_FILE is not said to replace the certificate store, which "
+          "is UNCONFIRMED  <-- pinned defect")
+    check("UNCONFIRMED" in variables(user={"CONDA_PREFIX": "x"})["result"],
+          "what a machine-wide conda variable does is labelled UNCONFIRMED")
+    check(variables(machine={"PROJ_LIB": r"D:\x", "REQUESTS_CA_BUNDLE": "y"})
+          ["status"] == "Warn",
+          "a warning beats an Info finding")
+    check(variables(mutate=lambda e: e._reg.pop(_norm(machine_env_key)))
+          ["measured"] is False
+          and variables(mutate=lambda e: setattr(e, "windows", False))
+          ["status"] == "Info",
+          "a registry that holds no machine environment at all did not "
+          "answer, so the result is unmeasured and not a pass")
+    check(make_check(**decide_envvars(False, [], [], set()))["status"]
+          == "Info",
+          "an unreadable registry is Info")
+
+    def gp_run(condarc=None, folders=None, reg=None, envvars=None):
+        """PF-30 on the healthy machine, with a .condarc and conda folders."""
+        env = fake_healthy()
+        if condarc is not None:
+            env._text[_norm(r"C:\Users\editor\.condarc")] = condarc
+        for path, entries in (folders or {}).items():
+            env._tree[_norm(path)] = (path, entries)
+        for key, values in (reg or {}).items():
+            env._reg.setdefault(_norm(key), {}).update(values)
+        env._env.update(envvars or {})
+        return by_id(run(env, opts_with())["checks"], "PF-30")
+
+    def rc_lines(*rows):
+        return "\n".join(rows)
+
+    check(parse_envs_dirs(rc_lines("envs_dirs:", r"  - D:\envs", r"  - 'E:\more'",
+                                "channels:", "  - defaults"))
+          == [r"D:\envs", r"E:\more"],
+          "a block envs_dirs list is read, quotes removed, and it stops at "
+          "the next key")
+    check(parse_envs_dirs(r'envs_dirs: [D:\a, "E:\b"]') == [r"D:\a", r"E:\b"]
+          and parse_envs_dirs(rc_lines("envs_dirs:", r"- D:\a", "channels:",
+                                    "- defaults")) == [r"D:\a"],
+          "the one-line form and an unindented list are read too")
+    check(parse_envs_dirs(rc_lines("# envs_dirs:", r"  - D:\no", "envs_dirs:",
+                                r"  - D:\a  # why", r"  # - D:\b",
+                                r"  - D:\c#d")) == [r"D:\a", r"D:\c#d"],
+          "comments are dropped, but a # inside a path is kept")
+    check(parse_envs_dirs(chr(0xfeff) + rc_lines("envs_dirs:", r"  - D:\a"))
+          == [r"D:\a"],
+          "a byte order mark in front does not hide the key")
+    check(parse_envs_dirs("") == [] and parse_envs_dirs(None) == []
+          and parse_envs_dirs("{{ not yaml \x00\n- x") == []
+          and parse_envs_dirs(rc_lines("channels:", "  - defaults")) == [],
+          "a file with no envs_dirs, or one that is not YAML at all, gives "
+          "an empty list and no error")
+    rc_env = fake_healthy()
+    rc_env._text[_norm(r"C:\Users\editor\.condarc")] = rc_lines(
+        "envs_dirs:", r"  - %USERPROFILE%\conda", r"  - ~\more", r"  - rel\p",
+        r"  - D:\Envs", r"  - d:\envs", "  - ")
+    check(conda_envs_dirs(rc_env)[0] == [r"C:\Users\editor\conda",
+                                         r"C:\Users\editor\more", r"D:\Envs"],
+          "%VAR% and ~ expand, a relative or empty entry is dropped, and a "
+          "folder named twice in another case is kept once")
+    rc_env._text[_norm(r"C:\Users\editor\.condarc")] = rc_lines(
+        "envs_dirs:", *[r"  - D:\e%d" % n for n in range(30)])
+    check(len(conda_envs_dirs(rc_env)[0]) == CONDA_ENVS_DIRS_MAX,
+          "the number of folders read from a .condarc is capped")
+    rc_env._text[_norm(r"C:\Users\editor\.condarc")] = rc_lines(
+        "envs_dirs:", r"  - D:\Envs")
+    rc_env._env["CONDARC"] = r"D:\rc\.condarc"
+    rc_env._tree[_norm(r"D:\rc")] = (r"D:\rc", [(".condarc", 9, 1, 0, False)])
+    rc_env._text[_norm(r"D:\rc\.condarc")] = rc_lines("envs_dirs:", r"  - F:\x")
+    check(r"F:\x" in conda_envs_dirs(rc_env)[0],
+          "a file that CONDARC names is read as well")
+    rc_env._text[_norm(r"D:\rc\.condarc")] = "channels: [defaults]"
+    check("holds no envs_dirs folder" in conda_envs_dirs(rc_env)[1][0],
+          "a .condarc with no envs_dirs is noted, not an error")
+
+    clone_tree = {
+        r"D:\envs": [("clone", 0, 5, 0, True),
+                     ("clone.tar.bz2", 2 * 1024 ** 3, 5, 0, False)],
+        r"D:\envs\clone": [("conda-meta", 0, 5, 0, True)],
+        r"D:\envs\clone\conda-meta":
+            [("arcpy-3.4.0-py311_1.json", 9, 5, 0, False)]}
+    cloned = gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\envs"),
+                    folders=clone_tree)
+    check("cloned environment clone: arcpy 3.4" in cloned["observed"]
+          and "conda environment folder D:\\envs" in cloned["observed"],
+          "a clone in an envs_dirs folder is listed with its arcpy release, "
+          "under the folder it lives in")
+    check(cloned["status"] == "Info" and "1 upgrade backup archive"
+          in cloned["result"] and "failed" not in cloned["result"].lower()
+          and "safe to delete" in cloned["result"],
+          "an upgrade backup archive beside a healthy environment is Info, "
+          "never a failed-upgrade Warn  <-- pinned defect")
+    check("clone.tar.bz2" in cloned["observed"]
+          and "delete" in cloned["fix"].lower(),
+          "the archive is listed with its size and the fix says to delete it "
+          "once the upgrade works")
+    pythonpath = {r"HKCU\Environment": {"PYTHONPATH": r"C:\Python27"}}
+    check(gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\envs"), folders=clone_tree,
+                 reg=pythonpath)["status"] == "Warn",
+          "a Warn beats the archive Info")
+    check(gp_run()["status"] == "Pass",
+          "no .condarc and no archive changes nothing")
+    unreadable = gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\gone"))
+    check(r"D:\gone" in unreadable["observed"]
+          and "<not found or unreadable>" in unreadable["observed"]
+          and unreadable["status"] == "Pass",
+          "an envs_dirs folder that cannot be listed is noted, not graded")
+    noted = gp_run(condarc="channels: [defaults]")
+    check("holds no envs_dirs folder" in noted["observed"]
+          and noted["status"] == "Pass",
+          "a .condarc that names no folder is noted in the evidence")
+
+    pro_root = r"C:\Program Files\ArcGIS\Pro\bin\Python"
+    root_tree = {pro_root + r"\envs": [("arcgispro-py3", 0, 5, 0, True)],
+                 pro_root + r"\envs\arcgispro-py3": []}
+    hklm_root = {PRO_REG_KEY: {"PythonCondaRoot": pro_root}}
+    gone_env = {PRO_USER_KEY: {"PythonCondaEnv": "gone"}}
+    missing_env = gp_run(folders=root_tree, reg=dict(hklm_root, **gone_env))
+    check(missing_env["status"] == "Warn"
+          and "is not on this computer" in missing_env["result"]
+          and "<not found>" in missing_env["observed"],
+          "a named environment that is in no folder warns")
+    check(gp_run(folders=root_tree, reg=hklm_root)["status"] == "Pass"
+          and "<folder not verified>" not in gp_run(
+              folders=root_tree, reg=hklm_root)["observed"],
+          "arcgispro-py3 under PythonCondaRoot is found, and not warned about")
+    check(gp_run(reg=hklm_root)["status"] == "Pass"
+          and "<folder not verified>" in gp_run(reg=hklm_root)["observed"],
+          "with no folder readable, Pro's own arcgispro-py3 gets the benefit "
+          "of the doubt and is flagged as not verified, never warned about")
+    check(gp_run(folders={pro_root + r"\envs": []}, reg=hklm_root)["status"]
+          == "Warn",
+          "but with the envs folder readable and arcgispro-py3 not in it, "
+          "that warns too")
+    check(gp_run(reg=dict(gone_env))["status"] == "Warn",
+          "an environment with another name is warned about even when no "
+          "folder can be read")
+    check(gp_run(folders=root_tree,
+                 reg={PRO_REG_KEY: {"PythonCondaRoot": ""},
+                      PRO_USER_KEY: {"PythonCondaRoot": pro_root}})["status"]
+          == "Pass",
+          "PythonCondaRoot is taken from HKCU when HKLM holds none")
+    check(gp_run(folders=root_tree, reg={
+              PRO_USER_KEY: {"PythonCondaRoot": ""}, PRO_REG_KEY: {
+                  "PythonCondaRoot": pro_root}})["status"] == "Pass",
+          "and an empty HKCU value falls back to HKLM")
+    check(gp_run(condarc=rc_lines("envs_dirs:", r"  - D:\envs"),
+                 folders=clone_tree,
+                 reg={PRO_USER_KEY: {"PythonCondaEnv": "clone"}})["status"]
+          == "Info",
+          "a name found under an envs_dirs folder is found")
+    check(gp_run(folders={r"D:\abs\env": []},
+                 reg={PRO_USER_KEY: {"PythonCondaEnv": r"D:\abs\env"}})
+          ["status"] == "Pass"
+          and gp_run(reg={PRO_USER_KEY: {"PythonCondaEnv": r"D:\abs\env"}})
+          ["status"] == "Warn",
+          "an absolute environment path is tested as it is")
+    local_envs = r"C:\Users\editor\AppData\Local\ESRI\conda\envs"
+    live_shape = gp_run(
+        folders={local_envs: [("asirpro", 0, 5, 0, True),
+                              ("asirpro36", 0, 5, 0, True),
+                              ("asirpro.tar.bz2", 724551372, 5, 0, False)],
+                 pro_root + r"\envs": [("arcgispro-py3", 0, 5, 0, True)],
+                 pro_root + r"\envs\arcgispro-py3": []},
+        reg=hklm_root)
+    check(live_shape["status"] == "Info"
+          and "asirpro.tar.bz2" in live_shape["observed"]
+          and "690.99 MB" in live_shape["result"]
+          and "cloned environment asirpro36" in live_shape["observed"],
+          "the shape of the Pro 3.8 machine this was built on: two clones, "
+          "arcgispro-py3 found, one 691 MB backup archive, Info only")
+    gpd = lambda **kw: make_check(**decide_geoprocessing(**dict(dict(
+        pro_version="3.4", cache_path=r"C:\c", gp_files=[("g0.cache", 9, 1.0)],
+        python_vars=[], active_env="arcgispro-py3", clones=[], history=None),
+        **kw)))
+    check(gpd(active_missing=True)["status"] == "Warn"
+          and gpd(active_missing=False)["status"] == "Pass"
+          and gpd(active_missing=None)["status"] == "Pass",
+          "only a missing environment warns, and one that could not be "
+          "verified does not")
+    check(gpd(archives=[(r"C:\e\a.tar.bz2", 5)], clones=[("old", "3.2")],
+             active_env=None)["result"].count("archive") == 1
+          and "older release" in gpd(archives=[(r"C:\e\a.tar.bz2", 5)],
+                                    clones=[("old", "3.2")],
+                                    active_env=None)["result"],
+          "an old clone and an archive are both said in one Info result")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)

@@ -138,7 +138,8 @@ PASS  a file that is not a dump is not counted as one, because a Windows name fi
 PASS  a project folder the walk could not open is reported as unreadable rather than as clean: a scan that returns nothing for a folder it could not read says the tree is fine when it has no idea  <-- pinned defect
 PASS  and every per-user fix is refused under that profile, even with --apply, rather than reporting success and changing nothing for the editor  <-- pinned defect
 PASS  nothing is promoted to the act-first list off an unread machine  <-- pinned defect
-PASS  exactly three checks can still answer on a machine that reads back nothing: who is running the tool, whether Pro is open, and a graphics preference whose absence IS the finding. Every other check reports Info or Skipped rather than a verdict  <-- pinned defect
+PASS  exactly one check can still answer on a machine that reads back nothing: whether Pro is open. The graphics preference is Info with no Pro to set it for. Every other check reports Info or Skipped rather than a verdict  <-- pinned defect
+PASS  the account check is Info when no profile folder can be found: it was a Pass that said no other account had Pro data, off a profiles folder nobody listed  <-- pinned defect
 PASS  the cache folder is renamed aside, never deleted  <-- pinned defect
 PASS  when there was a previous value, the undo restores that value rather than deleting the setting  <-- pinned defect
 ...
@@ -295,7 +296,7 @@ That adds two bounded TCP probes and writes the report as text and as JSON.
 | `--no-open` | off | Write the HTML report but do not open it. |
 | `--sde-server HOST` | none | TCP-probe this geodatabase host. Connect only, no credential. Without it the probe is skipped. A URL, a path or a space in the value is refused with exit 64. |
 | `--sde-port PORT` | `1433` | Port for that probe. |
-| `--portal HOST` | none | TCP-probe this portal host on 443. Without it the probe is skipped. Refused like `--sde-server`. |
+| `--portal HOST` | none | TCP-probe this portal host on 443, and let PF-41 send it one HTTPS `HEAD /` to read its `Date` header. Without it neither is made. Refused like `--sde-server`. |
 | `--timeout MS` | `4000` | Bound on each network probe. |
 | `--apply` | off | Run the gated fixes. Each is refused unless its check actually failed, prints its own undo, and never deletes anything. |
 
@@ -320,7 +321,7 @@ and run as usual.
 | Thresholds | as listed in the file | Memory, disk, cache, latency, event window, share listing and `.aprx` bounds. |
 | `OPEN_HTML` | `True` | Open the HTML report in the default browser after writing it. `False` never opens it. |
 | `HTML_ORG_NAME` | `""` | The line above the title of the HTML report. `""` prints none. |
-| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. |
+| `DEFAULT_PRO_EXE` | `C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe` | Where Pro is assumed to be when the registry does not say. prostall reads `InstallDir` from the all-users key, then the per-user key, then tries this path and `%LOCALAPPDATA%\Programs\ArcGIS\Pro`, and uses the first `ArcGISPro.exe` that exists. |
 
 A check turned off is still in both reports, as Skipped with "turned off in CHECKS_ENABLED". A
 check that vanished would read as one that passed. A fix whose check is off is refused, even under
@@ -336,7 +337,7 @@ shipped value.
 
 ## What it checks
 
-Thirty-two checks. The thirteen that bear on lost edits run first and print first, because
+Forty-two checks. The thirteen that bear on lost edits run first and print first, because
 silent edit loss outranks every performance finding.
 
 **Data loss**, in the order they run and print.
@@ -363,11 +364,11 @@ silent edit loss outranks every performance finding.
 |---|---|
 | PF-02 | The SMB client settings, with multichannel graded only when a recent project is on a share. |
 | PF-03 | How long one listing takes in each of the first two share folders that hold a recent project. The report says how many further folders were not timed. One folder that cannot be listed makes it `Info`. |
-| PF-04 | The installed release and build. |
-| PF-05 | The display settings, read only. |
+| PF-04 | The installed release and patch, read from `ArcGISPro.exe` and compared with the registry. It is `Info`, and `Warn` when the executable and the registry name different releases. |
+| PF-05 | The display settings, read only, from user.config (the folder for the installed Pro release) and an administrator's `Pro.settingsConfig`. A locked admin value beats user.config; an unlocked one is used only when user.config does not store the setting. Pro 3.8 keeps none of them in user.config, so there the check is Info and says it could not check. |
 | PF-06 | The local cache: size, and how much of it is orphaned. |
-| PF-08 | The catalog search index, and whether it indexes network connections. |
-| PF-11 | Which graphics adapter Windows hands Pro. |
+| PF-08 | The catalog search index, and whether it indexes network connections (Info: Esri calls it time-consuming; many cached connection files warn). A setting no source holds is reported as not stored. |
+| PF-11 | Which graphics adapter Windows hands Pro. It is `Info` when Pro's exe cannot be found, and when the machine has one hardware display adapter (counted the PF-59 way, so software, virtual and emulated display adapters are not counted), because the setting then changes nothing. |
 | PF-12 | Installed and free memory. |
 | PF-13 | Free space on the system volume and on any local project volume. |
 | PF-15 | The active power plan. |
@@ -376,10 +377,20 @@ silent edit loss outranks every performance finding.
 | PF-22 | Layer refresh timers and the default geodatabase, read from inside the three newest recent `.aprx` files, only while DL-12 shows Pro closed. The report says how many older ones were not read. |
 | PF-26 | Whether a roaming profile carries the ESRI settings folder. |
 | PF-27 | Symbology that does not refresh after a field calculation. |
-| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, and Pro pointed at a conda environment cloned under an older release. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
+| PF-30 | Why Pro may sit at "Creating geoprocessing cache": Python variables (`PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP`) set for every program, Pro pointed at a conda environment cloned under an older release, and a named environment that is in no conda folder (including the `envs_dirs` folders a `.condarc` names). The `.tar.bz2` backups an environment upgrade leaves are reported as `Info`, safe to delete once the upgraded environment works. The `g*.cache` files and the geoprocessing XML log folder are listed, not graded. |
 | PF-31 | The SQL Server ODBC drivers installed, an older driver beside a supported one, and ODBC tracing left on. |
 | PF-32 | How long the database server's name takes to resolve, apart from the connect DL-10 times. Only with `--sde-server`. |
 | PF-33 | Add-in folders Pro reads at every start, and whether any is on a share or no longer reachable. |
+| PF-34 | Whether this is a remote or virtual desktop, and whether a Windows Server host runs more than one active session. Esri does not support several concurrent Pro sessions on one server. |
+| PF-38 | Compatibility settings Windows stores for `ArcGISPro.exe` (run as administrator, an older-Windows mode, a reduced colour mode), read from the user, machine and 32-bit machine keys. A high-DPI setting alone is `Info`. |
+| PF-39 | The .NET runtimes named in Pro's `ArcGISPro.runtimeconfig.json`, and the WebView2 runtime Pro 3.8 and later needs at version 132 or later. |
+| PF-47 | `PROJ_LIB`, `PROJ_DATA`, `GDAL_DATA` and `GDAL_DRIVER_PATH` set for every program and pointing away from Pro; certificate-bundle and conda variables are listed as `Info`. |
+| PF-48 | The Diagnostic Monitor log folder (`EventLogLocation`, HKLM before HKCU, else under Documents), whether logs were written in the last 7 days, and whether that folder is on a share or in OneDrive. Also whether an administrator turned off the Diagnostic Monitor shortcut, so the advice names the Help tab. |
+| PF-49 | The start-up paths under HKLM (`AdminSettingsPath`, `ConfigurationFolder`, `Configuration Folders`) that are missing, on a share or in OneDrive, and the registry values under Pro's Settings keys that Esri's registry-keys page does not list. |
+| PF-50 | Seven settings Esri recommends for work on remote data, read from `user.config` and the admin `Pro.settingsConfig`. Only with `--sde-server`, `--portal` or a connection file in the favorites folder. |
+| PF-59 | The graphics adapters, from the display class key: whether a real card exists, its video memory, whether the displays need more, the driver's age and whether Microsoft supplied it. |
+| PF-36 | How Pro is licensed, read from the `Licensing` key in both the machine and the user hive. Concurrent Use or Float on Pro 3.7 or later is a `Warn`: Esri says Concurrent Use is not valid from 3.7. Leftover Single Use values, an offline license and Concurrent Use on an older Pro are `Info`. No license server is contacted. |
+| PF-41 | Whether Windows Time is set to sync and running, from the registry and the service manager. With `--portal`, also how far this clock is from the portal's `Date` header. |
 
 PF-07 keeps its performance id and runs in the data-loss block on purpose. An earlier version
 reported those folders as a count and a size and called it disk churn, which routed a possible
@@ -395,12 +406,88 @@ recovery lead for the lost work into the performance section and out of the act-
   check `Info`, not a verdict either way. The same holds when the Pro release cannot be read:
   with clones present and nothing to compare them with, the check is `Info`. A third-party package or add-in that breaks the cache
   build cannot be told apart from a working one by reading files, so the fix names it and the
-  check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure.
+  check does not grade it. The 1000-file log allowance is this tool's, not an Esri figure. Besides
+  the default `ESRI\conda\envs` folder, it lists the folders named in `envs_dirs` in
+  `%USERPROFILE%\.condarc` and in a file `%CONDARC%` names; other `.condarc` locations and
+  `CONDA_ENVS_PATH` are not read. A named environment that is in none of those folders, nor in the
+  `envs` folder of `PythonCondaRoot`, warns. Pro's own `arcgispro-py3` is only judged missing when
+  that `envs` folder can be listed. An environment upgrade leaves a `.tar.bz2` archive of the old
+  one beside it: that is a backup, so it is `Info` and never a failed upgrade.
+- **PF-38, compatibility settings.** Windows stores one value per program path under
+  `AppCompatFlags\Layers`. The three keys are matched on the path in any case. The check cannot see
+  a shortcut's Run as administrator box, a Group Policy setting, or Pro started from another
+  folder, and the result says so. An elevated Pro "can lose" mapped drives is worded as a
+  possibility, because that effect is UNCONFIRMED. Settings the check does not know are listed as
+  `Info` and not graded.
+- **PF-39, .NET and WebView2.** The runtimeconfig is read up to 64 KB and the runtime folders are
+  listed under `DOTNET_ROOT`, the registered install location and the 64-bit Program Files, never
+  by running `dotnet`. A newer major version never satisfies the requirement: .NET 11 does not
+  stand in for 10, and a prerelease does not stand in for a release. `rollForward` in the file is
+  honoured. The WebView2 floor of 132 applies to Pro 3.8 and later only. A Fixed Version WebView2
+  has no registry key, so "not registered" says that it could not be seen. A runtimeconfig that is
+  missing or unusable makes the check `Info`, never a verdict.
+- **PF-47, environment variables.** Read from the registry, as PF-30 does. A machine environment
+  key with no values at all is treated as an unreadable registry, because a real one always holds
+  `Path`. A PROJ or GDAL variable warns when any entry is outside Pro's install, `PythonCondaRoot`
+  or the clone folder, or names a folder that is not there. 8.3 short paths are not resolved. The
+  effect on Pro's own GDAL is UNCONFIRMED, so the text names pyproj, rasterio and GDAL tools run
+  with Pro's or a cloned Python. `SSL_CERT_FILE` is never said to replace the certificate store.
 - **PF-31, ODBC.** "SQL Server", the driver every copy of Windows carries, is never counted as a
   second installed version. With no supported driver, the check is `Info` unless a host was given
   on the SQL Server port, because the geodatabase may not be SQL Server at all.
 - **PF-32, name lookup.** Skipped without `--sde-server`, so no lookup is made unasked. The 200 ms
   allowance is this tool's.
+- **PF-48, Diagnostic Monitor logs.** It sees that logs exist, how recent they are and where they
+  sit. It cannot see a debug level left on: Esri's two pages disagree on whether that persists,
+  and where Pro stores it is unconfirmed. Old log files are never called a slowdown. Esri names a
+  minor cost only while the monitor is open and logging. An `EventLogLocation` whose folder is
+  not there falls back to the next location, as Esri describes. A default folder on a share that
+  does not answer is `Info`, not a pass.
+- **PF-49, start-up paths.** Esri documents these values under HKLM, so an HKCU copy is listed as
+  not documented and is not tested as a path. A path with an unset `%VARIABLE%` is `Info`, because
+  this tool cannot test it. A share is not called wrong: Esri's own example is a UNC path, so the
+  warning says a slow or unreachable share delays start. The values Esri does not list are named
+  and never described as settings that change anything: Esri does not say Pro reads them, and
+  several look written by Pro itself. Empty Settings keys are `Info`, since an absent key and an
+  unreadable one read the same.
+- **PF-50, recommended settings.** The table is Esri's; the sample Pro ships contradicts it on
+  `EnableServerSideProcessingByDefault` and is not used. A setting that is not stored is read at
+  Esri's default, and four of the seven defaults are below the recommendation, so a profile that
+  stores none of them is `Info`, worded "at Esri's default". A locked admin value beats
+  `user.config`, and an unlocked one never masks a different user value. An admin file that cannot
+  be read, or is longer than 1 MB, is `Info`, never `Pass`. Copies under Pro's search index do
+  not count as remote-data use. The `user.config` names and their True/False spelling are
+  unconfirmed against a profile that changed them.
+- **PF-59, graphics.** Video memory is read from the 64-bit `HardwareInformation.qwMemorySize`. The
+  32-bit `MemorySize` and WMI `AdapterRAM` saturate near 4 GB, so a 12 GB card reads as 4 GB. When
+  only the 32-bit value exists the check says it is capped and does not judge memory. A real
+  adapter is a PCI or ACPI device. Virtual and indirect display drivers (`root\`), Hyper-V Video
+  (`vmbus\`), the Microsoft basic display driver and an emulated card such as VMware SVGA (by its
+  name, which only ever excludes) are listed and not counted, and their outputs
+  add no pixels to the display total. Without a real adapter the check warns on a client console and
+  is `Info` on a server or a remote session. The 7.5 GB floor (Esri recommends 8 GB and sets no
+  minimum), the 4K pixel total and the 24-month driver age are this tool's allowances, not Esri's.
+  Integrated graphics is told by name, which is a heuristic.
+- **PF-34, remote sessions.** Reads `GetSystemMetrics(SM_REMOTESESSION)`, the session count from
+  `WTSEnumerateSessionsW` (counts only, no names, active sessions other than session 0) and the
+  installation type. A server warns only with more than one active session, and the text says it
+  "may be multi-session", because Windows Server allows two administrator sessions. A remote
+  session is `Info` when it has a real graphics adapter and when PF-59 gave no answer, and warns
+  when it has none. `SESSIONNAME` only names the protocol. PCoIP and Blast may leave the remote
+  metric at 0, which is unconfirmed.
+- **PF-36, licensing.** Both hives are shown side by side, because Esri does not say which one
+  wins. A blank `AUTHORIZATION_TYPE` is read as Named User, which Esri's text does not confirm.
+  Values Esri does not document (`FlexNetService`, `DESKTOP_CONFIG` and others) and values that
+  differ from Esri's list (`ARCPRO_AUTH_TYPE=STANDARD`) are shown as found and never judged. The
+  Pro release is compared as numbers, so 3.10 is later than 3.7. With no release, Concurrent Use
+  is `Info`. An offline license is reported as checked out to this computer for a set time.
+- **PF-41, clock.** Nothing here runs `w32tm` or reads its text, which changes with the display
+  language. A Windows Time policy overrides the service's own settings. A workgroup computer
+  with the domain sync type is `Info`; the domain is told from the primary DNS suffix, which
+  a suffix set by hand can fool. The portal skew is a stand-in for the domain controller
+  difference Kerberos cares about: it is graded at 300 s inclusive, in either direction, and
+  called approximate. A portal that gives no usable `Date` header, or any request error, is
+  shown as unknown and never as a `Warn`.
 
 - **DL-04, adapter power.** One adapter that reads `Disabled` beside one nobody could read is
   `Info`, never `Pass`. An unelevated read often answers nothing for the setting, and did on the
@@ -497,7 +584,7 @@ command that undoes them.
 | Id | Acts on | What it does |
 |---|---|---|
 | AP-01 | PF-06 | Renames the local cache folder aside so Pro rebuilds it. Refused while Pro is running, and refused for a drive root, a Windows shell folder (Desktop, Documents, the profile, a OneDrive root) or any folder that holds a project, a geodatabase or a toolbox (`.aprx`, `.gdb`, `.gdbtable`, `.atbx`). PF-06 still warns about such a folder but offers no fix. |
-| AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro. |
+| AP-02 | PF-11 | Writes the high-performance graphics preference for ArcGIS Pro, keeping any other flag already in the value, such as `SwapEffectUpgradeEnable=1;`. Refused when Pro's exe is not on disk. |
 
 Five gates, in order: the check must exist, it must not be `Skipped`, it must be in `Warn` or
 `Fail` (an `Info` check is refused as not determined, never called healthy), it must be marked
@@ -662,6 +749,7 @@ so a profile called `o'brien` still gives a line that parses.
 
 - It reads a workstation. It does not read a server. Nothing here opens a geodatabase, runs a
   query, or signs in to a portal, and the two network probes are TCP connects that send nothing.
+  With `--portal`, PF-41 also sends one HTTPS `HEAD /` with no credential, and follows no redirect.
   With `--sde-server`, PF-32 also times the name lookup for that host, which asks the DNS server and
   sends nothing to the host.
 - Off Windows almost every check reports `Info` or `Skipped`, and the run exits 3. That is correct
@@ -764,6 +852,13 @@ Every Windows, Esri and Defender behaviour the newer checks rely on, and where i
   an archived 2015 page. The current
   [Get-NetAdapterPowerManagement](https://learn.microsoft.com/en-us/powershell/module/netadapter/get-netadapterpowermanagement)
   page names the cmdlet and its output class and does not list the values.
+- Remote session metrics: [GetSystemMetrics](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsystemmetrics),
+  and Esri on [virtualization](https://doc.esri.com/en/arcgis-pro/latest/get-started/virtualization-overview.html)
+  and [Citrix](https://doc.esri.com/en/arcgis-pro/latest/get-started/citrix-on-premises-vdi.html).
+- Graphics: [ArcGIS Pro system requirements](https://doc.esri.com/en/arcgis-pro/latest/get-started/arcgis-pro-system-requirements.html)
+  for video memory, 4K and driver advice. Microsoft documents `AdapterRAM` as a 32-bit value in
+  [Win32_VideoController](https://learn.microsoft.com/en-ie/Windows/Win32/cimwin32prov/win32-videocontroller).
+  `qwMemorySize` is not documented there and was confirmed only on a test workstation.
 - Mapped drive letters: [GetDriveTypeW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew)
   answers `DRIVE_REMOTE` (4) for a remote (network) drive.
 - The Diagnostic Monitor shortcut and its six tabs:
