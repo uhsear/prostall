@@ -44,6 +44,7 @@ import ntpath
 import os
 import re
 import socket
+import stat
 import sys
 import textwrap
 import time
@@ -632,19 +633,44 @@ def cache_triggers(total_bytes, files, cache_files, stale_files):
 # arguments for make_check, so a test can read the verdict without a machine.
 # =============================================================================
 
-def decide_session(me, other_profiles, elevated):
+def decide_session(me, profile, current_has_data, others, unreadable,
+                   elevated):
     """DL-00. Is this diagnostic reading the profile that actually edits?
 
     Pro leaves a roaming ESRI folder per profile. If a profile other than the
-    one running this carries that folder, every per-user check below read the
-    wrong hive, and its "absent" results mean nothing. That is more dangerous
-    than a plain failure, because absent reads as healthy.
+    one running this carries that folder, and the running one does not, every
+    per-user check below read the wrong hive, and its "absent" results mean
+    nothing. That is more dangerous than a plain failure, because absent reads
+    as healthy.
+
+    profile is the running profile's folder name, which is not the user name:
+    jsmith.CORP and jsmith.000 are common. current_has_data is None when that
+    folder could not be identified or read. others are the other profiles that
+    carry the folder; unreadable are the ones this account could not look
+    inside. Two profiles with Pro data, or any profile that could not be read,
+    is Info: the tool cannot tell which one the editor uses.
     """
     title = "Account being checked"
-    lines = ["Running as: %s  (elevated: %s)" % (me, elevated)]
-    for name in other_profiles:
-        lines.append("Profile carrying ArcGIS Pro user data: %s" % name)
-    if other_profiles:
+    lines = ["Running as: %s  (elevated: %s)" % (me, elevated),
+             "Profile folder: %s" % (profile or "<unknown>")]
+    for name in others:
+        lines.append("Other profile carrying ArcGIS Pro user data: %s" % name)
+    for name in unreadable:
+        lines.append("Profile that could not be read from this account: %s"
+                     % name)
+    if current_has_data is None:
+        return dict(
+            cid="DL-00", category="Session", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not tell which account prostall is running as, so "
+                   "whether the per-user results describe the editor was not "
+                   "determined.",
+            observed=lines,
+            expected="The running profile's folder is found and readable.",
+            impact="Treat the per-user results in this report as unchecked, "
+                   "and no per-user fix will run.",
+            fix="Run prostall again from the editor's own logged-on session.")
+    if others and not current_has_data:
         lines.append("Every per-user check in this report read the current "
                      "profile, not that one.")
         return dict(
@@ -652,8 +678,7 @@ def decide_session(me, other_profiles, elevated):
             title=title,
             result="Wrong account. prostall ran as %s, but ArcGIS Pro is "
                    "used from %s. The per-user results in this report "
-                   "describe the wrong account." % (me,
-                                                    ", ".join(other_profiles)),
+                   "describe the wrong account." % (me, ", ".join(others)),
             observed=lines,
             expected="The tool runs in the editor's own logged-on session, so "
                      "the ESRI folders, user.config, project paths, OneDrive "
@@ -661,9 +686,27 @@ def decide_session(me, other_profiles, elevated):
             impact="Settings that look missing in this report may only be "
                    "missing from this account. Treat every per-user result "
                    "as unchecked.",
-            fix="Sign in as %s and run prostall again, without \"Run as "
-                "administrator\". The machine-wide results in this report "
-                "are still valid." % ", ".join(other_profiles))
+            fix="Sign in as the owner of %s and run prostall again, without "
+                "\"Run as administrator\". The machine-wide results in this "
+                "report are still valid." % ", ".join(others))
+    if others or unreadable:
+        return dict(
+            cid="DL-00", category="Session", dataloss=True, status="Info",
+            title=title,
+            result="Not determined. %s" % (
+                "More than one profile on this computer has ArcGIS Pro data, "
+                "so prostall cannot tell which one the editor uses."
+                if others else
+                "Some profiles on this computer could not be read from this "
+                "account, so another one may hold the ArcGIS Pro data."),
+            observed=lines,
+            expected="Only the running profile carries ArcGIS Pro user data, "
+                     "and every other profile could be read.",
+            impact="The per-user results describe this profile. If the editor "
+                   "uses another one, they say nothing about the editor, and "
+                   "no per-user fix will run.",
+            fix="Run prostall in the editor's own logged-on session, without "
+                "\"Run as administrator\".")
     return dict(
         cid="DL-00", category="Session", dataloss=True, status="Pass",
         title=title,
@@ -2986,6 +3029,19 @@ class Env(object):
         except OSError:
             return False
 
+    def dir_state(self, path):
+        """"dir", "absent" or "unreadable". isdir cannot tell these apart.
+
+        Another user's profile is unreadable to a standard account, and an
+        unreadable folder is not an empty one.
+        """
+        try:
+            return "dir" if stat.S_ISDIR(os.stat(path).st_mode) else "absent"
+        except (FileNotFoundError, NotADirectoryError):
+            return "absent"
+        except (OSError, ValueError):
+            return "unreadable"
+
     def isfile(self, path):
         try:
             return bool(path) and os.path.isfile(path)
@@ -3087,26 +3143,48 @@ class Env(object):
 
     # -- processes, hardware, network --------------------------------------
 
-    def processes(self, image):
-        """Lines describing every running process with this image name.
-
-        None when the list could not be read: off Windows, or tasklist failed.
-        An empty list means tasklist ran and found none.
-        """
+    def session_id(self):
+        """This process's Windows session number, or None when unreadable."""
         if not self.windows:
             return None
         try:
-            import subprocess   # imported here so a plain run never spawns it
-            out = subprocess.check_output(
-                ["tasklist", "/FI", "IMAGENAME eq %s" % image, "/NH"],
-                stderr=subprocess.STDOUT)
+            import ctypes   # imported here so a non-Windows run never loads it
+            session = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.ProcessIdToSessionId(
+                    os.getpid(), ctypes.byref(session)):
+                return None
+            return session.value
         except Exception:
             return None
-        lines = []
-        for line in out.decode("utf-8", "replace").splitlines():
-            if line.lower().startswith(image.lower()):
-                lines.append(" ".join(line.split()))
-        return lines
+
+    def processes(self, image):
+        """Lines for every process with this image name in this session.
+
+        None when the list could not be read: off Windows, no session number,
+        or tasklist failed. An empty list means tasklist ran and found none.
+
+        tasklist lists every session. On a terminal server another editor's Pro
+        is not this editor's, so rows are kept only for this session. The CSV
+        form has the same columns in every language: image name, PID, session
+        name, session number, memory. Its header and its "no tasks" message
+        are localized, which is why neither is matched.
+        """
+        session = self.session_id()
+        if session is None:
+            return None
+        try:
+            import csv
+            import subprocess   # imported here so a plain run never spawns it
+            out = subprocess.check_output(
+                ["tasklist", "/FI", "IMAGENAME eq %s" % image,
+                 "/FO", "CSV", "/NH"], stderr=subprocess.STDOUT)
+            text = out.decode("utf-8", "replace")
+            rows = list(csv.reader(text.splitlines()))
+        except Exception:
+            return None
+        return [" ".join(row) for row in rows
+                if len(row) >= 4 and row[0].lower() == image.lower()
+                and row[3].strip() == str(session)]
 
     def memory(self):
         """(total_gb, free_gb), or (None, None) when it cannot be read.
@@ -3482,17 +3560,42 @@ def recent_projects(env, limit=12):
             for path, when in out[:limit]]
 
 
+# Folders under C:\Users that are never an editor's profile. Two are junctions
+# a standard account cannot open, and would read as unreadable profiles.
+NOT_PROFILE_FOLDERS = ("all users", "default", "default user", "defaultuser0",
+                       "public")
+
+
 def probe_session(env, facts):
     me = env.username()
+    home = (env.getenv("USERPROFILE") or "").rstrip("\\/")
+    profile = ntpath.basename(home)
+    profiles_root = ntpath.dirname(home)
+    suffix = ntpath.join("AppData", "Roaming", "ESRI", "ArcGISPro")
+    if not profile or not env.isdir(profiles_root):
+        return decide_session(me, profile, None, [], [], env.elevated())
+    # The roaming folder may be redirected, so APPDATA is read as well.
+    appdata = env.getenv("APPDATA")
+    mine = [env.dir_state(ntpath.join(home, suffix))]
+    if appdata:
+        mine.append(env.dir_state(ntpath.join(appdata, "ESRI", "ArcGISPro")))
+    if "dir" in mine:
+        current = True
+    else:
+        current = None if "unreadable" in mine else False
     others = []
-    profiles_root = ntpath.dirname((env.getenv("USERPROFILE") or "").rstrip("\\/"))
+    unreadable = []
     for name in env.subdirs(profiles_root):
-        if name.lower() == (me or "").lower():
+        folder = name.lower()
+        if folder == profile.lower() or folder in NOT_PROFILE_FOLDERS:
             continue
-        if env.isdir(ntpath.join(profiles_root, name, "AppData", "Roaming",
-                                 "ESRI", "ArcGISPro")):
+        state = env.dir_state(ntpath.join(profiles_root, name, suffix))
+        if state == "dir":
             others.append(name)
-    return decide_session(me, others, env.elevated())
+        elif state == "unreadable":
+            unreadable.append(name)
+    return decide_session(me, profile, current, others, unreadable,
+                          env.elevated())
 
 
 def probe_backup(env, facts):
@@ -4152,7 +4255,8 @@ def apply_gate(checks, target, per_user):
 
     Skipped is called out by name rather than folded into "not failing". A
     skipped check is one whose probe threw or produced nothing, and a fix that
-    fires off it acts on a determination that was never made.
+    fires off it acts on a determination that was never made. The same holds
+    for DL-00: a per-user fix needs it to have passed, not merely not failed.
     """
     check = by_id(checks, target)
     if check is None:
@@ -4173,7 +4277,18 @@ def apply_gate(checks, target, per_user):
         if session is not None and session["status"] == "Fail":
             return False, ("a per-user fix would write into this profile, not "
                            "the editor's. Re-run it in the editor's session")
+        if session is None or session["status"] != "Pass":
+            return False, ("the account check (DL-00) %s, so it is not known "
+                           "that this is the editor's profile and a per-user "
+                           "fix would write into it unverified. Re-run it in "
+                           "the editor's session"
+                           % ("did not run" if session is None
+                              else "was %s" % session["status"]))
     return True, ""
+
+
+class FixRefused(Exception):
+    """A fix that checked the machine again and found it no longer safe."""
 
 
 def fix_cache_aside(env, checks, facts):
@@ -4185,6 +4300,11 @@ def fix_cache_aside(env, checks, facts):
     why = cache_problem(env, path, [x.name for x in entries])
     if why:
         raise ValueError("%s was not renamed: %s" % (path, why))
+    # DL-12 ran minutes ago, before the slower probes. Ask again right before
+    # the rename, because Pro may have been opened since.
+    if env.processes("ArcGISPro.exe") != []:
+        raise FixRefused("ArcGIS Pro is open, or could not be checked, right "
+                         "before the rename. Close it and run --apply again")
     moved = "%s.prostall-%s" % (path,
                                 time.strftime("%Y%m%d%H%M%S",
                                               time.gmtime(env.now())))
@@ -4254,6 +4374,9 @@ def apply_fixes(checks, env, facts, do_apply, enabled=None):
             continue
         try:
             record = handler(env, checks, facts)
+        except FixRefused as exc:
+            notes.append("refused [%s] %s" % (cid, exc))
+            continue
         except Exception as exc:
             notes.append("failed [%s] %s: %s" % (cid, type(exc).__name__, exc))
             continue
@@ -5793,6 +5916,11 @@ class FakeEnv(Env):
     def isdir(self, path):
         return _norm(path) in self._tree
 
+    def dir_state(self, path):
+        if _norm(path) in self._tree:
+            return "dir"
+        return "unreadable" if _norm(path) in self._unreadable else "absent"
+
     def isfile(self, path):
         if not path:
             return False
@@ -6611,13 +6739,48 @@ def _self_test_body():
     # ------------------------------------------------------- the decisions
     print("-" * 70)
     print("every decision, on both sides of its branch")
-    check(decide_session("editor", [], False)["status"] == "Pass",
+    check(decide_session("editor", "editor", True, [], [], False)["status"]
+          == "Pass",
           "one profile with Pro data, and it is the one running: Pass")
-    wrong = decide_session("helpdesk", ["editor"], True)
+    wrong = decide_session("helpdesk", "helpdesk", False, ["editor"], [], True)
     check(wrong["status"] == "Fail",
-          "a second profile carrying Pro data fails the session check, because "
-          "every per-user result below it read the wrong hive")
+          "a second profile carrying Pro data, while the running one has none, "
+          "fails the session check, because every per-user result below it "
+          "read the wrong hive")
     check("editor" in wrong["fix"], "and the fix names the profile to re-run in")
+    wrong_blind = decide_session("helpdesk", "helpdesk", False, ["editor"],
+                                 ["other"], True)
+    check(wrong_blind["status"] == "Fail"
+          and "other" in _join(wrong_blind["observed"]),
+          "a profile that could not be read does not hide one that was seen "
+          "carrying the data: still Fail, and the unread one is listed")
+    both = decide_session("jsmith", "jsmith.CORP", True, ["helpdesk"], [],
+                          False)
+    check(both["status"] == "Info" and "measured" not in both
+          and "helpdesk" in _join(both["observed"])
+          and make_check(**both)["status"] == "Info",
+          "two profiles with Pro data is Info, not Fail: the tool cannot tell "
+          "which one the editor uses, and a helpdesk account that opened Pro "
+          "once must not condemn the editor's own run  <-- pinned defect")
+    blind = decide_session("jsmith", "jsmith.CORP", True, [], ["helpdesk"],
+                           False)
+    check(blind["status"] == "Info"
+          and "helpdesk" in _join(blind["observed"])
+          and "could not be read" in blind["result"],
+          "a profile this account could not open is Info, never the Pass "
+          "that says no other account has Pro data  <-- pinned defect")
+    unknown_me = decide_session("jsmith", "", None, [], [], False)
+    check(unknown_me["status"] == "Info" and unknown_me["measured"] is False
+          and make_check(**unknown_me)["status"] == "Info"
+          and "<unknown>" in _join(unknown_me["observed"]),
+          "a running profile that could not be identified is Info and "
+          "unmeasured, not a Pass off a folder nobody found  "
+          "<-- pinned defect")
+    named = decide_session("jsmith", "jsmith.CORP", True, [], [], False)
+    check(named["status"] == "Pass"
+          and "Profile folder: jsmith.CORP" in _join(named["observed"]),
+          "and the report names the profile folder, which is not the user "
+          "name")
 
     check(decide_backup(None, {}, "LOCAL")["status"] == "Info",
           "no settings file: the backup interval is undetermined, not healthy")
@@ -7390,6 +7553,26 @@ def _self_test_body():
           "<-- pinned defect")
     check(apply_gate(wrong_profile, "PF-06", False)[0] is True,
           "a machine-wide fix is unaffected by which profile is running")
+    for status in ("Skipped", "Info"):
+        unverified = [make_check("DL-00", "c", "t", status, "measured",
+                                 dataloss=True, measured=False),
+                      make_check("PF-06", "c", "t", "Warn", "measured", fix="f",
+                                 autofixable=True)]
+        allowed, why = apply_gate(unverified, "PF-06", True)
+        check(allowed is False and "DL-00" in why and status in why,
+              "a per-user fix is refused when the account check is %s, "
+              "because only a Pass proves this is the editor's profile  "
+              "<-- pinned defect" % status)
+        check(apply_gate(unverified, "PF-06", False)[0] is True,
+              "while a machine-wide fix does not depend on it")
+    no_session = [make_check("PF-06", "c", "t", "Warn", "measured", fix="f",
+                             autofixable=True)]
+    allowed, why = apply_gate(no_session, "PF-06", True)
+    check(allowed is False and "did not run" in why,
+          "a per-user fix is refused when the account check never ran  "
+          "<-- pinned defect")
+    check(apply_gate(gated, "PF-06", True)[0] is True,
+          "and runs when the account check passed")
 
     # ------------------------------------------------------ end to end, sick
     print("-" * 70)
@@ -7606,6 +7789,136 @@ def _self_test_body():
     check(misprofiled.written == [],
           "nothing at all was written to the wrong profile")
 
+    # DL-00 reads the profile folder USERPROFILE names, not the user name.
+    users = r"C:\Users"
+    pro_dir = r"\AppData\Roaming\ESRI\ArcGISPro"
+
+    def session_for(profile, with_data, others=(), locked=(), appdata=None,
+                    userprofile=True):
+        """DL-00 for user jsmith running from C:\\Users\\<profile>."""
+        home = users + "\\" + profile
+        names = [profile] + list(others) + list(locked)
+        tree = {users: [(name, 0, 0, 0, True) for name in names]}
+        if with_data:
+            tree[home + pro_dir] = []
+        if appdata:
+            tree[appdata + r"\ESRI\ArcGISPro"] = []
+        for name in others:
+            tree[users + "\\" + name + pro_dir] = []
+        envvars = {"APPDATA": appdata} if appdata else {}
+        if userprofile:
+            envvars["USERPROFILE"] = home
+        stand_in = FakeEnv(envvars=envvars, tree=tree, user="jsmith",
+                           unreadable=[users + "\\" + name + pro_dir
+                                       for name in locked])
+        return probe_session(stand_in, {})
+
+    for folder in ("jsmith.CORP", "jsmith.000", "JSMITH"):
+        own = session_for(folder, True)
+        check(own["status"] == "Pass" and "ran as jsmith" in own["result"],
+              "the editor's own profile folder %s is not another account "
+              "when it differs from the user name  <-- pinned defect" % folder)
+    check(session_for("jsmith.CORP", True, others=["helpdesk"])["status"]
+          == "Info",
+          "an own profile and a helpdesk profile that both carry Pro data "
+          "is Info  <-- pinned defect")
+    check(session_for("helpdesk", False, others=["jsmith"])["status"]
+          == "Fail",
+          "a running profile with no Pro data beside one that has it is the "
+          "wrong account")
+    check(session_for("jsmith", False)["status"] == "Pass",
+          "a lone profile that has never opened Pro passes")
+    hidden = session_for("jsmith", True, locked=["helpdesk"])
+    check(hidden["status"] == "Info"
+          and "helpdesk" in _join(hidden["observed"]),
+          "another profile this account cannot open is Info, never Pass  "
+          "<-- pinned defect")
+    hidden_wrong = session_for("jsmith", False, others=["editor"],
+                               locked=["helpdesk"])
+    check(hidden_wrong["status"] == "Fail",
+          "while one seen carrying the data is still Fail beside an unread one")
+    system_only = session_for("jsmith", True,
+                              locked=["All Users", "Default", "Default User",
+                                      "Public", "DefaultUser0"])
+    check(system_only["status"] == "Pass",
+          "the Windows folders that are not profiles are never counted, "
+          "locked or not: on a plain machine they would turn every run to "
+          "Info  <-- pinned defect")
+    roaming = r"\\files\roam\jsmith\AppData\Roaming"
+    check(session_for("jsmith", False, appdata=roaming)["status"] == "Pass"
+          and session_for("jsmith", False, others=["helpdesk"],
+                          appdata=roaming)["status"] == "Info"
+          and session_for("jsmith", False, others=["helpdesk"])["status"]
+          == "Fail",
+          "a roaming folder redirected off the profile still counts as the "
+          "running profile's Pro data  <-- pinned defect")
+    check(session_for("jsmith", True, userprofile=False)["status"] == "Info",
+          "a run with no USERPROFILE cannot name its own profile: Info")
+    check(probe_session(FakeEnv(envvars={"USERPROFILE": users + "\\jsmith"},
+                                tree={}), {})["status"] == "Info",
+          "and so is one whose profiles folder cannot be listed")
+    sealed = FakeEnv(envvars={"USERPROFILE": users + "\\jsmith"},
+                     tree={users: [("jsmith", 0, 0, 0, True)]}, user="jsmith",
+                     unreadable=[users + "\\jsmith" + pro_dir])
+    check(probe_session(sealed, {})["status"] == "Info",
+          "a running profile that is itself unreadable is Info, not Fail or "
+          "Pass")
+
+    unchecked = fake_sick()
+    unchecked._procs = []
+    unchecked_run = run(unchecked, opts_with(apply=True,
+                                             checks_enabled={"DL-00": False}))
+    check(by_id(unchecked_run["checks"], "DL-00")["status"] == "Skipped"
+          and unchecked_run["applied"] == [] and unchecked.written == [],
+          "with the account check turned off, --apply changes nothing: the "
+          "profile was never verified  <-- pinned defect")
+
+    class PuzzledEnv(FakeEnv):
+        def dir_state(self, path):
+            raise OSError("the profile folder could not be examined")
+
+    puzzled = fake_sick()
+    puzzled._procs = []
+    puzzled.__class__ = PuzzledEnv
+    puzzled_run = run(puzzled, opts_with(apply=True))
+    check(by_id(puzzled_run["checks"], "DL-00")["status"] == "Skipped"
+          and puzzled_run["applied"] == [] and puzzled.written == [],
+          "a session check that dies is Skipped, and --apply changes nothing "
+          "off it  <-- pinned defect")
+
+    class LateEnv(FakeEnv):
+        """Pro is closed for the whole run, and opens just before the fix."""
+        calls = 0
+
+        def processes(self, image):
+            LateEnv.calls += 1
+            return [] if LateEnv.calls == 1 else [
+                "ArcGISPro.exe 4321 Console 1 90,000 K"]
+
+    late = fake_sick()
+    late.__class__ = LateEnv
+    late._procs = []
+    late_run = run(late, opts_with(apply=True))
+    check([r["id"] for r in late_run["applied"]] == ["AP-02"]
+          and [n for n in late_run["notes"]
+               if n.startswith("refused [AP-01]") and "ArcGIS Pro is open" in n]
+          and not [w for w in late.written if w[0] == "rename"],
+          "Pro opening after DL-12 ran, before the cache rename, refuses the "
+          "rename and says why, and the graphics fix beside it still runs  "
+          "<-- pinned defect")
+    unsure_late = fake_sick()
+    unsure_late._procs = None
+    unsure_cache = unsure_late._env["LOCALAPPDATA"] + r"\ESRI\Local Caches"
+    try:
+        fix_cache_aside(unsure_late, [], {"cache_path": unsure_cache})
+        unsure_refused = False
+    except FixRefused:
+        unsure_refused = True
+    check(unsure_refused and unsure_late.written == [],
+          "a process list that cannot be read right before the rename also "
+          "refuses it: not knowing is not the same as Pro being closed  "
+          "<-- pinned defect")
+
     # ---------------------------------------------------- end to end, healthy
     healthy = run(fake_healthy(), opts_with())
     healthy_status = dict([(c["id"], c["status"]) for c in healthy["checks"]])
@@ -7641,12 +7954,15 @@ def _self_test_body():
     check(bare_status["DL-06"] == "Info", "unreadable redirection is Info")
     check(bare_status["PF-15"] == "Info", "an unreadable power plan is Info")
     check(sorted([cid for cid, status in bare_status.items()
-                  if status in DETERMINED]) == ["DL-00", "DL-12", "PF-11"],
-          "exactly three checks can still answer on a machine that reads back "
-          "nothing: who is running the tool, whether Pro is open, and a "
-          "graphics preference whose absence IS the finding. Every other "
-          "check reports Info or Skipped rather than a verdict  "
-          "<-- pinned defect")
+                  if status in DETERMINED]) == ["DL-12", "PF-11"],
+          "exactly two checks can still answer on a machine that reads back "
+          "nothing: whether Pro is open, and a graphics preference whose "
+          "absence IS the finding. Every other check reports Info or Skipped "
+          "rather than a verdict  <-- pinned defect")
+    check(bare_status["DL-00"] == "Info",
+          "the account check is Info when no profile folder can be found: "
+          "it was a Pass that said no other account had Pro data, off a "
+          "profiles folder nobody listed  <-- pinned defect")
 
     # ---------------------------------------------- a probe that dies mid-run
     class BrokenEnv(FakeEnv):
@@ -8500,15 +8816,37 @@ def _self_test_body():
     def tasklist_fails(*args, **kwargs):
         raise subprocess.CalledProcessError(1, "tasklist")
 
+    tasklist_args = []
+
+    def tasklist_logs(out):
+        def fake(*args, **kwargs):
+            tasklist_args.append(args[0])
+            return out
+        return fake
+
+    winenv.session_id = lambda: 1
     try:
-        subprocess.check_output = tasklist_says(
-            b"ArcGISPro.exe     9120 Console    1  2,100,480 K\r\n"
-            b"other.exe 7 Console 1 10 K\r\n")
+        subprocess.check_output = tasklist_logs(
+            b'"ArcGISPro.exe","9120","Console","1","2,100,480 K"\r\n'
+            b'"ArcGISPro.exe","7788","RDP-Tcp#3","2","1,000 K"\r\n'
+            b'"other.exe","7","Console","1","10 K"\r\n')
         running = winenv.processes("ArcGISPro.exe")
         subprocess.check_output = tasklist_says(
             b"INFO: No tasks are running which match the specified "
             b"criteria.\r\n")
         none_running = winenv.processes("ArcGISPro.exe")
+        subprocess.check_output = tasklist_says(
+            b'INFORMATION: Es werden keine Aufgaben ausgef\xc3\xbchrt.\r\n'
+            b'"ARCGISPRO.EXE","55","Konsole","1","9 K"\r\n')
+        localized = winenv.processes("ArcGISPro.exe")
+        subprocess.check_output = tasklist_says(
+            b'"ArcGISPro.exe","7788","RDP-Tcp#3","2","1,000 K"\r\n')
+        other_session_only = winenv.processes("ArcGISPro.exe")
+        winenv.session_id = lambda: None
+        subprocess.check_output = tasklist_says(
+            b'"ArcGISPro.exe","9120","Console","1","2,100,480 K"\r\n')
+        no_session = winenv.processes("ArcGISPro.exe")
+        winenv.session_id = lambda: 1
         subprocess.check_output = tasklist_fails
         unreadable_list = winenv.processes("ArcGISPro.exe")
         subprocess.check_output = tasklist_says(
@@ -8521,9 +8859,22 @@ def _self_test_body():
         plan_failed = winenv.power_plan()
     finally:
         subprocess.check_output = real_check_output
+        del winenv.session_id
     check(running == ["ArcGISPro.exe 9120 Console 1 2,100,480 K"],
-          "a tasklist line for a running Pro is read, and the other "
-          "process is not")
+          "a tasklist line for a running Pro in this session is read, and "
+          "the other process is not")
+    check(other_session_only == [],
+          "a Pro running in another user's session is not this editor's Pro: "
+          "on a terminal server it blocked every check and fix  "
+          "<-- pinned defect")
+    check(no_session is None,
+          "a session number that cannot be read is an unreadable list, not "
+          "every session's Pro  <-- pinned defect")
+    check(localized == ["ARCGISPRO.EXE 55 Konsole 1 9 K"]
+          and tasklist_args[0][-3:] == ["/FO", "CSV", "/NH"],
+          "the rows are CSV and matched by column, so a localized header or "
+          "a localized no-tasks message neither hides a running Pro nor "
+          "invents one  <-- pinned defect")
     check(none_running == [],
           "and tasklist finding none is an empty list: Pro is closed")
     check(unreadable_list is None,
@@ -9028,6 +9379,52 @@ def _self_test_body():
         GlobalMemoryStatusEx=lambda ref: 0)), winenv.memory) == (None, None)
         and with_windll(_BrokenWindll(), winenv.memory) == (None, None),
         "and a call that reports failure, or raises, is unread")
+
+    def fill_session(pid, ref):
+        ref._obj.value = 7
+        return 1
+
+    check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        ProcessIdToSessionId=fill_session)), winenv.session_id) == 7,
+        "the session number is read from the process token's session")
+    check(with_windll(types.SimpleNamespace(kernel32=types.SimpleNamespace(
+        ProcessIdToSessionId=lambda pid, ref: 0)), winenv.session_id) is None
+        and with_windll(_BrokenWindll(), winenv.session_id) is None
+        and OffMachine().session_id() is None,
+        "and a call that fails, raises, or runs off Windows is unread")
+    check(live.session_id() is None or live.session_id() >= 0,
+          "the real session number is a number, or None where there is none")
+
+    state_root = tempfile.mkdtemp(prefix="prostall-state-")
+    try:
+        state_dir = os.path.join(state_root, "d")
+        state_file = os.path.join(state_root, "f.txt")
+        os.makedirs(state_dir)
+        handle = io.open(state_file, "w")
+        handle.close()
+        real_state_stat = os.stat
+
+        def stat_locked(path, *args, **kwargs):
+            if str(path).endswith("locked"):
+                raise PermissionError("access denied")
+            return real_state_stat(path, *args, **kwargs)
+
+        os.stat = stat_locked
+        try:
+            locked_state = live.dir_state(os.path.join(state_root, "locked"))
+        finally:
+            os.stat = real_state_stat
+        check(live.dir_state(state_dir) == "dir"
+              and live.dir_state(os.path.join(state_root, "none")) == "absent"
+              and live.dir_state(state_file) == "absent"
+              and live.dir_state(os.path.join(state_file, "x")) == "absent",
+              "a folder is a dir, and a missing path or a file is absent")
+        check(locked_state == "unreadable"
+              and live.dir_state("bad" + chr(0) + "path") == "unreadable",
+              "a folder this account may not open is unreadable, not absent: "
+              "isdir reads both as False  <-- pinned defect")
+    finally:
+        shutil.rmtree(state_root, ignore_errors=True)
 
     registry_calls = []
 
