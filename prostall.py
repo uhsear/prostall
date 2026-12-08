@@ -1272,6 +1272,12 @@ def setting_line(name, settings, admin, config_path, admin_state):
 
     "<absent>" is printed only when neither source could be read, because a
     setting a readable file does not hold is "not stored", not unknown.
+
+    An unreadable user.config is worded outside NOT_MEASURED. It is one
+    source of one line, and a check that measured something else, such as
+    PF-08's connection copies or a locked administrator value in PF-05,
+    still gives its verdict. Each caller returns Info itself when nothing
+    was read.
     """
     section = SETTING_SECTIONS.get(name)
     entry = (admin or {}).get((section, name))
@@ -1293,7 +1299,7 @@ def setting_line(name, settings, admin, config_path, admin_state):
         return value, "%s = %s  (%s)" % (name, value, how)
     parts = []
     if config_path and settings is None:
-        parts.append("user.config could not be read or parsed")
+        parts.append("user.config is unreadable or malformed")
     elif config_path:
         parts.append("not stored in user.config")
     if admin_state == "unreadable":
@@ -3806,7 +3812,9 @@ def decide_disk(volumes, unread=()):
                           pct, " and ".join(why)))
             low_roles.extend(roles)
     for name, roles in unread:
-        lines.append("%s  not measured: it could not be read"
+        # Worded outside NOT_MEASURED: a low volume beside it is still a
+        # measured Warn, and make_check would refuse the phrase.
+        lines.append("%s  free space unavailable: Windows gave no figure"
                      % _volume_label(name, roles))
     if low:
         hints = []
@@ -16838,13 +16846,14 @@ def _self_test_body():
     check(probe_disk(disk_env(r"D:\ArcGISProCache", two),
                      {"recent": [(r"E:\Work\a.aprx", 0, "LOCAL"),
                                  (r"F:\Work\b.aprx", 0, "NETWORK")]})
-          ["observed"][-1].startswith("E:\\ (recent projects)  not measured"),
+          ["observed"][-1].startswith("E:\\ (recent projects)  free space "
+                                      "unavailable"),
           "a local recent project adds its volume and a share one does not")
     synced = probe_disk(disk_env(r"D:\ArcGISProCache", two),
                         {"recent": [(r"D:\OneDrive\a.aprx", 0, "ONEDRIVE"),
                                     (r"E:\OneDrive\b.aprx", 0, "ONEDRIVE")]})
     check("D:\\ (cache, recent projects)" in _join(synced["observed"])
-          and "E:\\ (recent projects)  not measured" in _join(
+          and "E:\\ (recent projects)  free space unavailable" in _join(
               synced["observed"]),
           "a OneDrive-synced project adds the local volume it sits on: PF-13 "
           "used to read only volumes of projects classed LOCAL  "
@@ -18656,11 +18665,14 @@ def _self_test_body():
           "<-- pinned defect")
     unread_low = decide_disk([("C:\\", 500 * gib, 5 * gib, ["system"])],
                              [("E:\\", ["recent projects"])])
-    check(unread_low["status"] == "Warn"
-          and "E:\\ (recent projects)  not measured"
-          in _join(unread_low["observed"]),
-          "a low volume still warns when another could not be read, and the "
-          "unread one is listed")
+    unread_low = attempt(lambda: make_check(**unread_low))
+    check(not isinstance(unread_low, Exception)
+          and unread_low["status"] == "Warn" and unread_low["measured"]
+          and "C: (system)" in unread_low["result"]
+          and "E:\\ (recent projects)  free space unavailable"
+          in unread_low["observed"],
+          "a low volume still warns when another could not be read, the "
+          "record is built, and both volumes are named  <-- pinned defect")
     only_unread = decide_disk([], [("E:\\", ["cache"])])
     check(only_unread["measured"] is False
           and "E:\\ (cache)  not measured" in only_unread["observed"],
@@ -27481,9 +27493,23 @@ def _self_test_body():
              "false)",
           "with no user.config the administrator file alone is named")
     check(setting_line("RenderingMode", None, {}, "c", "absent")[1]
-          == "RenderingMode: user.config could not be read or parsed",
+          == "RenderingMode: user.config is unreadable or malformed",
           "a user.config that could not be parsed is named as unread, not as "
           "a file that lacks the setting  <-- pinned defect")
+    unread_index = attempt(lambda: make_check(**decide_index(
+        0, 0, INDEX_MANY_CONNECTIONS, "s", None, {}, "ok", "c")))
+    check(not isinstance(unread_index, Exception)
+          and unread_index["status"] == "Warn" and unread_index["measured"]
+          and "IndexNetworkConnections: user.config is unreadable"
+          in unread_index["observed"],
+          "a pile of connection copies still warns when user.config is "
+          "unreadable, and the record is built  <-- pinned defect")
+    unread_stereo = attempt(lambda: make_check(**decide_rendering(
+        "c", None, locked, "ok")))
+    check(not isinstance(unread_stereo, Exception)
+          and unread_stereo["status"] == "Warn",
+          "and a locked stereoscopic mode still warns when user.config is "
+          "unreadable")
     unread_rendering = decide_rendering("c", None, admin, "ok")
     check(unread_rendering.get("measured", True) is not False
           and "RenderingMode = DirectX  (set by administrator, locked)"
