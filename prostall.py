@@ -20,9 +20,11 @@ this fills, from the outside, before the case is opened.
 Check by default. A plain run reads and prints. --apply is the only path that
 changes machine state, every applied change prints its own undo, and nothing
 here deletes anything. The network probes are opt-in: without --sde-server and
---portal no host is contacted. The one exception is a project folder that
-already lives on a share: reading it crosses the network, as Pro does when it
-opens the project, and PF-03 times one listing of it.
+--portal no host is contacted. With --portal, PF-40 also contacts the hosts
+the portal's certificate names for revocation, and PF-35 fetches a PAC script.
+The one exception is a project folder that already lives on a share: reading
+it crosses the network, as Pro does when it opens the project, and PF-03
+times one listing of it.
 
     python prostall.py --self-test
     python prostall.py
@@ -32,7 +34,8 @@ opens the project, and PF-03 times one listing of it.
 
 Exit codes: 0 nothing to act on, 1 performance findings only, 2 at least one
 finding bearing on lost edits, 3 no finding but nothing was determined either,
-64 usage error or a report that could not be written.
+64 usage error, an unsupported Python, or a report that could not be written,
+70 prostall itself stopped on an unexpected error and produced no result.
 """
 
 from __future__ import print_function
@@ -51,6 +54,7 @@ import stat
 import struct
 import sys
 import textwrap
+import threading
 import time
 
 # =============================================================================
@@ -118,6 +122,11 @@ CHECKS_ENABLED = {
     "PF-45": True,   # Efficiency mode, battery saver and power mode
     "PF-46": True,   # Windows, processor and architecture
     "PF-51": True,   # Antivirus filter drivers registered
+    "PF-35": True,   # Proxy, PAC and auto-detect settings
+    "PF-37": True,   # Remembered network drives that are not connected
+    "PF-40": True,   # Certificate revocation servers for the portal
+    "PF-42": True,   # Windows 11 24H2/25H2 slowdown on network shares
+    "PF-57": True,   # Wi-Fi or VPN between this PC and the server
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -222,6 +231,16 @@ SHARE_LIST_WARN_MS = 400
 SHARE_LIST_FAIL_MS = 1500
 SHARE_LIST_LIMIT = 500
 SHARE_FOLDERS_TIMED = 2
+# A share that has not answered by now is dead for this run. The operating
+# system waits far longer, so the wait is cut here, on a thread that is left
+# to die with the process.
+SHARE_IO_TIMEOUT_MS = 5000
+
+# A child process that has not answered by now is reported as unread.
+SUBPROCESS_TIMEOUT_S = 30
+# A name with more addresses than this is tried on the first few only, so a
+# round-robin name with every address dead cannot hold the run.
+TCP_MAX_ADDRESSES = 4
 
 # The .aprx read is bounded, because a project on a share is exactly where a
 # full read is slow.
@@ -275,6 +294,18 @@ LONG_PATHS_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem"
 LONG_PATHS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\FileSystem"
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+# Proxy, certificate revocation and name-search checks (PF-35, PF-40, PF-32).
+# These figures are this tool's allowances, not published ones. Windows
+# honours only the first 50 DNS suffixes (a 2016 code review, UNCONFIRMED for
+# current builds).
+PAC_WARN_MS = 1000              # a PAC script this slow is worth naming
+PAC_MAX_BYTES = 1024 ** 2       # the most of a PAC script that is read
+REVOCATION_HOSTS_MAX = 6        # revocation hosts probed, one connect each
+DNS_SUFFIX_MANY = 10
+DNS_SUFFIX_LIMIT = 50
+DNS_1014_MANY = 10              # event 1014 in the window, with no host named
+DNS_1014_DAYS = 7
 
 # =============================================================================
 # THE STATUS CONTRACT. This is the whole point of the tool.
@@ -660,6 +691,19 @@ ENCRYPTION_METHODS = {
     2: "AES 256 with diffuser", 3: "AES 128", 4: "AES 256",
     5: "hardware encryption, no software cost", 6: "XTS-AES 128",
     7: "XTS-AES 256"}
+
+# Windows' proxy settings. The Connections blob holds the flags WinINet reads.
+# ProxySettingsPerUser = 0 in the policy key moves every setting to HKLM.
+INTERNET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+PROXY_POLICY_KEY = (r"HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion"
+                    r"\Internet Settings")
+PROXY_FLAG_NAMES = ((0x02, "manual proxy"), (0x04, "PAC script"),
+                    (0x08, "auto-detect"))
+
+# Where the DNS suffix search list lives. A Group Policy list wins over the
+# Tcpip one (UNCONFIRMED in the sources this was written from).
+DNS_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"
+TCPIP_PARAMETERS_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
 
 
 class UnmeasuredFinding(ValueError):
@@ -2330,14 +2374,18 @@ def tcp_failure_kind(error):
 
 
 def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
-               dataloss=False, flag="--sde-server"):
+               dataloss=False, flag="--sde-server", note=""):
     """DL-10 and PF-19. One bounded TCP connect, reported honestly.
 
-    probe: None when no host was given, else (open, elapsed_ms, error). open
-    is None when the host name did not resolve.
+    probe: None when no host was given, else (open, elapsed_ms, error) or
+    (open, elapsed_ms, error, resolve_ms). open is None when the host name did
+    not resolve. elapsed_ms is the connect alone, and every verdict here is
+    about it: the name lookup is PF-32's to judge, so a slow DNS server does
+    not read as a slow database server.
 
     Connect only. No credential is read, sent or stored, and nothing is written
-    to the socket after the handshake.
+    to the socket after the handshake. The connect is direct: it does not use
+    the Windows proxy or PAC script, so note says so where that matters.
     """
     if not host:
         return dict(
@@ -2349,7 +2397,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
             expected="A reachable host.",
             fix="To test it, run prostall again with %s <server name>."
                 % flag)
-    opened, elapsed, error = probe
+    opened, elapsed, error = probe[:3]
+    resolve_ms = probe[3] if len(probe) > 3 else None
     kind = tcp_failure_kind(error)
     if opened is None or (opened is False and kind == "dns"):
         return dict(
@@ -2364,6 +2413,8 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
                 "connected, then run prostall again.")
     observed = "%s:%d open=%s elapsed=%d ms%s" % (
         host, port, opened, elapsed, (" (%s)" % error) if error else "")
+    if resolve_ms is not None:
+        observed += "; the name lookup took %d ms and is not counted" % resolve_ms
     if not opened:
         status = "Fail"
         if kind == "refused":
@@ -2391,8 +2442,9 @@ def decide_tcp(cid, category, title, host, port, probe, warn_ms, impact, fix,
     return dict(
         cid=cid, category=category, dataloss=dataloss, status=status,
         title=title, result=result, observed=observed,
-        expected="A TCP connect well inside %d ms. Connect only: no "
-                 "credential is used." % warn_ms,
+        expected="A TCP connect well inside %d ms, not counting the name "
+                 "lookup. Connect only: no credential is used.%s"
+                 % (warn_ms, (" " + note) if note else ""),
         impact=impact, fix=fix)
 
 
@@ -4417,14 +4469,128 @@ def decide_odbc(readable, drivers, traces, sql_server_named):
         autofixable=False)
 
 
-def decide_dns(host, lookup):
-    """PF-32. How long the database server's name takes to resolve.
+def parse_search_list(text):
+    """The DNS suffixes in a comma-separated SearchList value, blanks dropped."""
+    return [part.strip() for part in ("%s" % (text or "")).split(",")
+            if part.strip()]
 
-    DL-10 times the name lookup and the connect together. A lookup that is
-    slow on its own is a DNS or VPN problem, and Pro repeats it for every
-    connection it opens, so it is split out here.
+
+def dns_query_names(text):
+    """The QueryName of each event in a wevtutil answer, or None if not XML.
+
+    An event that carries no QueryName still counts, as an empty name, so the
+    total stays the number of events.
+    """
+    from xml.etree import ElementTree
+
+    try:
+        root = ElementTree.fromstring(text or "")
+    except ElementTree.ParseError:
+        return None
+    names = []
+    for node in root.iter(EVENT_NS + "Event"):
+        name = ""
+        for data in node.iter(EVENT_NS + "Data"):
+            if data.get("Name") == "QueryName":
+                name = (data.text or "").strip()
+                break
+        names.append(name)
+    return names
+
+
+def dns_context(host, suffixes, dns_names, event_error):
+    """PF-32. (observed lines, trigger sentences) for the search list and the
+    DNS Client 1014 events.
+
+    suffixes is None when the registry could not be read. dns_names is None
+    when the System log could not be read, and then event_error says why: an
+    unread log is never counted as zero events.
+    """
+    lines = []
+    triggers = []
+    if suffixes is not None:
+        lines.append("DNS suffix search list: %d entries in the registry. "
+                     "This is a lower bound: per-adapter lists, the primary "
+                     "suffix and devolution add more." % len(suffixes))
+        if len(suffixes) > DNS_SUFFIX_LIMIT:
+            lines.append("Only the first %d are used, so later ones are never "
+                         "tried." % DNS_SUFFIX_LIMIT)
+        if len(suffixes) > DNS_SUFFIX_MANY and (not host or "." not in host):
+            triggers.append("The search list holds %d DNS suffixes, and a "
+                            "short name is tried against them in order."
+                            % len(suffixes))
+    if dns_names is None:
+        if event_error:
+            lines.append("DNS Client event 1014 in the last %d days: unread "
+                         "(%s)." % (DNS_1014_DAYS, event_error))
+        return lines, triggers
+    total = len(dns_names)
+    shown = ("at least %d" % total) if total >= EVENT_MAX else "%d" % total
+    meaning = ("DNS Client event 1014, a name lookup that timed out "
+               "(meaning UNCONFIRMED by a Microsoft page)")
+    if host:
+        want = host.lower().rstrip(".")
+        mine = len([n for n in dns_names
+                    if n.lower().rstrip(".") == want
+                    or n.lower().startswith(want + ".")])
+        lines.append("%s, in the last %d days: %s in total, %d for %s."
+                     % (meaning, DNS_1014_DAYS, shown, mine, host))
+        if mine:
+            triggers.append("Windows logged %d timed-out lookups for %s in "
+                            "the last %d days." % (mine, host, DNS_1014_DAYS))
+    else:
+        lines.append("%s, in the last %d days: %s." % (meaning, DNS_1014_DAYS,
+                                                       shown))
+        if total > DNS_1014_MANY:
+            triggers.append("Windows logged %s timed-out name lookups in the "
+                            "last %d days, for various names."
+                            % (shown, DNS_1014_DAYS))
+    return lines, triggers
+
+
+def decide_dns(host, lookup, suffixes=None, dns_names=None, event_error=None):
+    """PF-32. How long the database server's name takes to resolve, and what
+    else slows a name lookup on this machine.
+
+    The lookup time is judged only for a given host. The DNS suffix search
+    list and the DNS Client 1014 events add context to it. With no host they
+    decide nothing unless one of them is past its allowance, and then the
+    record is Info. A 1014 event counts toward a host only when its QueryName
+    is that host or a name under it: one on any machine names unrelated sites.
+    """
+    record = _dns_lookup_record(host, lookup)
+    lines, triggers = dns_context(host, suffixes, dns_names, event_error)
+    if not host:
+        if not triggers:
+            return record
+        return dict(
+            cid="PF-32", category="Network", status="Info",
+            title=record["title"], result=" ".join(triggers), observed=lines,
+            expected="A short search list and no timed-out lookups.",
+            fix="Give these results to the network team. A long DNS suffix "
+                "list or lookups that time out slow every connection to a "
+                "short server name.")
+    record["observed"] = [record["observed"]] + lines
+    if triggers and record["status"] == "Pass":
+        record.update(
+            status="Info", result=record["result"] + " " + " ".join(triggers),
+            fix="Give these results to the network team. Connecting by the "
+                "server's full name (server.domain) avoids the suffix list.")
+    elif triggers and record["status"] == "Warn":
+        record["result"] += " " + " ".join(triggers)
+    return record
+
+
+def _dns_lookup_record(host, lookup):
+    """The PF-32 record for the lookup time alone.
+
+    DL-10 judges the connect alone. A lookup that is slow on its own is a DNS
+    or VPN problem, and Pro repeats it for every connection it opens, so it is
+    judged here.
 
     lookup: None when no host was given, else (addresses, elapsed_ms, error).
+    elapsed_ms is the first lookup DL-10 made when it ran, not a second one
+    that the Windows DNS cache answers at once.
     """
     title = "Name lookup for the database server"
     if not host:
@@ -4468,6 +4634,702 @@ def decide_dns(host, lookup):
         expected="A lookup well inside %d ms." % DNS_WARN_MS)
 
 
+def parse_connection_settings(blob):
+    """PF-35. The proxy settings in a DefaultConnectionSettings value, or None.
+
+    Layout, from Microsoft's reference source for the .NET proxy reader: a
+    DWORD struct size (60 or more), a DWORD counter that is ignored, a DWORD of
+    flags, then the proxy, the bypass list and the PAC address. Each string is
+    a 4-byte length and that many UTF-8 bytes. A length of zero or less is a
+    null string and uses only its 4 length bytes. A length past the end of the
+    blob is clamped to what is left.
+
+    Returns None for a value too short to hold the flags, or a struct size
+    under 60. .NET reads the second as "auto-detect on"; this tool does not,
+    because that would claim a measurement nobody made.
+    """
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) < 12:
+        return None
+    blob = bytes(blob)
+    if struct.unpack_from("<I", blob, 0)[0] < 60:
+        return None
+    flags = struct.unpack_from("<I", blob, 8)[0]
+    strings = []
+    offset = 12
+    for _ in range(3):
+        length = 0
+        if offset + 4 <= len(blob):
+            length = struct.unpack_from("<i", blob, offset)[0]
+            offset += 4
+        length = max(min(length, len(blob) - offset), 0)
+        strings.append(blob[offset:offset + length].decode("utf-8", "replace"))
+        offset += length
+    return dict(flags=flags, proxy=strings[0], bypass=strings[1],
+                pac=strings[2])
+
+
+def bypass_covers(bypass, host):
+    """Whether a proxy bypass list names this host. Not authoritative.
+
+    Entries are separated by ";". "<local>" means a name with no dot, and a
+    "*" matches any text. Scheme and port parts of an entry are not read.
+    """
+    host = (host or "").lower()
+    for entry in ("%s" % (bypass or "")).lower().split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if entry == "<local>":
+            if "." not in host:
+                return True
+            continue
+        pattern = ".*".join([re.escape(part) for part in entry.split("*")])
+        if re.match("^%s$" % pattern, host):
+            return True
+    return False
+
+
+def pac_fetchable(url):
+    """Whether a PAC address is one this tool will fetch: http or https only.
+
+    A file: address is refused, because Windows 10 and later no longer fetch
+    one and a read of a local path is no business of a network check.
+    """
+    return bool(re.match(r"^https?://[^/?#\s]", url or "", re.IGNORECASE))
+
+
+def url_host(url):
+    """Only the host of an address. Userinfo, path and query can carry
+    credentials or tokens, so they are never printed."""
+    from urllib.parse import urlsplit
+
+    try:
+        return urlsplit(url or "").hostname or "<unreadable>"
+    except ValueError:
+        return "<unreadable>"
+
+
+def decide_proxy(settings, source, portal, pac_fetch, legacy):
+    """PF-35. The Windows proxy settings Pro takes its proxy from.
+
+    settings: parse_connection_settings() output, or None. source: where it
+    was read. portal: the --portal host or None. pac_fetch: None when the PAC
+    script was not fetched, else (body, elapsed_ms, error) from Env.http_get.
+    legacy: the ProxyEnable, ProxyServer and AutoConfigURL values, shown and
+    never judged, because the flags are what Windows reads.
+    """
+    title = "Proxy settings"
+    if settings is None:
+        return dict(
+            cid="PF-35", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Windows proxy settings were not "
+                   "found, or are not in a form this tool reads.",
+            observed="The DefaultConnectionSettings value was missing, too "
+                     "short or unreadable, so the proxy was not measured "
+                     "this run.",
+            expected="A readable proxy setting.",
+            fix="Open Windows Settings, Network and internet, Proxy to see "
+                "the setting, then run prostall again.")
+    flags = settings["flags"]
+    summary = ", ".join(["%s %s" % (name, "on" if flags & bit else "off")
+                         for bit, name in PROXY_FLAG_NAMES])
+    absent = lambda value: "<absent>" if value is None else "%s" % value
+    lines = ["Read from %s." % source,
+             "Connection flags 0x%02X: %s." % (flags, summary)]
+    if settings["proxy"]:
+        lines.append("Manual proxy: %s" % settings["proxy"])
+    if settings["bypass"]:
+        lines.append("Bypass list: %s" % settings["bypass"])
+    if settings["pac"]:
+        lines.append("PAC script host: %s" % url_host(settings["pac"]))
+    lines.append("ProxyEnable=%s ProxyServer=%s AutoConfigURL host=%s"
+                 % (absent(legacy.get("enabled")), absent(legacy.get("server")),
+                    url_host(legacy["auto_url"]) if legacy.get("auto_url")
+                    else "<absent>"))
+    if flags & 0x02 and portal:
+        lines.append("The portal host %s %s the bypass list (a plain match, "
+                     "not authoritative)."
+                     % (portal, "appears in" if bypass_covers(
+                         settings["bypass"], portal) else "does not appear in"))
+    slow = False
+    if flags & 0x04:
+        if not settings["pac"]:
+            lines.append("PAC script: the PAC flag is on but no address is "
+                         "stored.")
+        elif not portal:
+            lines.append("PAC script: not fetched, because no --portal was "
+                         "given and no packet is sent unasked.")
+        elif not pac_fetchable(settings["pac"]):
+            lines.append("PAC script: not fetched. Only http and https "
+                         "addresses are fetched.")
+        elif pac_fetch is not None:
+            body, elapsed, error = pac_fetch
+            slow = body is None or elapsed > PAC_WARN_MS
+            lines.append("PAC script fetch: %s"
+                         % (("failed after %d ms (%s)" % (elapsed, error))
+                            if body is None else "%d ms" % elapsed))
+    expected = ("A direct connection, or a proxy and PAC script that answer "
+                "quickly. WinHTTP programs use a separate setting "
+                "(netsh winhttp show proxy).")
+    if slow:
+        host = url_host(settings["pac"])
+        return dict(
+            cid="PF-35", category="Network", status="Warn", title=title,
+            result="The PAC script at %s %s." % (
+                host, ("could not be fetched" if pac_fetch[0] is None else
+                       "took %d ms to fetch (should be under %d ms)"
+                       % (pac_fetch[1], PAC_WARN_MS))),
+            observed=lines, expected=expected,
+            impact="Windows asks the PAC script about each web address "
+                   "before it connects, so a script that is slow or cannot "
+                   "be fetched can slow the portal sign-in (UNCONFIRMED for "
+                   "Pro itself). A PAC script that uses DNS-dependent "
+                   "functions adds DNS queries to every request.",
+            fix="Give these results to the network team: the PAC script "
+                "host is slow or unreachable from this machine.")
+    if not flags & 0x0E:
+        return dict(
+            cid="PF-35", category="Network", status="Pass", title=title,
+            result="Windows connects directly: no manual proxy, PAC script "
+                   "or auto-detect is on.",
+            observed=lines, expected=expected)
+    return dict(
+        cid="PF-35", category="Network", status="Info", title=title,
+        result="Windows proxy settings: %s. Pro takes its proxy from these "
+               "settings." % summary,
+        observed=lines, expected=expected,
+        fix="Nothing here is a fault on its own. If sign-in or portal layers "
+            "are slow, ask IT whether this proxy, PAC script or "
+            "auto-detect (WPAD) is slow to answer.")
+
+
+def revocation_targets(cert):
+    """PF-40. [(host, port, kinds)] for the http:// addresses in a certificate.
+
+    cert is what ssl's getpeercert() returns. Only crlDistributionPoints,
+    OCSP and caIssuers are read, with .get() because a certificate may carry
+    none of them. ldap:// and https:// addresses are skipped. A host repeated
+    across the three is listed once.
+    """
+    from urllib.parse import urlsplit
+
+    found = {}
+    order = []
+    for kind, key in (("CRL", "crlDistributionPoints"), ("OCSP", "OCSP"),
+                      ("CA issuer", "caIssuers")):
+        urls = cert.get(key, ()) or ()
+        if isinstance(urls, str):
+            urls = (urls,)
+        for url in urls:
+            if not re.match(r"^http://", "%s" % url, re.IGNORECASE):
+                continue
+            try:
+                parts = urlsplit(url)
+                host, port = parts.hostname, parts.port or 80
+            except ValueError:
+                continue
+            if not host:
+                continue
+            slot = (host.lower(), port)
+            if slot not in found:
+                found[slot] = []
+                order.append(slot)
+            if kind not in found[slot]:
+                found[slot].append(kind)
+    return [(host, port, found[(host, port)]) for host, port in order]
+
+
+def decide_revocation(portal, cert_error, targets, probes, hidden):
+    """PF-40. Whether the hosts the portal certificate names for revocation
+    and issuer lookups accept a connection.
+
+    cert_error: why the TLS handshake or the certificate read failed, else
+    None. targets: revocation_targets() output. probes: Env.tcp answers, one
+    per target probed. hidden: targets past REVOCATION_HOSTS_MAX, not probed.
+
+    A TCP connect shows a host is reachable. It does not show that a
+    revocation check succeeds: no HTTP request is sent.
+    """
+    title = "Certificate revocation servers for the portal"
+    if not portal:
+        return dict(
+            cid="PF-40", category="Network", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: no portal name was given.",
+            observed="No portal was given, so nothing was measured this run. "
+                     "Network probes are opt-in.",
+            expected="Revocation hosts that accept a connection.",
+            fix="To test it, run prostall again with --portal <portal name>.")
+    if cert_error is not None:
+        return dict(
+            cid="PF-40", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: the secure connection to %s did not "
+                   "complete." % portal,
+            observed="The TLS handshake or the certificate check failed (%s), "
+                     "so the certificate was not measured this run. PF-19 "
+                     "owns plain reachability." % cert_error,
+            expected="A certificate the checker can read.",
+            fix="Check the portal name and the connection, then run prostall "
+                "again.")
+    if not targets:
+        return dict(
+            cid="PF-40", category="Network", status="Info", title=title,
+            result="The certificate for %s lists no http:// revocation or "
+                   "issuer address, so there is nothing to reach." % portal,
+            observed="No http:// address in crlDistributionPoints, OCSP or "
+                     "caIssuers. ldap:// and https:// addresses are not "
+                     "tested.",
+            expected="Revocation hosts that accept a connection.")
+    lines = []
+    failed = []
+    for (host, port, kinds), probe in zip(targets, probes):
+        opened, elapsed, error = probe[:3]   # Env.tcp adds resolve_ms
+        label = "%s:%d (%s)" % (host, port, ", ".join(kinds))
+        if opened:
+            lines.append("%s accepted a connection in %d ms" % (label, elapsed))
+        else:
+            failed.append(host)
+            lines.append("%s did not connect (%s)" % (label, error))
+    if hidden:
+        lines.append("%d more host(s) were not probed." % hidden)
+    expected = ("Every revocation host accepts a connection. This is a "
+                "direct TCP connect: no HTTP request is sent.")
+    if failed:
+        return dict(
+            cid="PF-40", category="Network", status="Warn", title=title,
+            result="%d of %d certificate hosts for %s did not accept a "
+                   "connection: %s." % (len(failed), len(probes), portal,
+                                        ", ".join(failed)),
+            observed=lines, expected=expected,
+            impact="If Windows cannot fetch a certificate revocation list, a "
+                   "secure connection to the portal can stall or be refused. "
+                   "This is a hypothesis, not a proven cause of a slow Pro "
+                   "start (UNCONFIRMED).",
+            fix="Ask IT to allow outbound HTTP on port 80 to these hosts. On a "
+                "network where all web traffic goes through a proxy, Windows "
+                "fetches these lists through the proxy and this direct "
+                "connect gives a false Warn: ask IT whether CRL traffic goes "
+                "through the proxy.")
+    return dict(
+        cid="PF-40", category="Network", status="Pass", title=title,
+        result="All %d certificate hosts for %s are reachable. That shows a "
+               "connection, not that revocation checks succeed."
+               % (len(probes), portal),
+        observed=lines, expected=expected)
+
+
+# -- PF-37, PF-42 and PF-57 --------------------------------------------------
+
+# WNetGetConnectionW answers. The numbers are Win32 error codes, so they read
+# the same on every Windows language. 1203 and 1222 say the network itself is
+# down, which is not a broken drive.
+WNET_CONNECTED = 0
+WNET_UNAVAILABLE = 1201     # ERROR_CONNECTION_UNAVAIL: remembered, not connected
+WNET_NOT_CONNECTED = 2250   # ERROR_NOT_CONNECTED
+WNET_NO_NETWORK = (1203, 1222)
+
+# Windows 11 24H2 (build 26100) and 25H2 (26200) are slow against a NAS, Samba
+# or a Windows server older than 2019. A mitigation first shipped in the
+# 2026-01-29 preview, build 26x00.7705 (KB5074105), and is on by default from
+# the 2026-02-24 updates (KB5075109). The 2026-02-24 revision number is
+# UNCONFIRMED, so 7705 is the only boundary this tool draws.
+BFS_FIRST_BUILD = 26100
+BFS_LAST_BUILD = 26200
+BFS_MITIGATION_REVISION = 7705
+
+# IANA interface types GetAdaptersAddresses reports, for PF-57.
+IFTYPE_ETHERNET = 6
+IFTYPE_PPP = 23
+IFTYPE_LOOPBACK = 24
+IFTYPE_WIFI = 71
+IFTYPE_TUNNEL = 131
+IFTYPE_WWAN = (243, 244)
+IFTYPE_NAMES = {6: "wired Ethernet", 23: "PPP", 24: "loopback", 71: "Wi-Fi",
+                131: "tunnel", 243: "mobile broadband", 244: "mobile broadband"}
+
+# A heuristic, UNCONFIRMED against any vendor list: many VPN clients present
+# as wired Ethernet, so the adapter's driver description (not its localized
+# name) is searched for these words, lower case.
+VPN_DESCRIPTION_HINTS = ("vpn", "anyconnect", "globalprotect", "wireguard",
+                         "openvpn", "tap-windows", "wintun", "fortinet",
+                         "zscaler", "tailscale", "pulse secure", "netextender")
+
+
+def uses_drive_letter(path, letter):
+    """True when path starts with the drive letter, then a separator or nothing."""
+    text = (path or "").replace("/", "\\")
+    return text[:2].upper() == "%s:" % letter.upper() and text[2:3] in ("", "\\")
+
+
+def decide_mapped_drives(drives, elevated, pro_paths, error=None):
+    """PF-37. Remembered network drives that are not connected.
+
+    drives: [(letter, remote_path, code, drive_type)] for each single-letter
+    subkey of HKCU\\Network. code is the WNetGetConnectionW answer. drive_type
+    is GetDriveTypeW, recorded and never judged: a disconnected letter may
+    answer "no root" instead of "remote" (UNCONFIRMED). pro_paths: the recent
+    project and .sde paths. error: why the API could not be called, or None.
+
+    1201 on its own proves little. Windows reconnects a remembered drive when
+    it is first used, and an elevated session, or any other logon session,
+    answers 1201 or 2250 for a healthy drive. So it warns only for a drive a
+    Pro path sits on, and never when this run is elevated.
+    """
+    title = "Remembered network drives"
+    if error is not None:
+        return dict(
+            cid="PF-37", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: Windows did not answer the drive query.",
+            observed="The remembered drives were not read this run: %s"
+                     % error,
+            expected="A readable list of remembered drives.",
+            fix="Open File Explorer and look for a drive marked with a red "
+                "cross under This PC.")
+    if not drives:
+        if elevated:
+            return dict(
+                cid="PF-37", category="Network", status="Info", measured=False,
+                title=title,
+                result="No remembered drives were found, but this run is "
+                       "elevated.",
+                observed="HKCU\\Network holds no drive letter. An elevated "
+                         "run is a different logon session and cannot see "
+                         "drives mapped in the normal one, so none was "
+                         "checked.",
+                expected="A run from the editor's normal session.",
+                fix="Run prostall again from a normal, not elevated, window.")
+        return dict(
+            cid="PF-37", category="Network", status="Pass", title=title,
+            result="No network drive is remembered for this account.",
+            observed="HKCU\\Network holds no drive letter.",
+            expected="No remembered drive that is not connected.")
+    lines = []
+    dead_used = []      # 1201 and a Pro path on it: the only Warn
+    used = []           # 1201 or 2250 and a Pro path on it
+    states = []
+    for letter, remote, code, dtype in drives:
+        if code == WNET_CONNECTED:
+            state = "connected"
+        elif code == WNET_UNAVAILABLE:
+            state = "remembered but not connected (code 1201)"
+        elif code == WNET_NOT_CONNECTED:
+            state = ("not connected in this logon session, or a stale "
+                     "mapping (code 2250)")
+        elif code in WNET_NO_NETWORK:
+            state = "network unavailable (code %d)" % code
+        else:
+            state = "unknown (code %s)" % code
+        states.append(code)
+        lines.append("%s: %s  %s  [drive type %s]"
+                     % (letter, remote or "<no remote path>", state, dtype))
+        if code in (WNET_UNAVAILABLE, WNET_NOT_CONNECTED) and [
+                p for p in pro_paths if uses_drive_letter(p, letter)]:
+            used.append(letter)
+            if code == WNET_UNAVAILABLE:
+                dead_used.append(letter)
+    if dead_used and not elevated:
+        return dict(
+            cid="PF-37", category="Network", status="Warn", title=title,
+            result="Drive %s: is remembered but not connected, and a recent "
+                   "project or connection uses it." % ", ".join(dead_used),
+            observed=lines,
+            expected="Every remembered drive connected, or not used by Pro.",
+            impact="Pro waits on a drive that does not answer when it lists "
+                   "folders or opens the project, so the project opens "
+                   "slowly. Reported by editors in the Esri community, not "
+                   "measured here.",
+            fix="Open the drive in File Explorer to reconnect it. If it "
+                "cannot be reached, remove the drive and open the project "
+                "from its full network path.")
+    measured = bool([c for c in states
+                     if c in (WNET_CONNECTED, WNET_UNAVAILABLE,
+                              WNET_NOT_CONNECTED)])
+    if not measured or [c for c in states if c != WNET_CONNECTED]:
+        if dead_used:
+            note = ("Drive %s: is not connected and Pro uses it, but this "
+                    "run is elevated, so it may be a different logon session."
+                    % ", ".join(used))
+        elif used:
+            note = ("Pro uses drive %s:, which is not connected in this "
+                    "logon session. It may be mapped in another session."
+                    % ", ".join(used))
+        elif WNET_UNAVAILABLE in states or WNET_NOT_CONNECTED in states:
+            note = ("A remembered drive is not connected, and no recent "
+                    "project or connection file uses it. Slow folder browsing "
+                    "from such a drive is community-reported, not measured "
+                    "here.")
+        else:
+            note = ("The drive query did not give a connected or not "
+                    "connected answer for any drive.")
+        return dict(
+            cid="PF-37", category="Network", status="Info",
+            measured=measured, title=title, result=note, observed=lines,
+            expected="Every remembered drive connected.",
+            fix="If the drive is needed, open it in File Explorer from a "
+                "normal, not elevated, window.")
+    return dict(
+        cid="PF-37", category="Network", status="Pass", title=title,
+        result="Every remembered network drive is connected (%d)."
+               % len(drives),
+        observed=lines, expected="Every remembered drive connected.")
+
+
+def decide_bfs(build, share_projects, signing=None, connections=None,
+               bfs_start=None):
+    """PF-42. The Windows 11 24H2/25H2 slowdown on network shares.
+
+    build: Env.windows_build() as a dict with build, revision,
+    installation_type and edition (None for each one that was not readable).
+    share_projects: recent projects on a share. signing: RequireSecuritySignature
+    from PF-02, or None. connections: [(server, dialect, signed)] when the run
+    is elevated, else None. bfs_start: the bfs service Start value, context
+    only, never a gate.
+
+    The slowdown needs a share host that is not Windows, or is older than
+    Server 2019. The client cannot see the host's type, so a Warn is
+    conditional and says so.
+    """
+    title = "Windows slowdown on network shares"
+    number = build.get("build")
+    revision = build.get("revision")
+    kind = build.get("installation_type") or ""
+    lines = ["Windows build %s, revision %s, installation type %s"
+             % (number if number is not None else "<absent>",
+                revision if revision is not None else "<absent>",
+                kind or "<absent>"),
+             "recent projects on a share: %d" % share_projects,
+             "bfs driver Start value (context only): %s"
+             % ("<absent>" if bfs_start is None else bfs_start)]
+    if number is None:
+        return dict(
+            cid="PF-42", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not check: the Windows build number was not "
+                   "readable.",
+            observed=lines, expected="A readable Windows build number.",
+            fix="Run winver to see the build, and compare it with the Esri "
+                "article on slow Pro projects on Windows 11 24H2.")
+    if number < BFS_FIRST_BUILD or not share_projects:
+        return dict(
+            cid="PF-42", category="Network", status="Pass", title=title,
+            result=("This Windows build is older than 24H2, which does not "
+                    "have the slowdown." if number < BFS_FIRST_BUILD else
+                    "No recent project is on a network share."),
+            observed=lines,
+            expected="Windows older than 24H2, or projects on a local disk.")
+    if connections:
+        lines.extend(["open connection %s: dialect %s, signed %s"
+                      % (s, d, g) for s, d, g in connections])
+    if signing:
+        lines.append("SMB signing is required on this client. Third-party "
+                     "servers that do not support signing may be slower or "
+                     "refuse the connection. Signing is not the cause of "
+                     "this slowdown.")
+    if kind.lower().startswith("server"):
+        return dict(
+            cid="PF-42", category="Network", status="Info", title=title,
+            result="This is Windows Server 2025 and a recent project is on "
+                   "a share. Its fix came in the 2026-05-12 update, and this "
+                   "check does not know that update's revision.",
+            observed=lines,
+            expected="A server build with the SMB fix installed.",
+            fix="Install the latest Windows update (KB5087539 or later).")
+    if not kind or revision is None or number > BFS_LAST_BUILD:
+        return dict(
+            cid="PF-42", category="Network", status="Info", measured=False,
+            title=title,
+            result="Could not judge this Windows build against the SMB "
+                   "slowdown.",
+            observed=lines,
+            expected="Build 26100 or 26200 with a readable revision and "
+                     "installation type.",
+            fix="Run winver, and install the latest Windows update.")
+    if revision >= BFS_MITIGATION_REVISION:
+        return dict(
+            cid="PF-42", category="Network", status="Info", title=title,
+            result="Windows has the mitigation for the 24H2/25H2 share "
+                   "slowdown in this build; it is on by default from the "
+                   "2026-02-24 update; shares may still be slower than on "
+                   "Windows 10.",
+            observed=lines,
+            expected="A build with the SMB mitigation.",
+            fix="Install the latest Windows update. If projects on the share "
+                "are still slow, give these results to the network team.")
+    return dict(
+        cid="PF-42", category="Network", status="Warn", title=title,
+        result="This Windows build (%d.%d) is before the fix for a known "
+               "slowdown, and a recent project is on a share. If the share "
+               "is on a NAS, Samba, NetApp or Windows older than Server "
+               "2019, expect a much slower project open. This check does "
+               "not measure the type of the server." % (number, revision),
+        observed=lines,
+        expected="Build %d.%d or later (KB5074105), when the share host is "
+                 "not a recent Windows server."
+                 % (number, BFS_MITIGATION_REVISION),
+        impact="Esri measured a run that took 6 hours on Windows 10 taking "
+               "up to 12 hours on Windows 11 24H2 against network storage, "
+               "so a project on such a share opens and saves slowly.",
+        fix="Install the latest Windows update (KB5074105 or later), then "
+            "test again. Ask the network team what kind of server holds the "
+            "share.")
+
+
+def classify_interface(iftype, description):
+    """PF-57. (status, sentence) for the interface Windows routes through."""
+    named = IFTYPE_NAMES.get(iftype, "type %d" % iftype)
+    low = (description or "").lower()
+    if iftype == IFTYPE_LOOPBACK:
+        return "Pass", "local, nothing to check"
+    if [hint for hint in VPN_DESCRIPTION_HINTS if hint in low]:
+        return "Info", "a VPN adapter (%s)" % description
+    if iftype == IFTYPE_WIFI or iftype in IFTYPE_WWAN or iftype == IFTYPE_PPP:
+        return "Info", "%s" % named
+    if iftype == IFTYPE_TUNNEL:
+        return "Info", "a tunnel interface"
+    if iftype == IFTYPE_ETHERNET:
+        return "Pass", "wired Ethernet"
+    return "Info", "an interface of %s, which this check does not grade" % named
+
+
+def decide_route(rows):
+    """PF-57. Which kind of network link carries the way to the server.
+
+    rows: [(label, host, address, iftype, description, error)]. error is the
+    reason the link could not be read, else None. Version 1 covers only the
+    hosts given with --sde-server and --portal. The check never times the link:
+    it names the interface Windows uses, so a split-tunnel VPN reads as the
+    adapter that really carries this host.
+    """
+    title = "Network link to the server"
+    if not rows:
+        return dict(
+            cid="PF-57", category="Network", status="Skipped", measured=False,
+            title=title,
+            result="Not checked: no server name was given.",
+            observed="No host was given, so nothing was measured this run. "
+                     "Network probes are opt-in.",
+            expected="A wired link to the server.",
+            fix="To test it, run prostall again with --sde-server <server "
+                "name> or --portal <host>.")
+    lines = []
+    findings = []
+    measured = False
+    for label, host, address, iftype, description, error in rows:
+        if error is not None:
+            lines.append("%s %s: the link could not be read (%s)"
+                         % (label, host, error))
+            findings.append(("Info", None))
+            continue
+        status, what = classify_interface(iftype, description)
+        measured = True
+        findings.append((status, what))
+        lines.append("%s %s -> %s: interface type %d, \"%s\": %s"
+                     % (label, host, address, iftype, description, what))
+    if measured:
+        lines.append("The first address of each name is used. This is the "
+                     "interface Windows uses to reach this host.")
+    if [1 for status, _w in findings if status != "Pass"]:
+        named = [w for s, w in findings if w and s != "Pass"]
+        failed = [r[1] for r in rows if r[5] is not None]
+        parts = []
+        if named:
+            parts.append("Link to the server: %s. This is the "
+                         "interface Windows uses to reach this host."
+                         % "; ".join(named))
+        if failed:
+            parts.append("Could not check the link to %s." % ", ".join(failed))
+        return dict(
+            cid="PF-57", category="Network", status="Info",
+            measured=measured, title=title, result=" ".join(parts),
+            observed=lines,
+            expected="A wired link, which Esri recommends for VPN and "
+                     "enterprise geodatabase work.",
+            impact="Wi-Fi and VPN links add latency: in one Esri test a VPN "
+                   "added up to about 70 ms. This check does not time the "
+                   "link.",
+            fix="If Pro is slow against this server, test again from a wired "
+                "connection. Esri's advice for slow VPN work is a LAN cable.")
+    return dict(
+        cid="PF-57", category="Network", status="Pass", title=title,
+        result="Link to the server: %s."
+               % "; ".join(sorted(set([w for _s, w in findings]))),
+        observed=lines, expected="A wired link.")
+
+
+def sockaddr_bytes(address):
+    """(SOCKADDR_IN or SOCKADDR_IN6 bytes, is_ipv6) for an address string.
+
+    Built by hand because the layout is fixed by Windows, whatever platform
+    runs this: the family is 2 or 23 there, not socket.AF_INET6. A numeric
+    scope after "%" is kept for link-local addresses. A name scope becomes 0.
+    Raises OSError or ValueError for text that is not an address.
+    """
+    host, _sep, scope = address.partition("%")
+    if ":" in host:
+        packed = socket.inet_pton(socket.AF_INET6, host)
+        scope_id = int(scope) if scope.isdigit() else 0
+        return ((23).to_bytes(2, "little") + bytes(6) + packed
+                + scope_id.to_bytes(4, "little")), True
+    return ((2).to_bytes(2, "little") + bytes(2)
+            + socket.inet_pton(socket.AF_INET, host) + bytes(8)), False
+
+
+_ADAPTER_TYPE = []
+
+
+def adapter_type():
+    """The head of IP_ADAPTER_ADDRESSES, up to Ipv6IfIndex, as a ctypes type.
+
+    Fixed-width fields, so the layout is the same on any platform. Built on
+    first use, so a run that never reaches PF-57 never loads ctypes for it.
+    """
+    if not _ADAPTER_TYPE:
+        import ctypes
+
+        class IpAdapterAddresses(ctypes.Structure):
+            _fields_ = [("Length", ctypes.c_uint32),
+                        ("IfIndex", ctypes.c_uint32),
+                        ("Next", ctypes.c_void_p),
+                        ("AdapterName", ctypes.c_void_p),
+                        ("FirstUnicastAddress", ctypes.c_void_p),
+                        ("FirstAnycastAddress", ctypes.c_void_p),
+                        ("FirstMulticastAddress", ctypes.c_void_p),
+                        ("FirstDnsServerAddress", ctypes.c_void_p),
+                        ("DnsSuffix", ctypes.c_void_p),
+                        ("Description", ctypes.c_wchar_p),
+                        ("FriendlyName", ctypes.c_void_p),
+                        ("PhysicalAddress", ctypes.c_ubyte * 8),
+                        ("PhysicalAddressLength", ctypes.c_uint32),
+                        ("Flags", ctypes.c_uint32),
+                        ("Mtu", ctypes.c_uint32),
+                        ("IfType", ctypes.c_uint32),
+                        ("OperStatus", ctypes.c_uint32),
+                        ("Ipv6IfIndex", ctypes.c_uint32)]
+        _ADAPTER_TYPE.append(IpAdapterAddresses)
+    return _ADAPTER_TYPE[0]
+
+
+def find_adapter(address, index, ipv6):
+    """(IfType, Description) of the adapter with this index, or None.
+
+    address: where the GetAdaptersAddresses list starts. The index is IfIndex
+    for IPv4 and Ipv6IfIndex for IPv6, because the two can differ. The walk is
+    bounded, so a damaged list cannot loop for ever.
+    """
+    kind = adapter_type()
+    for _step in range(512):
+        if not address:
+            return None
+        item = kind.from_address(address)
+        if (item.Ipv6IfIndex if ipv6 else item.IfIndex) == index:
+            return int(item.IfType), item.Description or ""
+        address = item.Next
+    return None
+
+
 def decide_addins(folders, cache_path, cached):
     """PF-33. Add-ins Pro loads at every start.
 
@@ -4476,9 +5338,11 @@ def decide_addins(folders, cache_path, cached):
     Add-ins are also the usual third-party cause of a geoprocessing cache that
     is rebuilt at every start.
 
-    folders: [(scope, path, class, exists)]. cache_path: the add-in cache
-    folder, or None when the profile could not be found. cached: how many
-    add-ins are in it.
+    folders: [(scope, path, class, exists)]. exists is None for a folder on a
+    share that PF-03 or the folder's own check found not answering: it was not
+    opened, and it counts as unreachable. cache_path: the add-in cache folder,
+    or None when the profile could not be found. cached: how many add-ins are
+    in it.
     """
     title = "Add-ins loaded at start-up"
     if cache_path is None:
@@ -4494,7 +5358,10 @@ def decide_addins(folders, cache_path, cached):
     gone = [(s, p) for s, p, _c, ok in folders if not ok]
     observed = ["%s  %d add-in(s) cached" % (cache_path, cached)]
     observed += ["add-in folder (%s): %s  %s%s"
-                 % (s, p, cls, "" if ok else "  <not reachable>")
+                 % (s, p, cls, "" if ok else "  <not reachable>"
+                    if ok is not None else
+                    "  <not reachable: the share did not answer, so it was "
+                    "not opened again>")
                  for s, p, cls, ok in folders]
     if not folders:
         observed.append("no add-in folders registered")
@@ -6607,7 +7474,9 @@ def decide_share_latency(rows, omitted=0):
     rows: (folder, elapsed_ms or None, entries, error). omitted: how many
     share folders the cap left untimed. A folder that could not be listed
     keeps a fast reading from becoming a Pass, the same rule DL-04 follows:
-    the unreadable folder is the likely culprit.
+    the unreadable folder is the likely culprit. An error that is a Stalled
+    means the share never answered, which is a measurement, not a gap: Pro
+    would wait on it too. Such a folder is a Fail.
     """
     title = "Network share speed"
     if not rows:
@@ -6621,16 +7490,20 @@ def decide_share_latency(rows, omitted=0):
             expected="Projects on a local disk.")
     lines = []
     timed = []
+    stalled = [error for _f, _e, _n, error in rows
+               if isinstance(error, Stalled)]
     for folder, elapsed, entries, error in rows:
         if elapsed is None:
-            lines.append("unreadable  %s  (%s)" % (folder, error))
+            lines.append("%s  %s  (%s)" % (
+                "no answer " if isinstance(error, Stalled) else "unreadable",
+                folder, error))
             continue
         timed.append(elapsed)
         lines.append("%6d ms  %d entries  %s" % (elapsed, entries, folder))
     if omitted:
         lines.append("%d more share folder(s) holding a recent project were "
                      "not timed." % omitted)
-    if not timed:
+    if not timed and not stalled:
         return dict(
             cid="PF-03", category="Network", status="Info", measured=False,
             title=title,
@@ -6641,8 +7514,8 @@ def decide_share_latency(rows, omitted=0):
             expected="A listable project folder.",
             fix="Check that the network share opens in File Explorer from "
                 "this account.")
-    worst = max(timed)
-    if worst >= SHARE_LIST_FAIL_MS:
+    worst = max(timed) if timed else 0
+    if stalled or worst >= SHARE_LIST_FAIL_MS:
         status = "Fail"
     elif worst >= SHARE_LIST_WARN_MS:
         status = "Warn"
@@ -6662,6 +7535,9 @@ def decide_share_latency(rows, omitted=0):
     if status == "Pass":
         result = ("Listing a project folder on the share took %d ms, which is "
                   "fine." % worst)
+    elif stalled:
+        result = ("A project folder on the share %s. Pro waits on the share "
+                  "every time it opens a project there." % stalled[0])
     else:
         result = ("Listing a project folder on the share took %d ms (should be "
                   "under %d ms). Pro does this many times while opening a "
@@ -7805,6 +8681,50 @@ def count_core_records(buf):
     return count or None
 
 
+class Stalled(str):
+    """Why a share read was abandoned. A str, so every reason prints as text.
+
+    The type is what tells a share that never answered from one that said no:
+    only the first is skipped by the checks that run later.
+    """
+
+
+def run_bounded(func, timeout_ms):
+    """(True, result) when func returned in time, else (False, None).
+
+    func runs on a daemon thread, because nothing else can cut short a read
+    that is waiting on a dead share: the operating system gives up only after
+    tens of seconds, and then once per call. The abandoned thread is left to
+    die with the process. An error func raised is raised here.
+    """
+    box = {}
+
+    def work():
+        try:
+            box["value"] = func()
+        except Exception as exc:
+            box["error"] = exc
+
+    worker = threading.Thread(target=work)
+    worker.daemon = True
+    worker.start()
+    worker.join(timeout_ms / 1000.0)
+    if worker.is_alive():
+        return False, None
+    if "error" in box:
+        raise box["error"]
+    return True, box.get("value")
+
+
+def share_root(path):
+    """The share or drive a path lives on, lower-case, or "" for neither.
+
+    The server and share name for a UNC path, and the letter for a mapped
+    drive, so two folders on one dead share are recognised as one.
+    """
+    return path_root(path).lower()
+
+
 class Env(object):
     """Reads the real machine. Off Windows every Windows-only read says so.
 
@@ -8048,7 +8968,8 @@ class Env(object):
                 if is_link:
                     attrs |= FILE_ATTRIBUTE_REPARSE_POINT
                 entries.append(Entry(shown(path), name, st.st_size,
-                                     st.st_mtime, attrs, os.path.isdir(path)))
+                                     st.st_mtime, attrs, os.path.isdir(path) if is_link
+                                     else stat.S_ISDIR(st.st_mode)))
         return entries, unreadable, False
 
     def read_text(self, path, limit=None):
@@ -8160,7 +9081,8 @@ class Env(object):
         """Lines for every process with this image name in this session.
 
         None when the list could not be read: off Windows, no session number,
-        or tasklist failed. An empty list means tasklist ran and found none.
+        tasklist failed, or it did not answer in time. An empty list means
+        tasklist ran and found none.
 
         tasklist lists every session. On a terminal server another editor's Pro
         is not this editor's, so rows are kept only for this session. The CSV
@@ -8176,7 +9098,8 @@ class Env(object):
             import subprocess   # imported here so a plain run never spawns it
             out = subprocess.check_output(
                 ["tasklist", "/FI", "IMAGENAME eq %s" % image,
-                 "/FO", "CSV", "/NH"], stderr=subprocess.STDOUT)
+                 "/FO", "CSV", "/NH"], stderr=subprocess.STDOUT,
+                timeout=SUBPROCESS_TIMEOUT_S)
             text = out.decode("utf-8", "replace")
             rows = list(csv.reader(text.splitlines()))
         except Exception:
@@ -8528,7 +9451,8 @@ class Env(object):
         try:
             import subprocess
             out = subprocess.check_output(["powercfg", "/getactivescheme"],
-                                          stderr=subprocess.STDOUT)
+                                          stderr=subprocess.STDOUT,
+                                          timeout=SUBPROCESS_TIMEOUT_S)
             text = out.decode(self._oem_codec(), "replace")
         except Exception:
             return None, None
@@ -8602,7 +9526,8 @@ class Env(object):
             import subprocess
             out = subprocess.check_output(
                 ["tasklist", "/FO", "CSV", "/NH", "/FI",
-                 "IMAGENAME eq %s" % image], stderr=subprocess.STDOUT)
+                 "IMAGENAME eq %s" % image], stderr=subprocess.STDOUT,
+                timeout=SUBPROCESS_TIMEOUT_S)
             pids = parse_tasklist_pids(out.decode("utf-8", "replace"), image)
             import ctypes
             kernel = ctypes.windll.kernel32
@@ -8760,47 +9685,68 @@ class Env(object):
             return []
 
     def tcp(self, host, port, timeout_ms):
-        """One bounded TCP connect. Returns (open, elapsed_ms, error).
+        """One bounded TCP connect. Returns (open, connect_ms, error, resolve_ms).
+
+        connect_ms is the connect alone and resolve_ms the name lookup alone.
+        They are kept apart because a slow DNS server is not a slow database
+        server, and DL-10 judged the two together as one. The first lookup is
+        the uncached one: a second lookup is answered by the Windows DNS cache.
 
         open is None, not False, when the name did not resolve: a name that
         never resolved says nothing about the server, and a Fail on it blamed
-        a host nobody reached. Every address the name resolves to is tried,
-        IPv6 included, inside one shared deadline. The name lookup itself is
-        not bounded by the timeout.
+        a host nobody reached. connect_ms is then the lookup time. Each address
+        the name resolves to, IPv6 included, gets the whole timeout to itself,
+        up to TCP_MAX_ADDRESSES, so one blackholed address cannot use the time
+        the next one needs. The name lookup itself is not bounded by the
+        timeout.
 
         Bounded on purpose. The obvious connect blocks for tens of seconds
         against a dead host, which would dominate the runtime of a diagnostic
         whose whole job is to be run while somebody waits.
         """
         started = time.time()
-        deadline = started + timeout_ms / 1000.0
 
-        def took():
-            return int((time.time() - started) * 1000)
+        def since(moment):
+            return int((time.time() - moment) * 1000)
 
         try:
             infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
         except (socket.gaierror, UnicodeError) as exc:
-            return None, took(), "the name did not resolve: %s" % exc
+            looked = since(started)
+            return None, looked, "the name did not resolve: %s" % exc, looked
+        resolved = since(started)
+        began = time.time()
         error = "no address"
-        for family, kind, proto, _canon, address in infos:
-            sock = socket.socket(family, kind, proto)
-            sock.settimeout(max(deadline - time.time(), 0.001))
+        for family, kind, proto, _canon, address in infos[:TCP_MAX_ADDRESSES]:
+            sock = None
             try:
+                # Inside the try: a family this machine's stack refuses raises
+                # here, and that is one address failing, not the check.
+                sock = socket.socket(family, kind, proto)
+                sock.settimeout(timeout_ms / 1000.0)
                 sock.connect(address)
-                return True, took(), None
+                return True, since(began), None, resolved
             except Exception as exc:
                 error = "%s" % exc
             finally:
-                sock.close()
-        return False, took(), error
+                if sock is not None:
+                    sock.close()
+        return False, since(began), error, resolved
 
     def resolve(self, host):
         """(addresses, elapsed_ms, None) or (None, elapsed_ms, reason).
 
         The name lookup on its own, which tcp() folds into its connect time.
-        Nothing is sent to the host itself.
+        Nothing is sent to the host itself. One lookup per host and run: PF-32
+        and PF-57 both ask, and the second must not ask the DNS server again
+        or report a different time.
         """
+        cache = self.__dict__.setdefault("_resolved", {})
+        if host not in cache:
+            cache[host] = self._lookup(host)
+        return cache[host]
+
+    def _lookup(self, host):
         started = time.time()
         try:
             infos = socket.getaddrinfo(host, None, 0, socket.SOCK_STREAM)
@@ -8883,12 +9829,173 @@ class Env(object):
             if conn is not None:
                 conn.close()
 
+    def http_get(self, url, timeout_ms, max_bytes=PAC_MAX_BYTES):
+        """(body bytes, elapsed_ms, None) or (None, elapsed_ms, reason).
+
+        Standard library only. The system proxy is ignored, so a PAC script is
+        fetched from its own host and not through the proxy it configures.
+        Only http and https are fetched, and a redirect is followed only to
+        those two. At most max_bytes are read. The timeout bounds each socket
+        wait; the name lookup is not bounded by it.
+        """
+        started = time.time()
+
+        def took():
+            return int((time.time() - started) * 1000)
+
+        web = r"^https?://"
+        if not re.match(web, url or "", re.IGNORECASE):
+            return None, took(), "only http and https addresses are fetched"
+        from urllib import request   # imported here so a run that never
+                                     # fetches loads no network stack
+
+        class WebOnly(request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if not re.match(web, newurl, re.IGNORECASE):
+                    raise request.HTTPError(
+                        newurl, code, "a redirect to a non-web address was "
+                                      "refused", headers, fp)
+                return request.HTTPRedirectHandler.redirect_request(
+                    self, req, fp, code, msg, headers, newurl)
+
+        opener = request.build_opener(request.ProxyHandler({}), WebOnly)
+        try:
+            with opener.open(url, timeout=timeout_ms / 1000.0) as reply:
+                body = reply.read(max_bytes)
+        except Exception as exc:   # a refusal, a timeout or a bad address
+            return None, took(), "%s" % exc
+        return body, took(), None
+
+    def peer_cert(self, host, port, timeout_ms):
+        """(certificate dict, None) or (None, reason) for a verified TLS peer.
+
+        The handshake verifies the chain against the system store, so a
+        certificate that does not verify is a reason and not a certificate.
+        The connect is direct, with no proxy.
+        """
+        import ssl   # imported here so a run that never handshakes loads no TLS
+        try:
+            context = ssl.create_default_context()
+            raw = socket.create_connection((host, port),
+                                           timeout=timeout_ms / 1000.0)
+            try:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    cert = tls.getpeercert()
+            finally:
+                raw.close()
+        except (OSError, ValueError, UnicodeError) as exc:   # ssl errors too
+            return None, "%s" % exc
+        if not cert:
+            return None, "the server sent no certificate that verified"
+        return cert, None
+
+    def wnet_connection(self, letter):
+        """(code, remote_path) of one drive letter, or (None, reason).
+
+        WNetGetConnectionW only. Never exists, listdir or GetFileAttributes on
+        the letter: against a dead link each can block for tens of seconds.
+        The code is a Win32 error number, so it does not depend on the
+        Windows language.
+        """
+        if not self.windows:
+            return None, "network drives are read on Windows only"
+        try:
+            import ctypes
+            from ctypes import wintypes
+            call = ctypes.windll.mpr.WNetGetConnectionW
+            call.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR,
+                             wintypes.LPDWORD]
+            call.restype = wintypes.DWORD
+            size = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            code = call(u"%s:" % letter, buffer, ctypes.byref(size))
+            if code == 234:   # ERROR_MORE_DATA: size holds the length needed
+                buffer = ctypes.create_unicode_buffer(size.value)
+                code = call(u"%s:" % letter, buffer, ctypes.byref(size))
+            return int(code), (buffer.value if code == 0 else None)
+        except Exception as exc:
+            return None, "%s: %s" % (type(exc).__name__, exc)
+
+    def drive_type(self, letter):
+        """GetDriveTypeW of "X:\\" as a number, or None. Information only."""
+        if not self.windows:
+            return None
+        try:
+            import ctypes
+            return int(ctypes.windll.kernel32.GetDriveTypeW(
+                u"%s:\\" % letter))
+        except Exception:
+            return None
+
+    def route_interface(self, address):
+        """(iftype, description) of the interface that carries address, or
+        (None, reason).
+
+        GetBestInterfaceEx names the interface index Windows would send a
+        packet to the address through. GetAdaptersAddresses then gives the
+        interface type and the driver description for that index. Nothing is
+        sent to the address, and neither call needs administrator rights.
+        """
+        if not self.windows:
+            return None, "the route is read on Windows only"
+        try:
+            import ctypes
+            sockaddr, ipv6 = sockaddr_bytes(address)
+            api = ctypes.windll.iphlpapi
+            api.GetBestInterfaceEx.argtypes = [
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            api.GetBestInterfaceEx.restype = ctypes.c_uint32
+            api.GetAdaptersAddresses.argtypes = [
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            api.GetAdaptersAddresses.restype = ctypes.c_uint32
+            index = ctypes.c_uint32(0)
+            code = api.GetBestInterfaceEx(
+                ctypes.create_string_buffer(sockaddr, len(sockaddr)),
+                ctypes.pointer(index))
+            if code != 0:
+                return None, "GetBestInterfaceEx answered %d" % code
+            size = ctypes.c_uint32(15000)
+            for _attempt in range(4):
+                buffer = ctypes.create_string_buffer(size.value)
+                # skip anycast (2), multicast (4) and DNS server (8) lists
+                code = api.GetAdaptersAddresses(0, 14, None, buffer,
+                                                ctypes.pointer(size))
+                if code != 111:   # ERROR_BUFFER_OVERFLOW: size is updated
+                    break
+            if code != 0:
+                return None, "GetAdaptersAddresses answered %d" % code
+            found = find_adapter(ctypes.addressof(buffer), index.value, ipv6)
+            if found is None:
+                return None, "no adapter has interface index %d" % index.value
+            return found
+        except Exception as exc:
+            return None, "%s: %s" % (type(exc).__name__, exc)
+
     # -- read-only PowerShell, event log, share and project reads (1.6) ------
 
     powershell = "powershell.exe"
     wevtutil = "wevtutil"
 
-    def _run(self, argv, timeout=120, env=None):
+    # Put in front of every PowerShell script. The encoding line is skipped
+    # outside FullLanguage: Constrained Language Mode (AppLocker or WDAC)
+    # refuses to set a property on a .NET type, and under Stop that one refusal
+    # failed every read before its cmdlet ran. Without the line, output keeps
+    # the console code page, which only changes how a non-ASCII adapter name
+    # prints.
+    ps_preamble = ("$ErrorActionPreference = 'Stop'; if ($ExecutionContext."
+                   "SessionState.LanguageMode -eq 'FullLanguage') { [Console]"
+                   "::OutputEncoding = [Text.Encoding]::UTF8 }; ")
+
+    @staticmethod
+    def _why(exc):
+        """A child's failure as a sentence. A timeout says how long it waited."""
+        import subprocess
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "did not finish within %d seconds" % exc.timeout
+        return "%s: %s" % (type(exc).__name__, exc)
+
+    def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S, env=None):
         """(returncode, stdout text, first stderr line) of one bounded child.
 
         env is the child's whole environment, or None to inherit ours.
@@ -8919,12 +10026,10 @@ class Env(object):
         try:
             code, out, err = self._run(
                 [self.powershell, "-NoProfile", "-NonInteractive", "-Command",
-                 "$ErrorActionPreference = 'Stop'; try { "
-                 "[Console]::OutputEncoding = [Text.Encoding]::UTF8 } "
-                 "catch {}; " + script],
+                 self.ps_preamble + script],
                 env=without_psmodulepath(os.environ))
         except Exception as exc:
-            return None, "%s: %s" % (type(exc).__name__, exc)
+            return None, self._why(exc)
         if code != 0:
             return None, err
         try:
@@ -9149,6 +10254,19 @@ class Env(object):
             return None, "the answer was not a map of drives"
         return rows, None
 
+    def smb_connections(self):
+        """[{server, share, dialect, signed}] of open SMB connections.
+
+        Get-SmbConnection answers "Access is denied" to a user who is not
+        elevated, so only an elevated run calls it. Its Signed property is
+        UNCONFIRMED here: it could not be read without administrator rights.
+        """
+        return self._powershell_json(
+            "$r = @(Get-SmbConnection | ForEach-Object { [pscustomobject]@{"
+            "server = $_.ServerName; share = $_.ShareName; dialect = "
+            "[string]$_.Dialect; signed = $_.Signed} }); ConvertTo-Json "
+            "-Compress -InputObject $r")
+
     def events(self, log, query, count):
         """(XML text, None) or (None, reason) for one bounded event query.
 
@@ -9163,31 +10281,62 @@ class Env(object):
                 [self.wevtutil, "qe", log, "/q:" + query, "/c:%d" % count,
                  "/rd:true", "/f:xml", "/e:Events"])
         except Exception as exc:
-            return None, "%s: %s" % (type(exc).__name__, exc)
+            return None, self._why(exc)
         if code != 0:
             return None, err
         return out, None
 
+    share_timeout_ms = SHARE_IO_TIMEOUT_MS
+
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
-        """(elapsed_ms, entries, None) or (None, entries, reason)."""
+        """(elapsed_ms, entries, None) or (None, entries, reason).
+
+        The reason is a Stalled when the share did not answer within
+        share_timeout_ms, and the read is abandoned there.
+        """
         started = time.time()
-        count = 0
-        try:
+        seen = [0]
+
+        def work():
             with os.scandir(path) as listing:
                 for _entry in listing:
-                    count += 1
-                    if count >= limit:
+                    seen[0] += 1
+                    if seen[0] >= limit:
                         break
+
+        try:
+            done, _ = run_bounded(work, self.share_timeout_ms)
         except OSError as exc:
-            return None, count, "%s" % exc
-        return int((time.time() - started) * 1000), count, None
+            return None, seen[0], "%s" % exc
+        if not done:
+            return None, seen[0], Stalled(
+                "did not answer within %d ms" % self.share_timeout_ms)
+        return int((time.time() - started) * 1000), seen[0], None
+
+    def share_isdir(self, path):
+        """True or False, or None when the share did not answer in time."""
+        done, found = run_bounded(lambda: self.isdir(path),
+                                  self.share_timeout_ms)
+        return found if done else None
 
     def read_zip_json(self, path, max_entries=APRX_MAX_ENTRIES,
                       max_entry=APRX_MAX_ENTRY_BYTES, max_total=APRX_MAX_BYTES):
         """([(name, text)], truncated, None) or ([], False, reason).
 
-        Only .json entries are read, each and all of them bounded.
+        The reason is a Stalled when the share did not finish the read within
+        share_timeout_ms. Any other error from the read is raised.
         """
+        done, found = run_bounded(
+            lambda: self._zip_json(path, max_entries, max_entry, max_total),
+            self.share_timeout_ms)
+        if not done:
+            return [], False, Stalled("did not finish within %d ms"
+                                      % self.share_timeout_ms)
+        return found
+
+    def _zip_json(self, path, max_entries, max_entry, max_total):
+        """read_zip_json without the deadline. Only .json entries are read,
+        each and all of them bounded."""
         import zipfile
         import zlib
         out = []
@@ -9951,6 +11100,9 @@ def probe_sde_reach(env, facts, opts):
     host = opts.get("sde_server")
     port = opts.get("sde_port")
     probe = env.tcp(host, port, opts["timeout"]) if host else None
+    if probe and len(probe) > 3:
+        # PF-32 runs later, when the DNS cache would answer in 0 ms.
+        facts["dns_first_ms"] = probe[3]
     return decide_tcp(
         "DL-10", "Network", "Connection to the database server",
         host, port, probe, SDE_LATENCY_WARN_MS,
@@ -9987,6 +11139,7 @@ def probe_sde_files(env, facts):
                 index_copies += 1
     found.sort()
     facts["sde_files"] = found
+    facts["sde_paths"] = [path for path, _cls in found]
     return decide_sde_files(found, index_copies)
 
 
@@ -10477,7 +11630,10 @@ def probe_portal(env, facts, opts):
         fix="Check the network connection and VPN. If it is still slow or "
             "closed, give these results to the network team before changing "
             "any Pro setting.",
-        flag="--portal")
+        flag="--portal",
+        note="The connect is direct. It does not use the proxy or PAC script "
+             "that PF-35 reports, so a portal reached through a proxy can "
+             "behave differently for Pro.")
 
 
 PROFILE_LIST_KEY = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
@@ -10717,9 +11873,69 @@ def probe_odbc(env, facts, opts):
     return decide_odbc(env.registry_readable(), drivers, traces, named)
 
 
+def dns_events_query():
+    """The XPath for DNS Client event 1014 in the System log."""
+    return ("*[System[Provider[@Name='Microsoft-Windows-DNS-Client'] and "
+            "EventID=1014 and TimeCreated[timediff(@SystemTime) <= %d]]]"
+            % (DNS_1014_DAYS * 86400000))
+
+
 def probe_dns(env, facts, opts):
     host = opts.get("sde_server")
-    return decide_dns(host, env.resolve(host) if host else None)
+    suffixes = None
+    if env.registry_readable():
+        listed = (env.reg(DNS_POLICY_KEY, "SearchList")
+                  or env.reg(TCPIP_PARAMETERS_KEY, "SearchList"))
+        suffixes = parse_search_list(listed)
+    # A separate query: event_queries() feeds the timeline, and DNS timeouts
+    # for unrelated names would crowd it.
+    text, error = env.events("System", dns_events_query(), EVENT_MAX)
+    names = None if error else dns_query_names(text)
+    if names is None and not error:
+        error = "the reply was not XML"
+    lookup = None
+    if host:
+        addresses, elapsed, lookup_error = env.resolve(host)
+        first = facts.get("dns_first_ms")
+        lookup = (addresses, elapsed if first is None else first,
+                  lookup_error)
+    return decide_dns(host, lookup, suffixes, names, error)
+
+
+def probe_proxy(env, facts, opts):
+    per_machine = ("%s" % env.reg(PROXY_POLICY_KEY, "ProxySettingsPerUser")
+                   == "0")
+    base = ("HKLM\\" if per_machine else "HKCU\\") + INTERNET_SETTINGS
+    settings = parse_connection_settings(
+        env.reg(base + r"\Connections", "DefaultConnectionSettings"))
+    legacy = dict(enabled=env.reg(base, "ProxyEnable"),
+                  server=env.reg(base, "ProxyServer"),
+                  auto_url=env.reg(base, "AutoConfigURL"))
+    portal = opts.get("portal")
+    fetch = None
+    if (settings and portal and settings["flags"] & 0x04
+            and pac_fetchable(settings["pac"])):
+        fetch = env.http_get(settings["pac"], opts["timeout"])
+    return decide_proxy(
+        settings,
+        "this machine (ProxySettingsPerUser is 0)" if per_machine
+        else "this account",
+        portal, fetch, legacy)
+
+
+def probe_revocation(env, facts, opts):
+    portal = opts.get("portal")
+    if not portal:
+        return decide_revocation(None, None, [], [], 0)
+    cert, error = env.peer_cert(portal, 443, opts["timeout"])
+    if not cert:
+        return decide_revocation(portal, error or "no certificate", [], [], 0)
+    targets = revocation_targets(cert)
+    probed = targets[:REVOCATION_HOSTS_MAX]
+    probes = [env.tcp(host, port, opts["timeout"])
+              for host, port, _kinds in probed]
+    return decide_revocation(portal, None, probed, probes,
+                             len(targets) - len(probed))
 
 
 def probe_addins(env, facts):
@@ -10729,6 +11945,7 @@ def probe_addins(env, facts):
     cache = ntpath.join(local, "ESRI", "ArcGISPro", "AssemblyCache")
     onedrive = onedrive_roots(env)
     network = env.network_drives()
+    dead = set(facts.get("unreachable") or [])
     folders = []
     seen = set()
     for scope, key in ADDIN_FOLDER_KEYS:
@@ -10740,9 +11957,14 @@ def probe_addins(env, facts):
                 if (re.match(r"^(?:[A-Za-z]:\\|\\\\)", path)
                         and path.lower() not in seen):
                     seen.add(path.lower())
-                    folders.append((scope, path,
-                                    path_class(path, onedrive, network),
-                                    env.isdir(path)))
+                    cls = path_class(path, onedrive, network)
+                    if share_root(path) in dead:
+                        exists = None
+                    elif cls == "NETWORK":
+                        exists = env.share_isdir(path)
+                    else:
+                        exists = env.isdir(path)
+                    folders.append((scope, path, cls, exists))
     return decide_addins(folders, cache, len(env.subdirs(cache)))
 
 
@@ -11088,10 +12310,72 @@ def probe_smb(env, facts):
     config, error = env.smb_client()
     shares = len([1 for _p, _w, cls in (facts.get("recent") or [])
                   if cls == "NETWORK"])
+    facts["smb"] = config if isinstance(config, dict) else None
     if not isinstance(config, dict):
         return decide_smb(None, powershell_reason(
             env, error or "the answer was not a settings object"), shares)
     return decide_smb(config, None, shares)
+
+
+def probe_mapped_drives(env, facts):
+    drives = []
+    error = None
+    if not env.reg_subkeys(r"HKCU\Software"):
+        # An absent HKCU\Network is the normal answer for a profile that never
+        # mapped a drive, so it only means "none" while the hive itself reads.
+        return decide_mapped_drives([], False, [], "the current-user "
+                                    "registry hive answered nothing")
+    for name in sorted(env.reg_subkeys(r"HKCU\Network")):
+        if not (len(name) == 1 and "A" <= name <= "Z"):
+            continue
+        remote = env.reg(r"HKCU\Network\%s" % name, "RemotePath")
+        code, detail = env.wnet_connection(name)
+        if code is None:
+            error = detail
+            break
+        drives.append((name, "%s" % remote if remote else None, code,
+                       env.drive_type(name)))
+    pro_paths = [path for path, _when, _cls in (facts.get("recent") or [])]
+    pro_paths.extend(facts.get("sde_paths") or [])
+    return decide_mapped_drives(drives, env.elevated(), pro_paths, error)
+
+
+def probe_bfs(env, facts):
+    recent = facts.get("recent") or []
+    shares = len([1 for _p, _w, cls in recent if cls == "NETWORK"])
+    smb = facts.get("smb")
+    connections = None
+    if shares and env.elevated():
+        data, error = env.smb_connections()
+        if error is None:
+            connections = [(r.get("server"), r.get("dialect"), r.get("signed"))
+                           for r in as_list(data) if isinstance(r, dict)]
+    build, revision, kind, edition = env.windows_build() or (None,) * 4
+    return decide_bfs({"build": build, "revision": revision,
+                       "installation_type": kind, "edition": edition}, shares,
+                      smb.get("RequireSecuritySignature") if smb else None,
+                      connections,
+                      env.reg(r"HKLM\SYSTEM\CurrentControlSet\Services\bfs",
+                              "Start"))
+
+
+def probe_route(env, facts, opts):
+    rows = []
+    for label, host in (("database server", opts.get("sde_server")),
+                        ("portal", opts.get("portal"))):
+        if not host:
+            continue
+        addresses, _ms, error = env.resolve(host)
+        if not addresses:
+            rows.append((label, host, None, None, None,
+                         "the name did not resolve: %s" % error))
+            continue
+        iftype, detail = env.route_interface(addresses[0])
+        if iftype is None:
+            rows.append((label, host, addresses[0], None, None, detail))
+        else:
+            rows.append((label, host, addresses[0], iftype, detail, None))
+    return decide_route(rows)
 
 
 def probe_share_latency(env, facts):
@@ -11101,9 +12385,17 @@ def probe_share_latency(env, facts):
         if cls == "NETWORK" and folder not in folders:
             folders.append(folder)
     rows = []
+    dead = set()
     for folder in folders[:SHARE_FOLDERS_TIMED]:
+        if share_root(folder) in dead:
+            rows.append((folder, None, 0, "not tried: the share did not "
+                                          "answer for the folder before it"))
+            continue
         elapsed, entries, error = env.time_listdir(folder)
+        if isinstance(error, Stalled) and share_root(folder):
+            dead.add(share_root(folder))
         rows.append((folder, elapsed, entries, error))
+    facts["unreachable"] = sorted(dead)
     return decide_share_latency(rows,
                                 max(len(folders) - SHARE_FOLDERS_TIMED, 0))
 
@@ -11216,11 +12508,16 @@ def probe_aprx(env, facts):
     recent = facts.get("recent") or []
     projects = []
     online_only = facts.get("recent_online_only") or ()
+    dead = set(facts.get("unreachable") or [])
     for path, _when, _cls in recent[:APRX_MAX_PROJECTS]:
         if ntpath.normcase(path) in online_only:
             projects.append({"path": path,
                              "error": "online-only, not opened so it is not "
                                       "downloaded"})
+            continue
+        if share_root(path) in dead:
+            projects.append({"path": path, "error": "not opened: the share "
+                                                    "did not answer in PF-03"})
             continue
         texts, truncated, error = env.read_zip_json(path)
         if error:
@@ -11353,6 +12650,16 @@ def registrations(env, facts, opts):
          lambda: probe_temp(env, facts)),
         ("PF-58", "Security", "BitLocker on Pro's drives", False,
          lambda: probe_bitlocker(env, facts)),
+        ("PF-35", "Network", "Proxy settings", False,
+         lambda: probe_proxy(env, facts, opts)),
+        ("PF-37", "Network", "Remembered network drives", False,
+         lambda: probe_mapped_drives(env, facts)),
+        ("PF-40", "Network", "Certificate revocation servers for the portal",
+         False, lambda: probe_revocation(env, facts, opts)),
+        ("PF-42", "Network", "Windows slowdown on network shares", False,
+         lambda: probe_bfs(env, facts)),
+        ("PF-57", "Network", "Network link to the server", False,
+         lambda: probe_route(env, facts, opts)),
     ]
 
 
@@ -11575,6 +12882,7 @@ def run(env, opts):
         "counts": dict(counts(checks)),
         "act_first": [c["id"] for c in act_first(checks)],
         "fixable": [c["id"] for c in fixable(checks)],
+        "apply_requested": bool(opts.get("apply", False)),
         "applied": applied,
         "notes": notes,
     }
@@ -11630,16 +12938,46 @@ def next_steps(document):
     return [(n + 1, c) for n, c in enumerate(ordered)]
 
 
+def _parse_note(note):
+    """(kind, fix id, rest) for a fix note such as "refused [AP-01] ...", or
+    None for a line that is not one."""
+    match = re.match(r"(\w+(?: \w+)?) \[([\w-]+)\] ?(.*)$", note)
+    return match.groups() if match else None
+
+
+def offered_fixes(document):
+    """The checks still worth offering "run again with --apply" for.
+
+    A fix the gate turned away (skip) is dropped: --apply would only refuse it
+    again, and the report says why. After an --apply run a fix that was
+    applied, failed or was held back is dropped too, because the report has
+    just said what happened to it. document["fixable"] is left alone, since
+    the finding is real whatever became of its fix.
+    """
+    targets = dict([(f[0], f[1]) for f in FIXES])
+    ran = bool(document.get("apply_requested"))
+    spent = set()
+    for note in document["notes"]:
+        parts = _parse_note(note)
+        if parts and (parts[0] == "skip"
+                      or (ran and parts[0] in ("refused", "failed"))):
+            spent.add(targets.get(parts[1]))
+    if ran:
+        spent.update([targets.get(r["id"]) for r in document["applied"]])
+    return [cid for cid in document["fixable"] if cid not in spent]
+
+
 def _fix_notes(document):
     """(fix id, plain sentence) for each fix that was held back or failed."""
     out = []
     titles = dict([(f[0], (f[4].__doc__ or "").strip().splitlines()[0])
                    for f in FIXES])
+    targets = dict([(f[0], f[1]) for f in FIXES])
     for note in document["notes"]:
-        match = re.match(r"(\w+(?: \w+)?) \[([\w-]+)\] ?(.*)$", note)
-        if not match:
+        parts = _parse_note(note)
+        if not parts:
             continue
-        kind, fid, rest = match.groups()
+        kind, fid, rest = parts
         what = titles.get(fid, fid).rstrip(".")
         if kind == "refused":
             bid = rest.split(":")[0]
@@ -11650,6 +12988,11 @@ def _fix_notes(document):
             out.append((fid, "%s: tried and failed (%s)." % (what, rest)))
         elif kind == "off":
             out.append((fid, "%s: turned off in FIXES_ENABLED." % what))
+        elif kind == "skip" and targets.get(fid) in document["fixable"]:
+            # Only for a finding the fix was meant for: a skip on a healthy
+            # check is the gate working, not something the reader must act on.
+            out.append((fid, "%s: not done. %s." % (what, rest[:1].upper()
+                                                    + rest[1:].rstrip("."))))
     return out
 
 
@@ -11706,12 +13049,13 @@ def render(document, verbose=False):
                                "  ", "      "))
             lines.extend(_wrap(check["fix"], "      "))
 
-    if document["fixable"]:
+    offered = offered_fixes(document)
+    if offered:
         lines.append("")
         lines.extend(_wrap("prostall can make %d of these changes for you. "
                            "Close ArcGIS Pro, then run prostall again with "
-                           "--apply:" % len(document["fixable"]), ""))
-        for cid in document["fixable"]:
+                           "--apply:" % len(offered), ""))
+        for cid in offered:
             check = by_id(document["checks"], cid)
             lines.extend(_wrap("- %s [%s]" % (check["title"], cid),
                                "  ", "    "))
@@ -11781,29 +13125,67 @@ def render_check(check, verbose=False, step=None):
     return lines
 
 
+def reason_of(exc):
+    """The operating system's own words for a failed write, without the path
+    that the caller prints beside it."""
+    return getattr(exc, "strerror", None) or str(exc)
+
+
+def report_base(directory):
+    """A file name stem no earlier report in this folder uses.
+
+    The host and the process id keep two workstations writing to one share, or
+    two runs in the same second, from overwriting each other.
+    """
+    host = re.sub(r"[^A-Za-z0-9._-]", "_", socket.gethostname())[:30] or "host"
+    base = "prostall_%s_%s_%d" % (
+        host, time.strftime("%Y%m%d_%H%M%S", time.gmtime(time.time())),
+        os.getpid())
+    stem, number = base, 1
+    while [e for e in (".txt", ".json", ".html")
+           if os.path.exists(os.path.join(directory, stem + e))]:
+        number += 1
+        stem = "%s_%d" % (base, number)
+    return stem
+
+
+def _write_new(path, data):
+    """Write bytes to a file that must not exist yet."""
+    handle = open(path, "xb")
+    try:
+        handle.write(data)
+    finally:
+        handle.close()
+
+
 def write_report(document, directory, verbose=False):
-    """Write the text, JSON and HTML reports. Returns the three paths."""
-    if not os.path.isdir(directory):
-        os.makedirs(directory)
-    base = "prostall_%s" % time.strftime("%Y%m%d_%H%M%S",
-                                         time.gmtime(time.time()))
-    text_path = os.path.join(directory, base + ".txt")
-    json_path = os.path.join(directory, base + ".json")
-    html_path = os.path.join(directory, base + ".html")
-    handle = open(text_path, "wb")
+    """Write the text, JSON and HTML reports, trying every one.
+
+    Returns (written, failed): the paths that were written, and a (path,
+    reason) pair for each that was not. A folder or a file that cannot be
+    written costs only itself, so the caller can still name what is on disk.
+    """
     try:
-        handle.write(("\n".join(render(document, verbose)) + "\n")
-                     .encode("utf-8"))
-    finally:
-        handle.close()
-    handle = open(json_path, "wb")
-    try:
-        handle.write(json.dumps(document, indent=1, sort_keys=True)
-                     .encode("utf-8"))
-    finally:
-        handle.close()
-    write_html(document, html_path)
-    return text_path, json_path, html_path
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+    except (OSError, IOError) as exc:
+        return [], [(directory, reason_of(exc))]
+    stem = report_base(directory)
+    text = ("\n".join(render(document, verbose)) + "\n").encode(
+        "utf-8", "backslashreplace")
+    data = json.dumps(document, indent=1, sort_keys=True).encode("utf-8")
+    written, failed = [], []
+    for ext, write in ((".txt", lambda path: _write_new(path, text)),
+                       (".json", lambda path: _write_new(path, data)),
+                       (".html", lambda path: write_html(document, path))):
+        path = os.path.join(directory, stem + ext)
+        try:
+            write(path)
+        except (OSError, IOError) as exc:
+            failed.append((path, reason_of(exc)))
+        else:
+            written.append(path)
+    return written, failed
 
 
 # -- The HTML report ----------------------------------------------------------
@@ -12735,14 +14117,24 @@ footer { padding: 18px 16px 32px; color: var(--muted); font-size: 13px;
 """
 
 _HTML_JS = """
-function copyText(text, button) {
-  function done() {
-    button.textContent = "Copied";
-    button.classList.add("done");
+function copyText(source, button) {
+  var text = source.textContent;
+  function show(label, ok, ms) {
+    button.textContent = label;
+    if (ok) { button.classList.add("done"); }
     setTimeout(function () {
       button.textContent = button.getAttribute("data-label");
       button.classList.remove("done");
-    }, 1600);
+    }, ms);
+  }
+  function done() { show("Copied", true, 1600); }
+  function manual() {
+    var range = document.createRange();
+    range.selectNodeContents(source);
+    var selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    show("Select and copy manually", false, 5000);
   }
   function fallback() {
     var area = document.createElement("textarea");
@@ -12751,11 +14143,17 @@ function copyText(text, button) {
     area.style.opacity = "0";
     document.body.appendChild(area);
     area.select();
-    try { document.execCommand("copy"); done(); } catch (e) {}
+    var copied = false;
+    try { copied = document.execCommand("copy"); } catch (e) {}
     document.body.removeChild(area);
+    if (copied) { done(); } else { manual(); }
   }
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(text).then(done, fallback);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } catch (e) {
+      fallback();
+    }
   } else {
     fallback();
   }
@@ -12764,7 +14162,7 @@ document.addEventListener("click", function (event) {
   var button = event.target.closest("button.copy");
   if (!button) { return; }
   var source = document.getElementById(button.getAttribute("data-for"));
-  if (source) { copyText(source.textContent, button); }
+  if (source) { copyText(source, button); }
 });
 """
 
@@ -12961,12 +14359,13 @@ def render_html(document):
                    'and press Enter. Scripts that change anything check that '
                    'ArcGIS Pro is closed first.</p>')
 
-    if document["fixable"]:
+    offered = offered_fixes(document)
+    if offered:
         out.append('<div class="box"><p><b>prostall can make %d of these '
                    'changes for you.</b> Close ArcGIS Pro, then run prostall '
                    'again with <code>--apply</code>:</p><ul>'
-                   % len(document["fixable"]))
-        for cid in document["fixable"]:
+                   % len(offered))
+        for cid in offered:
             check = by_id(document["checks"], cid)
             out.append('<li><a href="#%s">%s</a> [%s]</li>'
                        % (_h(cid), _h(check["title"]), _h(cid)))
@@ -13030,7 +14429,9 @@ def write_html(document, path):
         os.makedirs(folder)
     handle = open(path, "wb")
     try:
-        handle.write(render_html(document).encode("utf-8"))
+        # A name with an unpaired surrogate, which Windows can hand back from
+        # a folder listing, cannot be encoded strictly. Escape it instead.
+        handle.write(render_html(document).encode("utf-8", "backslashreplace"))
     finally:
         handle.close()
     return path
@@ -13063,7 +14464,8 @@ class FakeEnv(Env):
                  dns=None, blobs=None, fileversions=None,
                  metrics=None, sessions=None, modes=None, services=None,
                  http=None, hostname="", perf=None, power_state=None,
-                 proc_power=None, cpu=None):
+                 proc_power=None, cpu=None, stalled=(), web=None,
+                 certs=None, wnet=None, routes=None):
         self._perf = perf
         self._reg = dict([(_norm(k), v) for k, v in (reg or {}).items()])
         self._subkeys = dict([(_norm(k), v)
@@ -13102,6 +14504,16 @@ class FakeEnv(Env):
         self._power_state = power_state
         self._proc_power = proc_power
         self._cpu = cpu
+        self._stalled = set([share_root(r) for r in stalled])
+        self.listed = []
+        self.share_dir_reads = []
+        self._web = dict(web or {})
+        self._certs = dict(certs or {})
+        self.web_calls = []
+        self.cert_calls = []
+        self._wnet = dict(wnet or {})
+        self._routes = dict(routes or {})
+        self.lookups = []
         self.zip_reads = []
         self.stat_calls = []
         self.written = []
@@ -13288,9 +14700,31 @@ class FakeEnv(Env):
                              "stand-in machine")
         return (False, timeout_ms, "no answer within %d ms" % timeout_ms)
 
-    def resolve(self, host):
+    def _lookup(self, host):
+        self.lookups.append(host)
         return self._dns.get(host, (None, 5, "no such host on the stand-in "
-                                              "machine"))
+                                             "machine"))
+
+    def wnet_connection(self, letter):
+        return self._wnet.get(letter, (None, "no such drive on the stand-in "
+                                             "machine"))
+
+    def drive_type(self, letter):
+        return 4 if letter in self._wnet else None
+
+    def route_interface(self, address):
+        return self._routes.get(address, (None, "no route on the stand-in "
+                                                "machine"))
+
+    def http_get(self, url, timeout_ms, max_bytes=PAC_MAX_BYTES):
+        self.web_calls.append(url)
+        return self._web.get(url, (None, 5, "no such address on the stand-in "
+                                            "machine"))
+
+    def peer_cert(self, host, port, timeout_ms):
+        self.cert_calls.append(host)
+        return self._certs.get(host, (None, "no certificate on the stand-in "
+                                            "machine"))
 
     def service_state(self, name):
         self.service_calls.append(name)
@@ -13339,6 +14773,9 @@ class FakeEnv(Env):
         self.search_queries.append(list(roots))
         return self._answer("search_index")
 
+    def smb_connections(self):
+        return self._answer("smb_conn")
+
     def events(self, log, query, count):
         answer = self._events.get(log, (None, "no such log on the stand-in "
                                               "machine"))
@@ -13354,7 +14791,14 @@ class FakeEnv(Env):
                 if re.search(r"<EventID>(\d+)</EventID>", c).group(1) in wanted]
         return "<Events>\r\n%s</Events>\r\n" % "".join(kept[:count]), None
 
+    def share_isdir(self, path):
+        self.share_dir_reads.append(path)
+        if share_root(path) in self._stalled:
+            return None
+        return self.isdir(path)
+
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
+        self.listed.append(path)
         return self._listing.get(_norm(path),
                                  (None, 0, "not reachable on the stand-in "
                                            "machine"))
@@ -13657,6 +15101,10 @@ def _healthy_machine():
              W32TIME_KEY + r"\Parameters": {"Type": "NTP",
                                             "NtpServer": "time.windows.com,0x9"},
              SEARCH_KEY: {"Start": 4},
+             # direct connection: flags 0x01, three null strings
+             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+             r"\Connections": {"DefaultConnectionSettings":
+                               struct.pack("<IIIiii", 60, 1, 1, 0, 0, 0)},
              r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps":
                  {"DumpFolder": r"C:\ProgramData\CrashDumps"},
              ENVIRONMENT_KEYS[1][1]: {"Path": r"C:\Windows\system32"},
@@ -13666,6 +15114,9 @@ def _healthy_machine():
                       "GpuPreference=2;"},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": home},
+             r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion":
+                 {"CurrentBuild": "26100", "UBR": 9711,
+                  "InstallationType": "Client", "EditionID": "Professional"},
              SERVICES_KEY + r"\WdFilter":
                  {"Start": 0, "Group": "FSFilter Anti-Virus"},
              SERVICES_KEY + r"\WdFilter\Instances\WdFilter Instance":
@@ -13674,6 +15125,7 @@ def _healthy_machine():
                  SERVICES_KEY + r"\WdFilter\Instances": ["WdFilter Instance"],
                  r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
                      ["S-1-5-21-1"],
+                 r"HKCU\Software": ["Microsoft"],
                  ODBC_DRIVERS_KEY: ["ODBC Drivers", "SQL Server",
                                     "ODBC Driver 18 for SQL Server"]},
         tree={r"C:\Users": [("editor", 0, 0, 0, True),
@@ -13780,6 +15232,12 @@ def _sick_machine():
              W32TIME_KEY: {"Start": 4},
              W32TIME_KEY + r"\Parameters": {"Type": "NTP"},
              SEARCH_KEY: {"Start": 2},
+             # a manual proxy that bypasses *.example.org
+             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+             r"\Connections": {"DefaultConnectionSettings": struct.pack(
+                 "<IIIi", 60, 1, 3, 22) + b"proxy.example.org:8080"
+                 + struct.pack("<i", 13) + b"*.example.org"
+                 + struct.pack("<i", 0)},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
                   "CentralProfile": r"\\server\profiles\editor"},
@@ -13793,6 +15251,7 @@ def _sick_machine():
                  SERVICES_KEY + r"\WdFilter\Instances": ["WdFilter Instance"],
                  SERVICES_KEY + r"\CsAgent\Instances": ["CsAgent Instance"],
                  r"HKCU\SOFTWARE\Microsoft\OneDrive\Accounts": ["Business1"],
+                 r"HKCU\Software": ["Microsoft"],
                  ODBC_DRIVERS_KEY: ["SQL Server", "SQL Server Native Client 11.0",
                                     "ODBC Driver 17 for SQL Server"],
                  r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
@@ -13861,6 +15320,10 @@ def _sick_machine():
         power=("381b4222-f694-41f0-9685-ff5bb260df2e", "Balanced", 2, False,
                False, None),
         dns={"gisdb": (["10.20.0.15"], 900, None)},
+        # a portal certificate whose OCSP host nothing answers
+        certs={"portal.example.org": ({"OCSP": ("http://ocsp.example.org",)},
+                                      None)},
+        routes={"10.20.0.15": (IFTYPE_WIFI, "Example wireless adapter")},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
         ps={"search_index": ({projects: SEARCH_ROW_CAP + 1}, None),
@@ -19253,6 +20716,8 @@ def _self_test_body():
         "PF-43": "Info",
         "DL-14": "Fail", "PF-51": "Info",
         "PF-45": "Info", "PF-46": "Info",
+        "PF-35": "Info", "PF-37": "Pass", "PF-40": "Warn", "PF-42": "Info",
+        "PF-57": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
@@ -19859,6 +21324,67 @@ def _self_test_body():
           "refuses it: not knowing is not the same as Pro being closed  "
           "<-- pinned defect")
 
+    # --apply refusals reach the report, and the offer to run --apply stops.
+    refusing = [dict(c, status="Fail") if c["id"] == "DL-00" else c
+                for c in document["checks"]]
+    refused_applied, refused_notes = apply_fixes(refusing, fake_sick(), {},
+                                                 True)
+    refused_doc = dict(document, checks=refusing, applied=refused_applied,
+                       notes=refused_notes, apply_requested=True,
+                       fixable=[c["id"] for c in fixable(refusing)])
+    refused_text = " ".join("\n".join(render(refused_doc)).split())
+    check(refused_applied == [] and refused_doc["fixable"]
+          == ["PF-06", "PF-11"],
+          "with DL-00 failing an --apply run applies nothing, and the "
+          "findings stay fixable")
+    check("would write into this profile" in refused_text
+          and "Automatic fixes not done this time" in refused_text,
+          "the refusal reason is in the plain report, not only under "
+          "--verbose  <-- pinned defect")
+    check("prostall can make" not in refused_text
+          and offered_fixes(refused_doc) == [],
+          "and the report does not tell the reader to run --apply again over "
+          "the refusal it just printed  <-- pinned defect")
+    check("would write into this profile" in render_html(refused_doc)
+          and "prostall can make" not in render_html(refused_doc),
+          "the web page says the same, and offers nothing  <-- pinned defect")
+    gone_doc = dict(refused_doc, notes=[
+        "skip [AP-01] the target it would change is gone",
+        "failed [AP-02] OSError: Access is denied", "off [AP-02] x",
+        "an unrelated line"], fixable=["PF-06"])
+    gone_text = " ".join("\n".join(render(gone_doc)).split())
+    check("The target it would change is gone" in gone_text,
+          "a fix whose target vanished says so")
+    check("tried and failed (OSError: Access is denied)" in gone_text
+          and "turned off in FIXES_ENABLED" in gone_text
+          and "unrelated" not in gone_text,
+          "beside a fix that failed and one that was turned off, and a line "
+          "that is no fix note is left out")
+    check(_parse_note("would apply [AP-01] x") == ("would apply", "AP-01", "x")
+          and _parse_note("not a note") is None,
+          "a fix note is read into its kind, id and text, and a stray line "
+          "is ignored")
+    sick_check_only = run(fake_sick(), opts_with())
+    check(sick_check_only["apply_requested"] is False
+          and offered_fixes(sick_check_only) == sick_check_only["fixable"]
+          and "prostall can make" in "\n".join(render(sick_check_only)),
+          "a check-only run still offers --apply for every finding, even one "
+          "whose fix is held back for now: closing Pro clears that")
+    sick_apply = run(fake_sick(), opts_with(apply=True))
+    sick_text = "\n".join(render(sick_apply))
+    check(sick_apply["apply_requested"] is True and sick_apply["applied"]
+          and offered_fixes(sick_apply) == [],
+          "after --apply, a fix that was applied or held back is no longer "
+          "offered  <-- pinned defect")
+    check("Changed by --apply" in sick_text
+          and "prostall can make" not in sick_text,
+          "and the report shows what changed instead  <-- pinned defect")
+    healthy_apply = run(fake_healthy(), opts_with(apply=True))
+    check("not done" not in "\n".join(render(healthy_apply))
+          and [n for n in healthy_apply["notes"] if n.startswith("skip")],
+          "a skip on a check that is healthy is the gate working, and the "
+          "report does not list it as a fix that failed")
+
     # ---------------------------------------------------- end to end, healthy
     healthy = run(fake_healthy(), opts_with())
     healthy_status = dict([(c["id"], c["status"]) for c in healthy["checks"]])
@@ -19878,6 +21404,14 @@ def _self_test_body():
           "support passes, and its short paths pass")
     check(healthy_status["PF-43"] == "Pass",
           "and its disabled Windows Search service is a Pass")
+    check(healthy_status["PF-35"] == "Pass"
+          and healthy_status["PF-40"] == "Skipped",
+          "a direct connection passes PF-35, and the revocation probe is "
+          "skipped with no portal named")
+    check(by_id(document["checks"], "PF-35")["status"] == "Info"
+          and "proxy.example.org" in by_id(document["checks"], "PF-35")
+          ["observed"],
+          "a manual proxy shows in the sick run as Info")
     check(healthy["counts"]["Fail"] == 0, "nothing failed")
     check(healthy["counts"]["Warn"] == 0, "and nothing warned")
     check(healthy["fixable"] == [], "so no fix is offered")
@@ -20143,9 +21677,10 @@ def _self_test_body():
 
     temp_dir = tempfile.mkdtemp(prefix="prostall-selftest-")
     try:
-        text_path, json_path, html_path = write_report(document, temp_dir)
-        check(os.path.isfile(text_path) and os.path.isfile(json_path)
-              and os.path.isfile(html_path),
+        written, lost = write_report(document, temp_dir)
+        text_path, json_path, html_path = written
+        check(lost == [] and os.path.isfile(text_path)
+              and os.path.isfile(json_path) and os.path.isfile(html_path),
               "--report writes a text, a JSON and an HTML report")
         handle = io.open(json_path, encoding="utf-8")
         try:
@@ -20161,6 +21696,58 @@ def _self_test_body():
               "with every check in it")
         check(reloaded["applied"] == [],
               "and no applied record, because nothing was applied")
+
+        again, _lost = write_report(document, temp_dir)
+        check(len(set(written + again)) == 6 and len(os.listdir(temp_dir)) == 6,
+              "a second report in the same folder in the same second is a new "
+              "set of files, not an overwrite of the first  <-- pinned defect")
+        check("_%d." % os.getpid() in os.path.basename(text_path)
+              and socket.gethostname().split(".")[0][:5]
+              in os.path.basename(text_path),
+              "and the file names carry the host and the process id, so two "
+              "workstations writing to one share cannot collide")
+
+        real_write_html = write_html
+
+        def refuse(doc, path):
+            raise IOError(13, "Access is denied")
+
+        globals()["write_html"] = refuse
+        try:
+            written, lost = write_report(document, temp_dir)
+        finally:
+            globals()["write_html"] = real_write_html
+        check(len(written) == 2 and [p for p, _w in lost]
+              == [os.path.join(temp_dir, os.path.basename(written[0])[:-4]
+                               + ".html")]
+              and lost[0][1] == "Access is denied",
+              "a page that cannot be written leaves the text and JSON reports "
+              "written, and the failure names its path and the reason  "
+              "<-- pinned defect")
+
+        odd = dict(document, user="ed\udc80itor")
+        written, lost = write_report(odd, temp_dir)
+        check(len(written) == 3 and lost == [],
+              "a name that holds an unpaired surrogate is written, not a "
+              "UnicodeEncodeError that no one catches  <-- pinned defect")
+        handle = open(written[0], "rb")
+        try:
+            check(b"ed\\udc80itor" in handle.read(),
+                  "and it reads as an escape in the file")
+        finally:
+            handle.close()
+        page = os.path.join(temp_dir, "odd.html")
+        write_html(odd, page)
+        handle = open(page, "rb")
+        try:
+            check(b"ed\\udc80itor" in handle.read(),
+                  "in the web page too")
+        finally:
+            handle.close()
+        walled = os.path.join(temp_dir, os.path.basename(text_path))
+        written, lost = write_report(document, walled)
+        check(written == [] and len(lost) == 1 and lost[0][0] == walled,
+              "a folder that cannot be created is one failure, naming it")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -20336,6 +21923,114 @@ def _self_test_body():
     finally:
         shutil.rmtree(blocked, ignore_errors=True)
 
+    # A report that cannot be written must not cost the others.
+    partial = tempfile.mkdtemp(prefix="prostall-partial-")
+    try:
+        wall = os.path.join(partial, "wall")
+        handle = io.open(wall, "w", encoding="utf-8")
+        handle.write("not a directory")
+        handle.close()
+        both = os.path.join(partial, "both")
+        code, out, err = with_env(fake_healthy, [
+            "--html", os.path.join(wall, "page.html"), "--report", both,
+            "--no-open"])
+        check(code == 64 and len(os.listdir(both)) == 3
+              and out.count("report : ") == 3
+              and "could not write the HTML report" in err,
+              "an --html that cannot be written no longer stops --report: all "
+              "three reports are written and named, the failure is named, "
+              "and the exit code is 64  <-- pinned defect")
+        page = os.path.join(partial, "page.html")
+        code, out, err = with_env(fake_healthy, [
+            "--html", page, "--report", os.path.join(wall, "out"),
+            "--no-open"])
+        check(code == 64 and os.path.isfile(page) and "web page : " in out
+              and "could not write the report" in err,
+              "and a --report that cannot be written no longer hides the "
+              "page that was written  <-- pinned defect")
+        FakeEnv.opened[:] = []
+        code, out, err = with_env(fake_healthy, [
+            "--html", os.path.join(wall, "page.html"),
+            "--report", os.path.join(wall, "out")])
+        check(code == 64 and FakeEnv.opened == [] and "report : " not in out
+              and "Opened the web page" not in out,
+              "when nothing could be written there is no page to open, and "
+              "none is opened  <-- pinned defect")
+        real_write_html = write_html
+
+        def refuse(doc, path):
+            raise IOError(28, "No space left on device")
+
+        globals()["write_html"] = refuse
+        try:
+            code, out, err = with_env(fake_healthy, [
+                "--report", os.path.join(partial, "full"), "--no-open"])
+        finally:
+            globals()["write_html"] = real_write_html
+        check(code == 64 and out.count("report : ") == 2
+              and ".html: No space left" in err,
+              "when one of the three files fails, the two that were written "
+              "are named on the console and the failed one with its reason  "
+              "<-- pinned defect")
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+
+    # An error nobody foresaw is exit 70, never the performance-findings 1.
+    real_run = run
+
+    def explode(env, opts):
+        raise RuntimeError("boom")
+
+    globals()["run"] = explode
+    try:
+        code, out, err = run_main([])
+        check(code == 70 and "stopped unexpectedly" in err and "boom" in err
+              and ISSUES_URL in err and "Traceback" not in err,
+              "a run that raises exits 70 with one line saying so and where "
+              "to report it, not a traceback and exit 1  <-- pinned defect")
+        check("--verbose" in err and out == "",
+              "the line says how to get the trace, and prints nothing as a "
+              "result")
+        code, out, err = run_main(["--verbose"])
+        check(code == 70 and "Traceback" in err and "RuntimeError" in err,
+              "--verbose adds the traceback")
+        code, out, err = run_main(["--apply"])
+        check(code == 70 and "a fix may already have been made" in err,
+              "with --apply the message warns that a change may have been "
+              "made before the stop")
+        check(run_main(["--bogus"])[0] == 64,
+              "a usage error is still 64: only an Exception becomes 70")
+    finally:
+        globals()["run"] = real_run
+    kept_self_test = globals()["self_test"]
+    globals()["self_test"] = explode
+    try:
+        check(run_main(["--self-test"])[0] == 70,
+              "a self-test that dies midway is 70 as well, not exit 1, "
+              "which says some assertions failed")
+    finally:
+        globals()["self_test"] = kept_self_test
+
+    # The Python floor.
+    check(python_problem((3, 9, 0)) is None and python_problem() is None
+          and python_problem((3, 13, 1)) is None,
+          "Python 3.9 and later is accepted")
+    for old in ((3, 8, 18), (3, 6), (2, 7, 18)):
+        check("3.9 or later" in python_problem(old)
+              and "%d.%d" % old[:2] in python_problem(old),
+              "Python %d.%d is refused with the floor and the version named  "
+              "<-- pinned defect" % old[:2])
+    real_version = sys.version_info
+    sys.version_info = (3, 8, 18, "final", 0)
+    try:
+        code, out, err = run_main([])
+    finally:
+        sys.version_info = real_version
+    check(code == 64 and "needs Python 3.9 or later" in err
+          and "ArcGIS Pro's own Python" in err,
+          "main refuses an old Python with exit 64 and a pointer to Pro's "
+          "own, before it parses anything  <-- pinned defect")
+
     # ------------------------------------------------- the real reads, for real
     print("-" * 70)
     print("the reading layer, against a real temporary tree and a real socket")
@@ -20396,6 +22091,22 @@ def _self_test_body():
               "and the sizes are the real ones")
         check([e.isdir for e in full if e.name == "sub"] == [True],
               "a directory is reported as one")
+        real_isdir = os.path.isdir
+        isdir_calls = []
+
+        def counting_isdir(path):
+            isdir_calls.append(path)
+            return real_isdir(path)
+
+        os.path.isdir = counting_isdir
+        try:
+            counted, _, _ = live.scan(root, depth=3)
+        finally:
+            os.path.isdir = real_isdir
+        check(len(counted) >= 4 and len(isdir_calls) == 1,
+              "a scan asks isdir once, for the root, and not again for every "
+              "entry: the second stat per entry was a second round trip on a "
+              "redirected folder  <-- pinned defect")
         bounded, _, bounded_cut = live.scan(root, depth=3, limit=2)
         check(len(bounded) == 2, "the limit stops the walk where it says it will")
         _, _, edge_cut = live.scan(root, depth=3, limit=len(full))
@@ -20488,13 +22199,14 @@ def _self_test_body():
     server.listen(1)
     port = server.getsockname()[1]
     try:
-        opened, elapsed, error = live.tcp("127.0.0.1", port, 2000)
+        opened, elapsed, error, looked = live.tcp("127.0.0.1", port, 2000)
         check(opened is True, "a listening port is reported open")
         check(error is None, "with no error")
         check(elapsed >= 0, "and an elapsed time in milliseconds")
+        check(looked >= 0, "and the name lookup time, kept apart from it")
     finally:
         server.close()
-    shut, shut_ms, shut_error = live.tcp("127.0.0.1", port, 1000)
+    shut, shut_ms, shut_error, _shut_looked = live.tcp("127.0.0.1", port, 1000)
     check(shut is False, "a port with nothing behind it is reported closed")
     check(bool(shut_error), "and the reason is carried back, not swallowed")
     check(shut_ms <= 1100,
@@ -20502,6 +22214,164 @@ def _self_test_body():
           "Linux refuses a dead loopback port at once, Windows retransmits and "
           "times out, and the connect this replaced blocked for tens of "
           "seconds against a dead host  <-- pinned defect")
+
+    def proxy_and_trust_reads():
+        """Env.http_get and Env.peer_cert, for real. A function, so its names stay local."""
+        # PF-35 and PF-40 reads, against a loopback web server and a loopback TLS
+        # peer. Nothing leaves this machine.
+        import ssl
+        import threading
+        from http import server as http_server
+
+        class Pages(http_server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/pac":
+                    self.send_response(200)
+                    body = b"function FindProxyForURL(u, h) { return 'DIRECT'; }"
+                elif self.path == "/big":
+                    self.send_response(200)
+                    body = b"x" * 5000
+                elif self.path in ("/hop", "/file", "/ftp"):
+                    self.send_response(302)
+                    self.send_header("Location", {
+                        "/hop": "/pac", "/file": "file:///C:/Windows/win.ini",
+                        "/ftp": "ftp://127.0.0.1:1/x"}[self.path])
+                    body = b""
+                else:
+                    self.send_response(404)
+                    body = b""
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        web_server = http_server.HTTPServer(("127.0.0.1", 0), Pages)
+        web_port = web_server.server_address[1]
+        web_thread = threading.Thread(target=web_server.serve_forever)
+        web_thread.daemon = True
+        web_thread.start()
+        base = "http://127.0.0.1:%d" % web_port
+        real_proxy = os.environ.get("HTTP_PROXY")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
+        try:
+            fetched = live.http_get(base + "/pac", 2000)
+            capped_get = live.http_get(base + "/big", 2000, max_bytes=100)
+            hopped = live.http_get(base + "/hop", 2000)
+            to_file = live.http_get(base + "/file", 2000)
+            to_ftp = live.http_get(base + "/ftp", 2000)
+            missing = live.http_get(base + "/nope", 2000)
+        finally:
+            web_server.shutdown()
+            web_server.server_close()
+            os.environ.pop("HTTP_PROXY", None)
+            os.environ.update({"HTTP_PROXY": real_proxy} if real_proxy
+                              else {})
+        check(fetched[0] and b"FindProxyForURL" in fetched[0]
+              and fetched[2] is None and fetched[1] >= 0,
+              "http_get fetches a page, and ignores a proxy set in the "
+              "environment: a PAC script is fetched from its own host  "
+              "<-- pinned defect")
+        check(len(capped_get[0] or b"") == 100,
+              "and reads no more than max_bytes")
+        check(hopped[0] and b"FindProxyForURL" in hopped[0],
+              "a redirect to another web address is followed")
+        check(to_file[0] is None and to_ftp[0] is None
+              and "non-web" in to_ftp[2],
+              "a redirect to a file: or an ftp: address is refused, though urllib "
+              "alone would follow the ftp one  <-- pinned defect")
+        check(missing[0] is None and "404" in missing[2],
+              "an HTTP error is a reason, not a body")
+        for bad in ("file:///C:/Windows/win.ini", "ftp://example.org/x", "",
+                    None):
+            check(live.http_get(bad, 1000)[0] is None
+                  and "only http and https" in live.http_get(bad, 1000)[2],
+                  "an address that is not http or https is refused: %r" % (bad,))
+        stalled = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stalled.bind(("127.0.0.1", 0))
+        stalled.listen(1)
+        try:
+            silent = live.http_get("http://127.0.0.1:%d/" % stalled.getsockname()[1],
+                                   300)
+        finally:
+            stalled.close()
+        check(silent[0] is None and silent[2] and silent[1] < 5000,
+              "a server that never answers is a reason inside the timeout")
+        check(live.http_get("http://127.0.0.1:1/\x00", 500)[0] is None,
+              "an address urllib rejects is a reason, not a traceback")
+
+        class Hangup(threading.Thread):
+            def __init__(self, listener):
+                threading.Thread.__init__(self)
+                self.daemon = True
+                self.listener = listener
+
+            def run(self):
+                conn, _addr = self.listener.accept()
+                conn.close()
+
+        hangup = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hangup.bind(("127.0.0.1", 0))
+        hangup.listen(1)
+        Hangup(hangup).start()
+        try:
+            no_tls = live.peer_cert("127.0.0.1", hangup.getsockname()[1], 2000)
+        finally:
+            hangup.close()
+        check(no_tls[0] is None and no_tls[1],
+              "a peer that does not speak TLS is a reason, not a certificate")
+        check(live.peer_cert("127.0.0.1", 1, 500)[0] is None
+              and live.peer_cert("a" * 70 + ".example", 443, 500)[0] is None,
+              "a refused connect and a name that cannot be looked up are reasons")
+
+        class StandInTLS(object):
+            def __init__(self, cert):
+                self.cert = cert
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def getpeercert(self):
+                return self.cert
+
+        class StandInContext(object):
+            cert = None
+
+            def wrap_socket(self, raw, server_hostname=None):
+                StandInContext.hostname = server_hostname
+                return StandInTLS(StandInContext.cert)
+
+        class StandInRaw(object):
+            closed = False
+
+            def close(self):
+                StandInRaw.closed = True
+
+        real_context, real_connect = ssl.create_default_context, \
+            socket.create_connection
+        ssl.create_default_context = lambda: StandInContext()
+        socket.create_connection = lambda address, timeout=None: StandInRaw()
+        try:
+            StandInContext.cert = {"OCSP": ("http://ocsp.example",)}
+            good = live.peer_cert("gis.example.org", 443, 1000)
+            StandInContext.cert = {}
+            blank = live.peer_cert("gis.example.org", 443, 1000)
+        finally:
+            ssl.create_default_context = real_context
+            socket.create_connection = real_connect
+        check(good == ({"OCSP": ("http://ocsp.example",)}, None)
+              and StandInContext.hostname == "gis.example.org"
+              and StandInRaw.closed,
+              "a verified certificate is returned, the server name is sent for "
+              "verification, and the socket is closed")
+        check(blank[0] is None and "no certificate" in blank[1],
+              "an empty certificate is a reason")
+
+    proxy_and_trust_reads()
 
     check(live.reg(PRO_REG_KEY, "Version") is None
           or isinstance(live.reg(PRO_REG_KEY, "Version"), str),
@@ -21027,6 +22897,184 @@ def _self_test_body():
           "an IPv6 literal is probed where this host has an IPv6 loopback, "
           "and the check is vacuous where it has none")
 
+    # Each address gets its own deadline, and a socket that cannot be made is
+    # one address failing.
+    real_socket = socket.socket
+    made = []
+
+    class SlowSocket(object):
+        """Every address blackholed: connect waits out its own timeout."""
+
+        def __init__(self, family, kind, proto):
+            self.wait = None
+            made.append(self)
+
+        def settimeout(self, seconds):
+            self.wait = seconds
+
+        def connect(self, address):
+            time.sleep(self.wait)
+            raise socket.timeout("timed out")
+
+        def close(self):
+            self.wait = -1
+
+    def listed(count):
+        return lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.%d" % n, 1))
+            for n in range(count)]
+
+    socket.socket = SlowSocket
+    socket.getaddrinfo = listed(2)
+    try:
+        blackholed = live.tcp("blackhole.example", 1433, 300)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+    check(blackholed[0] is False and len(made) == 2
+          and [m.wait for m in made] == [-1, -1],
+          "a name whose every address is blackholed is closed, not open, and "
+          "every socket it made was closed")
+    del made[:]
+    waits = []
+
+    class RecordingSocket(SlowSocket):
+        def settimeout(self, seconds):
+            waits.append(seconds)
+            self.wait = 0.2 if len(waits) == 1 else 0
+
+    socket.socket = RecordingSocket
+    socket.getaddrinfo = listed(2)
+    try:
+        live.tcp("blackhole.example", 1433, 300)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+    check(len(waits) == 2 and waits[0] == 0.3 and waits[1] == 0.3,
+          "the second address gets the whole timeout even when the first "
+          "used most of it: a blackholed IPv6 address took the deadline the "
+          "IPv4 address needed  <-- pinned defect")
+    del made[:]
+    socket.socket = SlowSocket
+    socket.getaddrinfo = listed(TCP_MAX_ADDRESSES + 3)
+    try:
+        live.tcp("round.robin.example", 1433, 1)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+    check(len(made) == TCP_MAX_ADDRESSES,
+          "a name with more addresses than TCP_MAX_ADDRESSES is tried on the "
+          "first few only")
+
+    def refusing_family(family, kind, proto):
+        if family == socket.AF_INET6:
+            raise OSError("an address family not supported")
+        return real_socket(family, kind, proto)
+
+    mixed_listener = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+    mixed_listener.bind(("127.0.0.1", 0))
+    mixed_listener.listen(1)
+    mixed_port = mixed_listener.getsockname()[1]
+    socket.getaddrinfo = lambda *a, **k: [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", mixed_port)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "",
+         ("127.0.0.1", mixed_port))]
+    socket.socket = refusing_family
+    try:
+        unsupported = live.tcp("v6refused.example", mixed_port, 2000)
+    finally:
+        socket.socket = real_socket
+        socket.getaddrinfo = real_getaddrinfo
+        mixed_listener.close()
+    check(unsupported[0] is True,
+          "an address family the stack refuses is one address failing: the "
+          "IPv4 address is still tried and the check is not Skipped  "
+          "<-- pinned defect")
+    apart_listener = real_socket(socket.AF_INET, socket.SOCK_STREAM)
+    apart_listener.bind(("127.0.0.1", 0))
+    apart_listener.listen(1)
+    apart_port = apart_listener.getsockname()[1]
+    socket.getaddrinfo = lambda host, port, *a, **k: time.sleep(0.5) or [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+    try:
+        apart = live.tcp("slowname.example", apart_port, 2000)
+        apart_shut = live.tcp("slowname.example", 0, 2000)
+    finally:
+        socket.getaddrinfo = real_getaddrinfo
+        apart_listener.close()
+    check(apart[0] is True and apart[3] >= 450 and apart[1] < apart[3]
+          and apart_shut[0] is False and apart_shut[3] >= 450
+          and apart_shut[1] < apart_shut[3],
+          "the name lookup time is returned apart from the connect time, "
+          "open or closed: a 500 ms lookup is not in a connect that took a "
+          "few ms  <-- pinned defect")
+
+    # A read on a dead share is cut off at its deadline.
+    check(run_bounded(lambda: 7, 1000) == (True, 7),
+          "a read that returns in time answers with its value")
+    started = time.time()
+    check(run_bounded(lambda: time.sleep(5), 100) == (False, None)
+          and time.time() - started < 2,
+          "and one that does not is abandoned at the deadline, not waited "
+          "for  <-- pinned defect")
+    raises(lambda: run_bounded(lambda: 1 // 0, 1000),
+           "an error inside the read is raised to the caller",
+           kind=ZeroDivisionError)
+    quick = Env()
+    quick.share_timeout_ms = 200
+    share_dir = tempfile.mkdtemp()
+    try:
+        io.open(os.path.join(share_dir, "f.txt"), "w").close()
+        real_scandir = os.scandir
+
+        os.scandir = lambda path: time.sleep(5)
+        started = time.time()
+        try:
+            hung_listing = quick.time_listdir(share_dir)
+        finally:
+            os.scandir = real_scandir
+        check(hung_listing[0] is None and isinstance(hung_listing[2], Stalled)
+              and "did not answer within 200 ms" in hung_listing[2]
+              and time.time() - started < 2,
+              "a share listing that hangs comes back at the deadline as a "
+              "Stalled reason  <-- pinned defect")
+        fine = quick.time_listdir(share_dir)
+        gone = quick.time_listdir(os.path.join(share_dir, "nope"))
+        check(fine[0] is not None and fine[1] == 1 and fine[2] is None
+              and gone[0] is None and not isinstance(gone[2], Stalled)
+              and gone[2],
+              "a listing that works is timed, and one that fails fast keeps "
+              "its own error and is not called a stalled share")
+        check(quick.share_isdir(share_dir) is True
+              and quick.share_isdir(os.path.join(share_dir, "nope")) is False,
+              "the bound directory check answers True and False for what is "
+              "there")
+        quick.isdir = lambda path: time.sleep(5)
+        check(quick.share_isdir(share_dir) is None,
+              "and None, which is not False, when the share does not answer  "
+              "<-- pinned defect")
+        del quick.isdir
+        import zipfile
+        real_zipfile = zipfile.ZipFile
+
+        zipfile.ZipFile = lambda path: time.sleep(5)
+        started = time.time()
+        try:
+            hung_read = quick.read_zip_json(os.path.join(share_dir, "p.aprx"))
+        finally:
+            zipfile.ZipFile = real_zipfile
+        check(hung_read[0] == [] and isinstance(hung_read[2], Stalled)
+              and time.time() - started < 2,
+              "an .aprx read that hangs comes back at the deadline with a "
+              "Stalled reason  <-- pinned defect")
+        check(quick.read_zip_json(os.path.join(share_dir, "f.txt"))[2]
+              and not isinstance(
+                  quick.read_zip_json(os.path.join(share_dir, "f.txt"))[2],
+                  Stalled),
+              "while one that fails fast keeps its own error")
+    finally:
+        shutil.rmtree(share_dir, ignore_errors=True)
+
     # DL-12: a process list nobody could read is not a closed Pro.
     winenv = Env()
     winenv.windows = True
@@ -21229,6 +23277,85 @@ def _self_test_body():
           == (None, None)
           and with_dll(None, raw._power_capabilities) == (None, None),
           "capabilities that cannot be read are (None, None)")
+    # Every child process has a deadline, and a child that misses it is unread.
+    seen_timeouts = []
+
+    def tasklist_hangs(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired("tasklist", kwargs.get("timeout"))
+
+    winenv.session_id = lambda: 1
+    try:
+        subprocess.check_output = tasklist_hangs
+        hung_list = winenv.processes("ArcGISPro.exe")
+        hung_plan = Env._powercfg_scheme(winenv)
+        hung_power = winenv.process_power("ArcGISPro.exe")
+    finally:
+        subprocess.check_output = real_check_output
+        del winenv.session_id
+    check(seen_timeouts == [SUBPROCESS_TIMEOUT_S] * 3,
+          "tasklist, powercfg and the PF-45 tasklist are all given a timeout: "
+          "none had one, so a sick machine held the run  <-- pinned defect")
+    check(hung_list is None and hung_plan == (None, None)
+          and hung_power is None,
+          "and a child that outlasts it is unread (None), never an empty "
+          "answer that DL-12 would read as a closed Pro")
+    check(SUBPROCESS_TIMEOUT_S == 30
+          and Env._run.__defaults__ == (SUBPROCESS_TIMEOUT_S, None),
+          "the default deadline of a PowerShell or wevtutil child is 30 "
+          "seconds, not 120  <-- pinned defect")
+
+    class HungChild(Env):
+        windows = True
+
+        def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S, env=None):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+    hung_child = HungChild()
+    check(hung_child.nic_power() == (None, "did not finish within 30 seconds")
+          and hung_child.events("System", "*", 5)
+          == (None, "did not finish within 30 seconds"),
+          "a PowerShell or event-log read that times out says how long it "
+          "waited, instead of printing a TimeoutExpired repr")
+    check(decide_nic(None, "did not finish within 30 seconds")["measured"]
+          is False,
+          "and the check built on it is unmeasured")
+
+    # Constrained Language Mode refuses to set a property on a .NET type.
+    pre = Env.ps_preamble
+    check("LanguageMode -eq 'FullLanguage'" in pre
+          and pre.index("LanguageMode") < pre.index("OutputEncoding")
+          and pre.startswith("$ErrorActionPreference = 'Stop';"),
+          "the encoding line is guarded by a language-mode test, so it is "
+          "not run where it is refused  <-- pinned defect")
+    def child_says(script, shell=None):
+        """(exit code, stdout) of a real PowerShell, or (None, "") if none."""
+        try:
+            code, out, _ = winenv._run(
+                [shell or shutil.which("powershell") or "powershell-is-absent",
+                 "-NoProfile", "-NonInteractive", "-Command", script],
+                timeout=60)
+        except Exception:
+            return None, ""
+        return code, out.strip()
+
+    check(child_says("'x'", "prostall-no-such-shell") == (None, ""),
+          "a PowerShell that cannot start answers (None, nothing), not a "
+          "traceback")
+    ready = sys.platform == "win32" and child_says("'x'") == (0, "x")
+    clm = (child_says("$ExecutionContext.SessionState.LanguageMode = "
+                      "'ConstrainedLanguage'; " + pre + "'read'")
+           if ready else (0, "read"))
+    full = (child_says(pre + "[Console]::OutputEncoding.CodePage")
+            if ready else (0, "65001"))
+    check(clm == (0, "read"),
+          "under a real Constrained Language Mode session the preamble no "
+          "longer fails every read  <-- pinned defect (vacuous where "
+          "PowerShell is absent or will not start)")
+    check(full == (0, "65001"),
+          "and in Full Language it still sets UTF-8 output (vacuous where "
+          "PowerShell is absent)")
+
     unknown = decide_pro_running(None)
     check(unknown["status"] == "Info" and unknown["measured"] is False
           and unknown["dataloss"] is True
@@ -21352,6 +23479,151 @@ def _self_test_body():
           and "not measured" in _join(nothing_listed["observed"]),
           "a share nobody could list names the reason and says it was not "
           "measured")
+
+    # PF-03, PF-22 and PF-33: a share that never answers is measured once and
+    # then left alone.
+    dead_note = Stalled("did not answer within 5000 ms")
+    stalled_share = decide_share_latency([(r"\\files\g0", None, 0, dead_note)])
+    check(stalled_share["status"] == "Fail"
+          and "did not answer within 5000 ms" in stalled_share["result"]
+          and "no answer" in _join(stalled_share["observed"])
+          and make_check(**stalled_share)["status"] == "Fail",
+          "a share that never answered is a measured Fail, not an Info: Pro "
+          "waits on it too  <-- pinned defect")
+    check(decide_share_latency([(r"\\files\g0", None, 0, dead_note),
+                                ("b", 20, 5, None)])["status"] == "Fail",
+          "and a fast folder beside it does not hide it")
+    check(share_root(r"\\Files\G0\a\p.aprx") == r"\\files\g0"
+          and share_root(r"Z:\p\x.aprx") == "z:" and share_root("") == ""
+          and share_root(None) == "" and share_root(r"p\x.aprx") == "",
+          "the root of a UNC path is its server and share, of a mapped drive "
+          "its letter, and of anything else nothing")
+
+    twins = [(r"\\files\g0\a\p.aprx", "t", "NETWORK"),
+             (r"\\files\g0\b\p.aprx", "t", "NETWORK")]
+    dead_env = FakeEnv(listing={r"\\files\g0\a": (None, 0, dead_note)})
+    dead_facts = {"recent": twins}
+    dead_record = probe_share_latency(dead_env, dead_facts)
+    check(dead_env.listed == [r"\\files\g0\a"]
+          and "not tried" in _join(dead_record["observed"])
+          and dead_record["status"] == "Fail",
+          "a second folder on a share that did not answer is not opened: one "
+          "dead share was waited on once per folder  <-- pinned defect")
+    check(dead_facts.get("unreachable") == [r"\\files\g0"],
+          "and the dead share is recorded in the facts for the checks that "
+          "run after it  <-- pinned defect")
+    split_env = FakeEnv(listing={r"\\files\g0\a": (None, 0, dead_note),
+                                 r"\\files\g1\x": (30, 2, None)})
+    split_facts = {"recent": [twins[0],
+                              (r"\\files\g1\x\p.aprx", "t", "NETWORK")]}
+    probe_share_latency(split_env, split_facts)
+    check(split_env.listed == [r"\\files\g0\a", r"\\files\g1\x"]
+          and split_facts.get("unreachable") == [r"\\files\g0"],
+          "a different share is still timed, and only the dead one is "
+          "recorded")
+    plain_facts = {"recent": twins}
+    probe_share_latency(FakeEnv(), plain_facts)
+    check(plain_facts.get("unreachable") == [],
+          "a share that answered with an error is not recorded as dead: only "
+          "a wait that ran out is")
+
+    skip_env = fake_healthy()
+    local_project = (r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx",
+                     "t", "LOCAL")
+    skip_record = probe_aprx(skip_env, {
+        "pro_running": False, "unreachable": [r"\\files\g0"],
+        "recent": [twins[0], local_project]})
+    check(skip_env.zip_reads == [local_project[0]]
+          and "not opened" in _join(skip_record["observed"])
+          and skip_record["status"] == "Info",
+          "PF-22 does not open a project on a share PF-03 found dead, still "
+          "reads the others, and says what it skipped  <-- pinned defect")
+    open_env = fake_healthy()
+    probe_aprx(open_env, {"pro_running": False, "recent": [twins[0]]})
+    check(open_env.zip_reads == [twins[0][0]],
+          "and without the fact it opens the project as before")
+
+    addin_env = fake_healthy()
+    addin_env._reg[_norm(ADDIN_FOLDER_KEYS[0][1])] = {
+        r"\\files\g0\addins": "", r"\\files\g1\addins": "",
+        r"C:\Addins": ""}
+    addin_env._tree[_norm(r"\\files\g1\addins")] = (r"\\files\g1\addins", [])
+    addin_env._tree[_norm(r"C:\Addins")] = (r"C:\Addins", [])
+    addin_record = probe_addins(addin_env, {"unreachable": [r"\\files\g0"]})
+    check(r"\\files\g0\addins" not in "".join(addin_env.share_dir_reads)
+          and addin_env.share_dir_reads == [r"\\files\g1\addins"],
+          "PF-33 does not open an add-in folder on a dead share, opens a "
+          "live share through the deadline-bound call only, and opens a "
+          "local folder as before  <-- pinned defect")
+    check(addin_record["status"] == "Warn"
+          and "did not answer" in _join(addin_record["observed"])
+          and r"\\files\g0\addins" in addin_record["result"],
+          "and reports the skipped folder as unreachable, with the reason")
+    hung_env = fake_healthy()
+    hung_env._reg[_norm(ADDIN_FOLDER_KEYS[0][1])] = {r"\\files\g2\addins": ""}
+    hung_env._stalled = set([r"\\files\g2"])
+    hung_record = probe_addins(hung_env, {})
+    check(hung_record["status"] == "Warn"
+          and "<not reachable" in _join(hung_record["observed"]),
+          "an add-in folder whose own check ran out is unreachable, not "
+          "present  <-- pinned defect")
+    check(decide_addins([("user", r"\\s\a", "NETWORK", None)], "c",
+                        0)["status"] == "Warn"
+          and decide_addins([("user", r"\\s\a", "NETWORK", True)], "c",
+                            0)["status"] == "Warn"
+          and decide_addins([("user", "C:\\a", "LOCAL", True)], "c",
+                            0)["status"] == "Pass",
+          "a folder that was not opened counts as unreachable and a local one "
+          "that opens still passes")
+
+    # PF-32 and DL-10: the connect is judged without the name lookup.
+    slow_dns = FakeEnv(tcp_map={"db": (True, 20, None, 300)},
+                       dns={"db": (["10.0.0.5"], 0, None)})
+    slow_facts = {}
+    slow_connect = probe_sde_reach(slow_dns, slow_facts,
+                                   opts_with(sde_server="db"))
+    check(slow_connect["status"] == "Pass"
+          and "name lookup took 300 ms and is not counted"
+          in _join(slow_connect["observed"]),
+          "a 20 ms connect after a 300 ms name lookup is a Pass for DL-10: "
+          "the lookup is not a slow database  <-- pinned defect")
+    slow_lookup = probe_dns(slow_dns, slow_facts, opts_with(sde_server="db"))
+    check(slow_lookup["status"] == "Warn"
+          and "300 ms" in slow_lookup["result"],
+          "and PF-32 Warns on the first lookup, not on the cached 0 ms "
+          "second one  <-- pinned defect")
+    check(probe_dns(slow_dns, {}, opts_with(sde_server="db"))["status"]
+          == "Pass",
+          "without the first lookup PF-32 times its own, as before")
+    check(decide_tcp("T-1", "Network", "t", "h", 1433,
+                     (True, 249, None, 5000), 250, "i", "f")["status"] == "Pass"
+          and decide_tcp("T-1", "Network", "t", "h", 1433,
+                         (True, 251, None, 1), 250, "i", "f")["status"]
+          == "Warn"
+          and decide_tcp("T-1", "Network", "t", "h", 1433,
+                         (False, 900, "refused", 1), 250, "i",
+                         "f")["status"] == "Fail",
+          "the verdict follows the connect time alone, whatever the lookup "
+          "took")
+    lost_name = FakeEnv(tcp_map={"gisdb": (None, 1200, "the name did not "
+                                                       "resolve: x", 1200)})
+    lost_facts = {}
+    check(probe_sde_reach(lost_name, lost_facts,
+                          opts_with(sde_server="gisdb"))["status"] == "Info"
+          and "1200 ms" in _join(probe_dns(
+              lost_name, lost_facts, opts_with(sde_server="gisdb"))
+              ["observed"]),
+          "a name that did not resolve keeps DL-10 Info, and PF-32 reports "
+          "how long that first lookup took")
+    both = run(FakeEnv(tcp_map={"db": (True, 20, None, 300)},
+                       dns={"db": (["10.0.0.5"], 0, None)}),
+               opts_with(sde_server="db"))
+    check(by_id(both["checks"], "DL-10")["status"] == "Pass"
+          and by_id(both["checks"], "PF-32")["status"] == "Warn"
+          and "DL-10" not in both["act_first"],
+          "in a whole run a 300 ms lookup and a 20 ms connect give DL-10 Pass "
+          "and PF-32 Warn, so the delay goes to the network team, not to the "
+          "database team  <-- pinned defect")
 
     # PF-22: the cap is stated, and unreadable text names its cause.
     many = fake_healthy()
@@ -21554,6 +23826,496 @@ def _self_test_body():
           "<-- pinned defect")
     check("900 ms" in by_id(mapped_run["checks"], "PF-03")["observed"],
           "and PF-03 times its listing")
+
+    # ---------------------------------------------- PF-37, PF-42 and PF-57
+    def share_connectivity_tests():
+        print("-" * 70)
+        print("share connectivity: dead drives, the 24H2 slowdown, the link type")
+        check(all([cid in CHECKS_ENABLED and cid in check_ids()
+                   for cid in ("PF-37", "PF-42", "PF-57")]),
+              "the three share-connectivity checks are registered and listed in "
+              "CHECKS_ENABLED")
+
+        # PF-37: decisions.
+        drives = lambda code, letter="Z": [(letter, r"\\srv\gis", code, 1)]
+        mapped_check = lambda rows, elevated=False, paths=(), error=None: \
+            make_check(**decide_mapped_drives(rows, elevated, list(paths), error))
+        check(mapped_check([])["status"] == "Pass",
+              "no remembered drive passes")
+        dead = mapped_check(drives(1201), paths=[r"Z:\proj\a.aprx"])
+        check(dead["status"] == "Warn" and "Z:" in dead["result"]
+              and "community" in dead["impact"],
+              "a remembered drive that is not connected, with a project on it, "
+              "warns, and says the slow open is community-reported  "
+              "<-- pinned defect")
+        check(mapped_check(drives(1201), paths=["z:/proj/a.aprx"])["status"]
+              == "Warn" and mapped_check(drives(1201), paths=["Z:"])["status"]
+              == "Warn",
+              "the project path is matched without regard to case or slash "
+              "direction")
+        check(mapped_check(drives(1201), paths=[r"Zebra\a.aprx",
+                                                r"Z:data\a.aprx"])["status"]
+              == "Info",
+              "a path that only begins with the letter does not use the drive  "
+              "<-- pinned defect")
+        unused = mapped_check(drives(1201), paths=[r"C:\a.aprx"])
+        check(unused["status"] == "Info" and "not measured here" in unused["result"],
+              "a dead drive no Pro path uses is Info and says the effect is not "
+              "measured here")
+        check(mapped_check(drives(0))["status"] == "Pass"
+              and mapped_check(drives(0), paths=[r"Z:\a.aprx"])["status"]
+              == "Pass",
+              "a connected drive passes")
+        check(mapped_check(drives(2250))["status"] == "Info"
+              and "logon session" in mapped_check(drives(2250))["observed"],
+              "code 2250 is Info, a stale mapping or another logon session")
+        elevated_dead = mapped_check(drives(1201), elevated=True,
+                                     paths=[r"Z:\a.aprx"])
+        check(elevated_dead["status"] == "Info"
+              and "different logon session" in elevated_dead["result"],
+              "an elevated run never warns about a dead drive: the drive may be "
+              "mapped in another logon session  <-- pinned defect")
+        other_session = mapped_check(drives(2250), paths=[r"Z:\a.aprx"])
+        check(other_session["status"] == "Info"
+              and "Pro uses drive Z:" in other_session["result"]
+              and "no recent project" not in other_session["result"],
+              "a 2250 drive that a Pro path uses is Info and does not say "
+              "that nothing uses it  <-- pinned defect")
+        unused_2250 = mapped_check(drives(2250), paths=[r"C:\a.aprx"])
+        check(unused_2250["status"] == "Info"
+              and "no recent project or connection file uses it"
+              in unused_2250["result"],
+              "a 2250 drive no Pro path uses says that no project or "
+              "connection file uses it")
+        check(mapped_check(drives(2250), elevated=True,
+                           paths=[r"Z:\a.aprx"])["status"] == "Info"
+              and mapped_check(drives(0) + drives(2250, "Y"),
+                               paths=[r"Y:\a.aprx"])["status"] == "Info",
+              "a 2250 drive never warns, elevated or not")
+        admin_none = mapped_check([], elevated=True)
+        check(admin_none["status"] == "Info" and admin_none["measured"] is False,
+              "an elevated run that finds no drive is Info and unmeasured")
+        no_net = mapped_check(drives(1222))
+        check(no_net["status"] == "Info" and no_net["measured"] is False
+              and "network unavailable" in no_net["observed"]
+              and mapped_check(drives(1203))["status"] == "Info",
+              "1222 and 1203 mean the network is down, not that the drive is "
+              "broken, and decide nothing")
+        unknown = mapped_check(drives(1200))
+        check(unknown["status"] == "Info" and "code 1200" in unknown["observed"],
+              "any other answer is unknown, with its number")
+        check(mapped_check(drives(0) + drives(1201, "Y"),
+                           paths=[r"Y:\a.aprx"])["status"] == "Warn",
+              "one dead drive in use warns even beside a connected one")
+        api_down = mapped_check([], error="no mpr")
+        check(api_down["status"] == "Info" and api_down["measured"] is False,
+              "an API that cannot be called is unmeasured")
+        check(uses_drive_letter(r"Z:\a", "z") and not uses_drive_letter(None, "Z"),
+              "the letter test ignores case and tolerates no path")
+
+        # PF-37: the probe, with remembered drives in the registry.
+        net_key = r"HKCU\Network"
+        net_env = FakeEnv(
+            subkeys={r"HKCU\Software": ["Microsoft"],
+                     net_key: ["Z", "z", "ZZ", "1", "Y"]},
+            reg={net_key + r"\Z": {"RemotePath": r"\\srv\gis"}},
+            wnet={"Z": (1201, None), "Y": (0, r"\\srv\y")})
+        check(probe_mapped_drives(net_env, {"recent": [(r"Z:\a.aprx", "", "NETWORK")]})
+              ["status"] == "Warn",
+              "the probe reads the drive letters from HKCU\\Network and asks "
+              "Windows about each")
+        check(probe_mapped_drives(net_env, {"sde_paths": [r"Z:\c.sde"]})["status"]
+              == "Warn" and probe_mapped_drives(net_env, {})["status"] == "Info",
+              "a connection file on the drive counts as a Pro path, and with no "
+              "path the dead drive is Info")
+        check(probe_mapped_drives(FakeEnv(subkeys={r"HKCU\Software": ["x"]}),
+                                  {})["status"] == "Pass",
+              "an absent HKCU\\Network key passes")
+        check(probe_mapped_drives(FakeEnv(
+                  subkeys={r"HKCU\Software": ["x"], net_key: []}), {})["status"]
+              == "Pass",
+              "so does a key with no drive under it")
+        bare_drives = probe_mapped_drives(FakeEnv(), {})
+        check(bare_drives["status"] == "Info" and bare_drives["measured"] is False,
+              "a registry hive that answers nothing is unmeasured, not a Pass  "
+              "<-- pinned defect")
+        no_wnet = probe_mapped_drives(FakeEnv(
+            subkeys={r"HKCU\Software": ["x"], net_key: ["Q"]}), {})
+        check(no_wnet["status"] == "Info" and no_wnet["measured"] is False,
+              "an unavailable WNet API is Info and unmeasured")
+
+        # PF-37: the real WNet call, against a stand-in mpr.dll.
+        wnet_calls = []
+
+        def fake_mpr(answers):
+            def call(name, buffer, size):
+                code, text, need = answers.pop(0)
+                wnet_calls.append((name, size._obj.value))
+                if need:
+                    size._obj.value = need
+                elif text:
+                    buffer.value = text
+                return code
+            return types.SimpleNamespace(mpr=types.SimpleNamespace(
+                WNetGetConnectionW=call))
+
+        check(with_windll(fake_mpr([(0, r"\\srv\gis", 0)]),
+                          lambda: winenv.wnet_connection("Z"))
+              == (0, r"\\srv\gis") and wnet_calls[-1] == (u"Z:", 1024),
+              "a connected drive answers 0 with its remote path, from a "
+              "1024-character buffer")
+        check(with_windll(fake_mpr([(234, "", 3000), (0, r"\\srv\long", 0)]),
+                          lambda: winenv.wnet_connection("Z"))
+              == (0, r"\\srv\long") and wnet_calls[-1][1] == 3000,
+              "a more-data answer (234) retries once with the length Windows asked for  "
+              "<-- pinned defect")
+        check(with_windll(fake_mpr([(1201, "", 0)]),
+                          lambda: winenv.wnet_connection("Z")) == (1201, None),
+              "a remembered drive that is not connected answers 1201 and no path")
+        check(with_windll(_BrokenWindll(),
+                          lambda: winenv.wnet_connection("Z"))[0] is None,
+              "a WNet call that fails is unavailable, not a verdict")
+        offline = Env()
+        offline.windows = False
+        check(offline.wnet_connection("Z")[0] is None
+              and offline.drive_type("Z") is None
+              and offline.route_interface("10.0.0.1")[0] is None,
+              "off Windows the three network reads answer unavailable")
+        check(with_windll(types.SimpleNamespace(kernel32=_MappedKernel()),
+                          lambda: (winenv.drive_type("Z"), winenv.drive_type("C")))
+              == (4, 3)
+              and with_windll(_BrokenWindll(),
+                              lambda: winenv.drive_type("Z")) is None,
+              "the drive type is read from GetDriveTypeW, and None when that "
+              "fails")
+
+        # PF-42: decisions.
+        def bfs_check(number, revision, kind="Client", shares=1, **kwargs):
+            return make_check(**decide_bfs(
+                {"build": number, "revision": revision,
+                 "installation_type": kind, "edition": "Professional"},
+                shares, **kwargs))
+        old_win11 = bfs_check(26100, 7000)
+        check(old_win11["status"] == "Warn"
+              and "If the share is on a NAS" in old_win11["result"]
+              and "does not measure the type of the server" in old_win11["result"],
+              "build 26100.7000 with a share project warns, and the warning is "
+              "conditional on a server this tool cannot see")
+        check(bfs_check(26100, 7704)["status"] == "Warn"
+              and bfs_check(26100, 7705)["status"] == "Info"
+              and bfs_check(26200, 7704)["status"] == "Warn"
+              and bfs_check(26200, 9000)["status"] == "Info",
+              "revision 7705 is the boundary: below it warns, at it is Info, on "
+              "both 26100 and 26200  <-- pinned defect")
+        mitigated = bfs_check(26200, 9000)
+        check("mitigation" in mitigated["result"]
+              and "fixed" not in mitigated["result"].lower(),
+              "a mitigated build says mitigation, never fixed")
+        check(bfs_check(26100, 7000, shares=0)["status"] == "Pass"
+              and bfs_check(22631, 100)["status"] == "Pass"
+              and bfs_check(22631, 100, shares=0)["status"] == "Pass",
+              "no share project, or a build before 24H2, passes")
+        check(bfs_check(26100, 4000, kind="Server")["status"] == "Info"
+              and bfs_check(26100, 4000, kind="Server Core")["status"] == "Info",
+              "a Server 2025 build, 26100, is Info for both Server and Server Core "
+              " <-- pinned defect")
+        signed = bfs_check(26100, 9000, signing=True)
+        check(signed["status"] == "Info"
+              and "Third-party servers that do not support signing"
+              in signed["observed"],
+              "required signing is explained as a third-party server limit")
+        check("not the cause" in bfs_check(26100, 7000, signing=True)["observed"]
+              and "SMB signing" not in bfs_check(26100, 7000, signing=False)
+              ["observed"],
+              "signing is never named as the cause, and is left out when off")
+        check("dialect 3.1.1" in bfs_check(
+                  26100, 7000, connections=[("srv", "3.1.1", True)])["observed"],
+              "an elevated run shows the dialect of each open connection")
+        for label, args in (("an unreadable build", (None, None)),
+                            ("a missing revision", (26100, None)),
+                            ("a build newer than 25H2", (26300, 100))):
+            unread = bfs_check(*args)
+            check(unread["status"] == "Info" and unread["measured"] is False,
+                  "%s is Info and unmeasured" % label)
+        missing_kind = make_check(**decide_bfs(
+            {"build": 26100, "revision": 100, "installation_type": None}, 1))
+        check(missing_kind["status"] == "Info" and missing_kind["measured"] is False,
+              "an unreadable installation type cannot tell Windows 11 from "
+              "Server 2025, so it is unmeasured")
+        check(bfs_check(26100, 9711, bfs_start=None)["status"] == "Info"
+              and bfs_check(26100, 7000, bfs_start=2)["status"] == "Warn"
+              and "<absent>" in bfs_check(26100, 7000)["observed"],
+              "the bfs driver key is context only: it never causes or lifts a "
+              "Warn")
+
+        # PF-42: the registry read and the probe.
+        version_key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        check(FakeEnv(reg={version_key: {
+                  "CurrentBuild": "26100", "UBR": 9711,
+                  "InstallationType": "Client", "EditionID": "Professional"}})
+              .windows_build() == (26100, 9711, "Client", "Professional"),
+              "the build is read as numbers from CurrentBuild and UBR")
+        check(FakeEnv(reg={version_key: {"CurrentBuild": "abc"}}).windows_build()
+              is None and FakeEnv().windows_build() is None,
+              "text that is not a number, and an absent key, give no build")
+        share_facts = {"recent": [(r"\\srv\gis\a.aprx", "", "NETWORK")],
+                       "smb": {"RequireSecuritySignature": True}}
+        bfs_env = FakeEnv(
+            reg={version_key: {"CurrentBuild": "26100", "UBR": 7000,
+                               "InstallationType": "Client"}},
+            admin=True,
+            ps={"smb_conn": ([{"server": "srv", "share": "gis",
+                               "dialect": "3.1.1", "signed": True}], None)})
+        bfs_probe = probe_bfs(bfs_env, share_facts)
+        check(bfs_probe["status"] == "Warn"
+              and "dialect 3.1.1" in _join(bfs_probe["observed"])
+              and "SMB signing is required" in _join(bfs_probe["observed"]),
+              "the probe joins the build, the share projects, the PF-02 signing "
+              "setting and, when elevated, the open connections")
+        bfs_env._admin = False
+        check("dialect" not in _join(probe_bfs(bfs_env, share_facts)["observed"]),
+              "a run that is not elevated never asks for the connections")
+        bfs_env._ps["smb_conn"] = (None, "denied")
+        bfs_env._admin = True
+        check(probe_bfs(bfs_env, share_facts)["status"] == "Warn",
+              "connections that cannot be read leave the verdict alone")
+        check(probe_bfs(bfs_env, {})["status"] == "Pass",
+              "with no PF-02 and no recent project the probe passes")
+        check(probe_bfs(FakeEnv(), share_facts)["measured"] is False,
+              "and the probe reports a machine with no readable build as "
+              "unmeasured, not as a traceback")
+
+        # PF-57: decisions.
+        link = lambda iftype, desc="Example adapter": decide_route(
+            [("portal", "p", "10.0.0.1", iftype, desc, None)])
+        check(make_check(**decide_route([]))["status"] == "Skipped"
+              and make_check(**decide_route([]))["measured"] is False,
+              "with no host named the link check is skipped")
+        check(link(6)["status"] == "Pass" and "wired" in link(6)["result"]
+              and link(71)["status"] == "Info" and link(243)["status"] == "Info"
+              and link(244)["status"] == "Info" and link(23)["status"] == "Info",
+              "wired Ethernet passes, and Wi-Fi, mobile broadband and PPP are "
+              "Info")
+        check(link(24)["status"] == "Pass" and "local" in link(24)["result"],
+              "loopback is local, nothing to check")
+        tunnel = link(131, "Teredo Tunneling Pseudo-Interface")
+        check(tunnel["status"] == "Info" and "tunnel interface" in tunnel["result"]
+              and "VPN" not in tunnel["result"],
+              "a tunnel type is a tunnel interface, and never called a VPN from "
+              "the type alone")
+        check(link(131, "Contoso VPN")["status"] == "Info"
+              and link(6, "Cisco AnyConnect Virtual Miniport Adapter")["status"]
+              == "Info" and link(6, "GlobalProtect Virtual Ethernet")["status"]
+              == "Info",
+              "a VPN client that presents as wired Ethernet is Info, not a "
+              "wired Pass  <-- pinned defect")
+        check(link(9999)["status"] == "Info"
+              and "type 9999" in _join(link(9999)["observed"]),
+              "an interface type this check does not know is Info")
+        wifi = link(71)
+        check("interface Windows uses to reach this host" in wifi["result"]
+              and "UNCONFIRMED" not in wifi["result"] and "70 ms" in wifi["impact"],
+              "the text says it is the interface Windows uses, and quotes the "
+              "Esri figure as a test result")
+        lost = decide_route([("portal", "p", None, None, None, "no route")])
+        check(lost["status"] == "Info" and lost["measured"] is False
+              and "no route" in _join(lost["observed"]),
+              "a link that could not be read is Info and unmeasured")
+        mixed = decide_route([("database server", "d", "10.0.0.2", 6, "NIC", None),
+                              ("portal", "p", None, None, None, "no route")])
+        check(mixed["status"] == "Info" and mixed["measured"] is True
+              and "Could not check the link to p" in mixed["result"],
+              "one readable link beside one that failed is never a Pass")
+        check(decide_route([("database server", "d", "10.0.0.2", 6, "NIC", None),
+                            ("portal", "p", "10.0.0.3", 24, "Loopback", None)]
+                           )["status"] == "Pass",
+              "two good links pass")
+
+        # PF-57: the probe and the resolver cache.
+        route_env = FakeEnv(
+            dns={"gisdb": (["10.20.0.15", "10.20.0.16"], 5, None),
+                 "portal.example.org": (["52.1.1.1"], 5, None)},
+            routes={"10.20.0.15": (71, "Example wireless"),
+                    "52.1.1.1": (6, "Example NIC")})
+        route_run = probe_route(route_env, {}, opts_with(
+            sde_server="gisdb", portal="portal.example.org"))
+        check(route_run["status"] == "Info"
+              and "10.20.0.15" in _join(route_run["observed"])
+              and "10.20.0.16" not in _join(route_run["observed"]),
+              "the probe checks both named hosts and uses the first address of "
+              "each")
+        check(probe_route(route_env, {}, opts_with())["status"] == "Skipped",
+              "with no host the probe is skipped and resolves nothing")
+        unresolved = probe_route(FakeEnv(), {}, opts_with(portal="nowhere"))
+        check(unresolved["status"] == "Info" and unresolved["measured"] is False
+              and "did not resolve" in _join(unresolved["observed"]),
+              "a name that does not resolve is Info and unmeasured")
+        shared = FakeEnv(dns={"gisdb": (["10.20.0.15"], 5, None)},
+                         routes={"10.20.0.15": (6, "NIC")})
+        run(shared, opts_with(sde_server="gisdb"))
+        check(shared.lookups.count("gisdb") == 1,
+              "the two checks PF-32 and PF-57 together look a host up once per run  "
+              "<-- pinned defect")
+        lookups = []
+
+        def counted_getaddrinfo(host, port, family=0, kind=0):
+            lookups.append(host)
+            one = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.1.1.1", 0))
+            return [one, one]   # a name often answers the same address twice
+
+        caching = Env()
+        socket.getaddrinfo = counted_getaddrinfo
+        try:
+            first = caching.resolve("gisdb")
+            second = caching.resolve("gisdb")
+            caching.resolve("other")
+        finally:
+            socket.getaddrinfo = real_getaddrinfo
+        check(first == second and first[0] == ["10.1.1.1"]
+              and lookups == ["gisdb", "other"],
+              "the real resolver answers a repeated host from its cache and a "
+              "new host with a new lookup  <-- pinned defect")
+
+        # PF-57: sockaddr bytes and the adapter list.
+        v4, v4_flag = sockaddr_bytes("10.1.2.3")
+        v6, v6_flag = sockaddr_bytes("::1")
+        scoped, _flag = sockaddr_bytes("fe80::1%12")
+        named_scope, _flag = sockaddr_bytes("fe80::1%Ethernet")
+        check(len(v4) == 16 and v4[:2] == b"\x02\x00" and v4[4:8] == b"\x0a\x01"
+              b"\x02\x03" and v4_flag is False,
+              "an IPv4 address becomes a 16-byte SOCKADDR_IN, family 2")
+        check(len(v6) == 28 and v6[:2] == b"\x17\x00" and v6[23:24] == b"\x01"
+              and v6_flag is True and scoped[24:] == b"\x0c\x00\x00\x00"
+              and named_scope[24:] == b"\x00\x00\x00\x00",
+              "an IPv6 address becomes a 28-byte SOCKADDR_IN6, family 23, with "
+              "a numeric scope kept and a named one zero")
+        raises(lambda: sockaddr_bytes("not an address"),
+               "text that is not an address is refused", kind=(OSError, ValueError))
+
+        alive = []
+        adapter_size = ctypes.sizeof(adapter_type())
+
+        def adapter_list(buffer, rows):
+            """Write synthetic IP_ADAPTER_ADDRESSES records into a buffer."""
+            base = ctypes.addressof(buffer)
+            for n, (index4, index6, iftype, text) in enumerate(rows):
+                record = adapter_type().from_address(base + n * adapter_size)
+                record.IfIndex = index4
+                record.Ipv6IfIndex = index6
+                record.IfType = iftype
+                record.Description = text
+                record.Next = (base + (n + 1) * adapter_size
+                               if n + 1 < len(rows) else None)
+                alive.append(record)
+            return base
+
+        rows = [(3, 30, 71, u"Wi-Fi card"), (4, 40, 6, u"Ethernet card")]
+        listing = ctypes.create_string_buffer(adapter_size * 2)
+        base = adapter_list(listing, rows)
+        check(find_adapter(base, 4, False) == (6, u"Ethernet card")
+              and find_adapter(base, 30, True) == (71, u"Wi-Fi card")
+              and find_adapter(base, 4, True) is None
+              and find_adapter(base, 99, False) is None
+              and find_adapter(0, 1, False) is None,
+              "the adapter is found by IfIndex for IPv4 and Ipv6IfIndex for "
+              "IPv6, and a missing index or an empty list is None  "
+              "<-- pinned defect")
+        cycle = ctypes.create_string_buffer(adapter_size)
+        adapter_list(cycle, [(3, 30, 6, u"loop")])
+        adapter_type().from_address(ctypes.addressof(cycle)).Next = \
+            ctypes.addressof(cycle)
+        check(find_adapter(ctypes.addressof(cycle), 99, False) is None,
+              "a list that points back to itself ends the walk instead of "
+              "looping for ever")
+
+        def fake_iphlpapi(best, adapters, overflow_first=False):
+            """A stand-in iphlpapi: best = (code, index), adapters = (code, rows)."""
+            state = {"calls": 0}
+
+            def best_interface(sockaddr, index):
+                index.contents.value = best[1]
+                return best[0]
+
+            def adapters_addresses(family, flags, reserved, buffer, size):
+                state["calls"] += 1
+                state["flags"] = flags
+                if overflow_first and state["calls"] == 1:
+                    size.contents.value = 40000
+                    return 111
+                if adapters[0] == 0:
+                    adapter_list(buffer, adapters[1])
+                return adapters[0]
+            state["api"] = types.SimpleNamespace(iphlpapi=types.SimpleNamespace(
+                GetBestInterfaceEx=best_interface,
+                GetAdaptersAddresses=adapters_addresses))
+            return state
+
+        good = fake_iphlpapi((0, 4), (0, rows))
+        check(with_windll(good["api"], lambda: winenv.route_interface("10.1.2.3"))
+              == (6, u"Ethernet card") and good["flags"] == 14,
+              "the interface type and driver description come from the best "
+              "interface's index, skipping the anycast, multicast and DNS lists")
+        good6 = fake_iphlpapi((0, 30), (0, rows))
+        check(with_windll(good6["api"], lambda: winenv.route_interface("::1"))
+              == (71, u"Wi-Fi card"),
+              "an IPv6 target is matched on Ipv6IfIndex")
+        grown = fake_iphlpapi((0, 4), (0, rows), overflow_first=True)
+        check(with_windll(grown["api"], lambda: winenv.route_interface("10.1.2.3"))
+              == (6, u"Ethernet card") and grown["calls"] == 2,
+              "a buffer-overflow answer grows the buffer and asks again")
+        check(with_windll(fake_iphlpapi((87, 0), (0, rows))["api"],
+                          lambda: winenv.route_interface("10.1.2.3"))[0] is None
+              and with_windll(fake_iphlpapi((0, 4), (87, rows))["api"],
+                              lambda: winenv.route_interface("10.1.2.3"))[0]
+              is None
+              and with_windll(fake_iphlpapi((0, 9), (0, rows))["api"],
+                              lambda: winenv.route_interface("10.1.2.3"))[0]
+              is None,
+              "a failing route call, a failing adapter call and an index no "
+              "adapter has each answer None with a reason")
+        check(with_windll(good["api"],
+                          lambda: winenv.route_interface("not an address"))[0]
+              is None
+              and with_windll(_BrokenWindll(),
+                              lambda: winenv.route_interface("10.1.2.3"))[0]
+              is None,
+              "an address that does not parse, and a missing iphlpapi, answer "
+              "None instead of raising")
+        check(isinstance(live.route_interface("127.0.0.1"), tuple)
+              and isinstance(live.windows_build(), (tuple, type(None))),
+              "the real route and build reads answer without raising on either "
+              "platform")
+        endless = fake_iphlpapi((0, 4), (111, rows))
+        check(with_windll(endless["api"],
+                          lambda: winenv.route_interface("10.1.2.3"))[0] is None
+              and endless["calls"] == 4,
+              "an adapter list that keeps overflowing is given up on after "
+              "four tries instead of looping")
+        no_route = FakeEnv(dns={"gisdb": (["10.20.0.15"], 5, None)})
+        route_missing = probe_route(no_route, {}, opts_with(sde_server="gisdb"))
+        check(route_missing["status"] == "Info"
+              and route_missing["measured"] is False
+              and "no route" in _join(route_missing["observed"]),
+              "a resolved host whose route cannot be read is Info and "
+              "unmeasured")
+        socket.getaddrinfo = no_such_name
+        try:
+            lost_cache = Env()
+            lost_first = lost_cache.resolve("gone")
+            lost_second = lost_cache.resolve("gone")
+        finally:
+            socket.getaddrinfo = real_getaddrinfo
+        check(lost_first[0] is None and lost_first is lost_second,
+              "a name that does not resolve answers None with the reason, "
+              "and that answer is cached too")
+        scripts = []
+        spy = Env()
+        spy._powershell_json = lambda script: scripts.append(script) or ([], None)
+        spy.smb_connections()
+        check("Get-SmbConnection" in scripts[0] and "ConvertTo-Json" in scripts[0],
+              "the connection read is one read-only Get-SmbConnection call")
+    share_connectivity_tests()
+
 
     # DL-07: a junction is not a dehydrated file.
     check(not (0x400 & PLACEHOLDER_ATTRS)
@@ -23558,6 +26320,370 @@ def _self_test_body():
           and make_check(**decide_dns("db", (["10.0.0.1"], DNS_WARN_MS + 1,
                                              None)))["status"] == "Warn",
           "the lookup allowance is inclusive at its threshold")
+    def proxy_and_trust_decisions():
+        """PF-32, PF-35 and PF-40 decisions. A function, so its names stay local."""
+        # ------------------------------------------- PF-32: suffix list and 1014
+        def dns_check(host, lookup, **kwargs):
+            return make_check(**decide_dns(host, lookup, **kwargs))
+
+        resolved = (["10.0.0.1"], 5, None)
+        check(parse_search_list(" a.example , ,b.example,") == ["a.example",
+                                                                "b.example"]
+              and parse_search_list(None) == [],
+              "blanks and trailing commas are dropped from the suffix list before "
+              "it is counted")
+        check(dns_check(None, None, suffixes=[], dns_names=[])["status"]
+              == "Skipped",
+              "no host, no suffixes and no 1014 events stays Skipped")
+        check(dns_check(None, None, suffixes=["s%d.example" % n
+                                              for n in range(11)])["status"]
+              == "Info"
+              and dns_check(None, None, suffixes=["s%d.example" % n
+                                                  for n in range(10)])["status"]
+              == "Skipped",
+              "eleven DNS suffixes is Info and ten is not: the allowance is "
+              "inclusive")
+        fifty_one = dns_check(None, None, suffixes=["s%d.example" % n
+                                                   for n in range(51)])
+        check("first 50" in fifty_one["observed"]
+              and "lower bound" in fifty_one["observed"],
+              "a list of 51 says only the first 50 are used, and that the count "
+              "is a lower bound")
+        eleven = ["s%d.example" % n for n in range(11)]
+        check(dns_check("db", resolved, suffixes=eleven)["status"] == "Info"
+              and dns_check("db.corp.example", resolved, suffixes=eleven)["status"]
+              == "Pass",
+              "a long suffix list matters to a short host name and not to a "
+              "fully qualified one")
+        mine = ["db", "DB.corp.example.", "dbx", "other.example"]
+        other = dns_check("db", resolved, dns_names=["other.example"] * 40)
+        check(other["status"] == "Pass" and "0 for db" in other["observed"],
+              "1014 events for other names do not trigger when a host is named, "
+              "though a machine logs them for any public name  "
+              "<-- pinned defect")
+        hit = dns_check("db", resolved, dns_names=mine)
+        check(hit["status"] == "Info" and "2 timed-out lookups for db" in hit["result"]
+              and "2 for db" in hit["observed"],
+              "events for the host and for a name under it count, and a name that "
+              "only starts with the same letters does not")
+        check(dns_check(None, None, dns_names=["a.example"] * 11)["status"]
+              == "Info"
+              and dns_check(None, None, dns_names=["a.example"] * 10)["status"]
+              == "Skipped",
+              "with no host the 1014 count is Info above ten and Skipped at ten")
+        capped = dns_check(None, None, dns_names=["a.example"] * EVENT_MAX)
+        check("at least %d" % EVENT_MAX in capped["result"],
+              "a count at the event cap reads as 'at least', not as exact")
+        unread = dns_check("db", resolved, dns_names=None, event_error="denied")
+        check(unread["status"] == "Pass" and "unread (denied)" in unread["observed"]
+              and "0 for" not in unread["observed"],
+              "an unreadable System log is reported as unread and never as zero "
+              "events  <-- pinned defect")
+        check(dns_check("db", (["10.0.0.1"], DNS_WARN_MS + 1, None),
+                        dns_names=mine)["status"] == "Warn"
+              and "timed-out lookups" in dns_check(
+                  "db", (["10.0.0.1"], DNS_WARN_MS + 1, None),
+                  dns_names=mine)["result"],
+              "a slow lookup stays Warn and takes the 1014 sentence")
+        check(dns_check("db", (None, 5, "x"), dns_names=mine)["measured"] is False
+              and dns_check("db", resolved, suffixes=None, dns_names=None)
+              ["status"] == "Pass",
+              "a host that did not resolve stays unmeasured, and no extra data "
+              "leaves a plain lookup Pass as before")
+
+        def dns_xml(*names):
+            return ("<Events>%s</Events>" % "".join([
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/"
+                "event'><System><Provider Name='Microsoft-Windows-DNS-Client'/>"
+                "<EventID>1014</EventID><Level>3</Level><TimeCreated "
+                "SystemTime='2026-09-01T00:00:00.1Z'/></System><EventData>%s"
+                "</EventData></Event>"
+                % ("<Data Name='QueryName'>%s</Data>" % n if n else "")
+                for n in names]))
+
+        check(dns_query_names(dns_xml("a.example", "")) == ["a.example", ""]
+              and dns_query_names("not xml") is None,
+              "QueryName is read from the named data item, an event without one "
+              "still counts, and a reply that is not XML is None")
+        dns_env = fake_healthy()
+        dns_env._events = dict(QUIET_LOGS, System=(dns_xml("db", "x.example"),
+                                                   None))
+        dns_env._reg[_norm(TCPIP_PARAMETERS_KEY)] = {"SearchList": "a.example"}
+        dns_env._dns = {"db": resolved}
+        probed = make_check(**probe_dns(dns_env, {}, opts_with(sde_server="db")))
+        check(probed["status"] == "Info" and "1 for db" in probed["observed"]
+              and "1 entries" in probed["observed"],
+              "probe_dns reads the System log and the registry suffix list")
+        dns_env._reg[_norm(DNS_POLICY_KEY)] = {
+            "SearchList": ",".join(["p%d.example" % n for n in range(12)])}
+        check("12 entries" in make_check(**probe_dns(
+                  dns_env, {}, opts_with(sde_server="db")))["observed"],
+              "a policy suffix list wins over the Tcpip one")
+        dns_env._events = dict(QUIET_LOGS, System=("<Events", None))
+        check("unread (the reply was not XML)" in make_check(**probe_dns(
+                  dns_env, {}, opts_with(sde_server="db")))["observed"],
+              "a System reply that is not XML is unread, not zero")
+        dns_env._events = {}
+        denied = make_check(**probe_dns(dns_env, {},
+                                        opts_with(sde_server="db")))
+        check("unread (no such log" in denied["observed"]
+              and "0 for" not in denied["observed"],
+              "a System log that answers an error is unread in a whole probe, "
+              "never zero events  <-- pinned defect")
+        check("1014" not in "".join([q for _l, q in event_queries()])
+              and "EventID=1014" in dns_events_query()
+              and "Microsoft-Windows-DNS-Client" in dns_events_query(),
+              "event 1014 has its own query and stays out of the DL-13 timeline  "
+              "<-- pinned defect")
+
+        # ------------------------------------------------ PF-35: proxy settings
+        def conn_blob(flags, proxy="", bypass="", pac="", size=60, raw=None):
+            out = struct.pack("<III", size, 3, flags)
+            for text in (proxy, bypass, pac):
+                body = text.encode("utf-8")
+                out += struct.pack("<i", len(body)) + body
+            return out if raw is None else raw
+
+        conn_key = (r"HKCU\%s\Connections" % INTERNET_SETTINGS)
+
+        def proxy_env(blob, **regs):
+            env = FakeEnv(reg=dict({conn_key: {"DefaultConnectionSettings": blob}},
+                                   **regs))
+            return env
+
+        def proxy_check(env, **kw):
+            return make_check(**probe_proxy(env, {}, opts_with(**kw)))
+
+        this_machine = (bytes.fromhex("46000000030000000900000000000000")
+                        + bytes.fromhex("07000000") + b"*.local")
+        live = proxy_check(proxy_env(this_machine))
+        check(live["status"] == "Info" and "auto-detect on" in live["result"]
+              and "manual proxy off, PAC script off" in live["result"]
+              and "*.local" in live["observed"] and "0x09" in live["observed"],
+              "this workstation's real bytes read as auto-detect on, no PAC, no "
+              "proxy, with the bypass list *.local")
+        check(proxy_check(proxy_env(conn_blob(0x01)))["status"] == "Pass",
+              "flags 0x01, direct, pass: bit 0x01 is always set")
+        manual = proxy_check(proxy_env(conn_blob(0x03, "proxy:8080",
+                                                 "*.example.org;<local>")),
+                             portal="gis.example.org")
+        check(manual["status"] == "Info" and "Manual proxy: proxy:8080"
+              in manual["observed"] and "gis.example.org appears in the bypass "
+              "list" in manual["observed"],
+              "a manual proxy is Info, and the portal host is matched against the "
+              "bypass list")
+        check("does not appear in the bypass list" in proxy_check(
+                  proxy_env(conn_blob(0x03, "p:1", "*.other.org")),
+                  portal="gis.example.org")["observed"],
+              "and a portal host the list does not name says so")
+        check(proxy_check(proxy_env(conn_blob(0x0F, "p:1", "", "http://pac.example/x.pac")))
+              ["status"] == "Info"
+              and proxy_check(proxy_env(conn_blob(0x09)))["status"] == "Info",
+              "proxy plus PAC plus auto-detect, and auto-detect alone, are Info, "
+              "never Pass")
+        check(all([bypass_covers(*args) for args in (
+                       ("<local>", "intranet"), ("a.example;*.b.example", "x.b.example"),
+                       ("*.local", "PC.LOCAL"), ("10.*", "10.1.2.3"))])
+              and not any([bypass_covers(*args) for args in (
+                       ("<local>", "x.example"), ("*.b.example", "b.example"),
+                       ("", "x"), ("a.example", "xa.example"),
+                   ("a.example", "a.example.evil.org"))]),
+              "the bypass match handles <local>, a leading wildcard, case and "
+              "empty entries, and is anchored")
+
+        pac = "http://pac.example.org/proxy.pac"
+        pac_env = proxy_env(conn_blob(0x05, "", "", pac))
+        quiet = proxy_check(pac_env)
+        check(quiet["status"] == "Info" and pac_env.web_calls == []
+              and "not fetched" in quiet["observed"],
+              "a PAC script is not fetched without --portal: no packet leaves "
+              "the machine unasked")
+        pac_env._web = {pac: (b"x", PAC_WARN_MS + 500, None)}
+        slow = proxy_check(pac_env, portal="gis.example.org")
+        check(slow["status"] == "Warn" and pac_env.web_calls == [pac]
+              and "took %d ms" % (PAC_WARN_MS + 500) in slow["result"],
+              "with --portal a PAC script slower than %d ms warns" % PAC_WARN_MS)
+        pac_env._web = {pac: (b"x", PAC_WARN_MS, None)}
+        check(proxy_check(pac_env, portal="p")["status"] == "Info",
+              "and one at exactly the allowance does not")
+        pac_env._web = {pac: (None, 30, "timed out")}
+        check(proxy_check(pac_env, portal="p")["status"] == "Warn"
+              and "could not be fetched" in proxy_check(pac_env, portal="p")
+              ["result"],
+              "a PAC fetch that fails warns")
+        secret = "http://user:secret@pac.example.org/p.pac?token=abc"
+        leak = proxy_check(proxy_env(conn_blob(0x05, "", "", secret),
+                                     **{r"HKCU\%s" % INTERNET_SETTINGS:
+                                        {"AutoConfigURL": secret}}))
+        check("pac.example.org" in leak["observed"]
+              and "secret" not in leak["observed"]
+              and "token" not in leak["observed"],
+              "only the PAC host is printed: userinfo and the query never are  "
+              "<-- pinned defect")
+        unfetched = decide_proxy(parse_connection_settings(
+            conn_blob(0x05, "", "", pac)), "x", "p", None, {})
+        check(unfetched["status"] == "Info"
+              and not [l for l in unfetched["observed"]
+                       if "PAC script fetch" in l],
+              "a PAC address with a portal but no fetch result is Info and "
+              "claims no fetch")
+        file_env = proxy_env(conn_blob(0x05, "", "", "file:///C:/proxy.pac"))
+        refused = proxy_check(file_env, portal="p")
+        check(file_env.web_calls == [] and "Only http and https" in
+              refused["observed"] and refused["status"] == "Info",
+              "a file: PAC address is refused and never fetched")
+        check("no address is stored" in proxy_check(
+                  proxy_env(conn_blob(0x05)), portal="p")["observed"],
+              "the PAC flag with no address says so")
+        for label, blob in (("an 8-byte value", b"\x46\x00\x00\x00" * 2),
+                            ("a struct size under 60",
+                             conn_blob(0x01, size=40)),
+                            ("a value of the wrong type", "text"),
+                            ("an absent value", None)):
+            got = proxy_check(proxy_env(blob))
+            check(got["status"] == "Info" and got["measured"] is False,
+                  "%s is Info and unmeasured, never a Pass" % label)
+        per_machine = proxy_env(conn_blob(0x01), **{
+            PROXY_POLICY_KEY: {"ProxySettingsPerUser": 0},
+            r"HKLM\%s\Connections" % INTERNET_SETTINGS:
+                {"DefaultConnectionSettings": conn_blob(0x03, "m:1")}})
+        machine = proxy_check(per_machine)
+        check(machine["status"] == "Info" and "this machine" in machine["observed"]
+              and "m:1" in machine["observed"],
+              "ProxySettingsPerUser = 0 reads the machine's blob and not the "
+              "account's")
+        parsed = parse_connection_settings(
+            struct.pack("<IIIi", 60, 0, 7, -1) + struct.pack("<i", 0)
+            + struct.pack("<i", 9999) + b"http://x")
+        check(parsed == dict(flags=7, proxy="", bypass="", pac="http://x"),
+              "a null string uses only its length field and a length past the end "
+              "is clamped")
+        check(parse_connection_settings(struct.pack("<III", 60, 0, 1)
+                                        + struct.pack("<i", 2) + b"\xff\xfe")
+              ["proxy"] == "\ufffd\ufffd",
+              "bytes that are not UTF-8 decode with a replacement and do not "
+              "raise")
+        check(parse_connection_settings(struct.pack("<III", 60, 0, 1))
+              == dict(flags=1, proxy="", bypass="", pac=""),
+              "a blob that stops after the flags has three null strings")
+        check(url_host("http://[::1") == "<unreadable>"
+              and url_host("") == "<unreadable>",
+              "an address that cannot be parsed prints a placeholder")
+        legacy_only = proxy_check(proxy_env(conn_blob(0x01), **{
+            r"HKCU\%s" % INTERNET_SETTINGS: {"ProxyEnable": 1,
+                                             "ProxyServer": "old:3128"}}))
+        check("ProxyEnable=1 ProxyServer=old:3128" in legacy_only["observed"]
+              and "AutoConfigURL host=<absent>" in legacy_only["observed"],
+              "the legacy ProxyEnable and ProxyServer values are shown, and an "
+              "absent one reads <absent>")
+        check("does not use the proxy or PAC script" in probe_portal(
+                  FakeEnv(tcp_map={"p": (True, 5, None)}), {},
+                  opts_with(portal="p"))["expected"]
+              and "does not use the proxy or PAC script" in probe_portal(
+                  FakeEnv(tcp_map={"p": (False, 5, "x")}), {},
+                  opts_with(portal="p"))["expected"]
+              and "proxy" not in probe_sde_reach(
+                  FakeEnv(tcp_map={"d": (True, 5, None)}), {},
+                  opts_with(sde_server="d"))["expected"],
+              "PF-19 says its connect is direct and ignores the proxy, and DL-10 "
+              "does not carry that note")
+
+        # ----------------------------------------------- PF-40: revocation hosts
+        digicert = {"OCSP": ("http://ocsp.digicert.com",),
+                    "caIssuers": ("http://cacerts.digicert.com/ca.crt",),
+                    "crlDistributionPoints": ("http://crl3.digicert.com/a.crl",
+                                              "http://crl4.digicert.com/a.crl")}
+        all_up = dict([(h, (True, 12, None)) for h in (
+            "ocsp.digicert.com", "cacerts.digicert.com", "crl3.digicert.com",
+            "crl4.digicert.com")])
+
+        class CountingEnv(FakeEnv):
+            def __init__(self, **kw):
+                FakeEnv.__init__(self, **kw)
+                self.tcp_hosts = []
+
+            def tcp(self, host, port, timeout_ms):
+                self.tcp_hosts.append((host, port))
+                return FakeEnv.tcp(self, host, port, timeout_ms)
+
+        def revocation(cert=None, error=None, tcp_map=None, portal="gis.example.org"):
+            env = CountingEnv(certs={"gis.example.org": (cert, error)},
+                              tcp_map=tcp_map)
+            return env, make_check(**probe_revocation(env, {},
+                                                      opts_with(portal=portal)))
+
+        env40, up = revocation(digicert, None, all_up)
+        check(up["status"] == "Pass" and len(env40.tcp_hosts) == 4
+              and "not that revocation checks succeed" in up["result"],
+              "every revocation host reachable is Pass, and the text says "
+              "reachable and not 'revocation works'")
+        env40, down = revocation(digicert, None, dict(
+            all_up, **{"ocsp.digicert.com": (False, 4000, "no answer")}))
+        check(down["status"] == "Warn" and "ocsp.digicert.com" in down["result"]
+              and "ask IT whether CRL traffic goes through the proxy" in down["fix"],
+              "an unreachable OCSP host warns and names the host, with the proxy "
+              "caveat in the fix")
+        env40, dnsfail = revocation(digicert, None, dict(
+            all_up, **{"crl3.digicert.com": (None, 9, "the name did not resolve")}))
+        check(dnsfail["status"] == "Warn" and "did not resolve" in
+              dnsfail["observed"],
+              "a revocation host whose name does not resolve warns")
+        env40, handshake = revocation(None, "certificate verify failed")
+        check(handshake["status"] == "Info" and handshake["measured"] is False
+              and env40.tcp_hosts == [],
+              "a failed handshake is unmeasured and probes nothing: PF-19 owns "
+              "plain reachability")
+        dup = {"OCSP": ("http://pki.example/ocsp",),
+               "caIssuers": ("http://pki.example/ocsp",
+                             "ldap://dir.example/x", "https://secure.example/y"),
+               "crlDistributionPoints": "http://pki.example:8080/c.crl"}
+        check(revocation_targets(dup) == [("pki.example", 8080, ["CRL"]),
+                                          ("pki.example", 80, ["OCSP", "CA issuer"])],
+              "a host repeated across the lists is one target, the URL's own "
+              "port is used, and ldap and https addresses are skipped")
+        twice = {"crlDistributionPoints": ("http://pki.example/a.crl",
+                                           "http://pki.example/b.crl")}
+        check(revocation_targets(twice) == [("pki.example", 80, ["CRL"])],
+              "two addresses of one kind on one host list the kind once")
+        env40, once = revocation(dup, None, {"pki.example": (True, 3, None)})
+        check(env40.tcp_hosts == [("pki.example", 8080), ("pki.example", 80)],
+              "each distinct host and port is probed once")
+        env40, empty = revocation({}, None)
+        check(empty["status"] == "Info" and empty["measured"] is False,
+              "an empty certificate is unmeasured")
+        env40, none_listed = revocation({"subject": ()}, None)
+        check(none_listed["status"] == "Info" and none_listed["measured"] is True
+              and "no http:// revocation" in none_listed["result"]
+              and env40.tcp_hosts == [],
+              "a certificate with no revocation addresses is Info, measured, and "
+              "probes nothing")
+        check(revocation_targets({"OCSP": ("http://[::1/x", "http://",
+                                           "HTTP://UP.example/y")})
+              == [("up.example", 80, ["OCSP"])],
+              "an address that does not parse is skipped, and the scheme and host "
+              "are matched without case")
+        many = {"OCSP": tuple(["http://h%d.example" % n for n in range(8)])}
+        env40, capped40 = revocation(many, None, dict(
+            [("h%d.example" % n, (True, 1, None)) for n in range(8)]))
+        check(len(env40.tcp_hosts) == REVOCATION_HOSTS_MAX
+              and "2 more host(s) were not probed" in capped40["observed"],
+              "no more than %d hosts are probed, and the rest are counted"
+              % REVOCATION_HOSTS_MAX)
+        env40, skipped40 = revocation(digicert, None, all_up, portal=None)
+        check(skipped40["status"] == "Skipped" and env40.cert_calls == []
+              and env40.tcp_hosts == [],
+              "with no --portal the check is Skipped and makes no handshake and "
+              "no connect")
+        check(revocation(None, None)[1]["measured"] is False,
+              "a missing certificate with no reason is unmeasured too")
+        env40, four = revocation(digicert, None, dict(
+            [(h, (True, 12, None, 3)) for h in all_up]))
+        check(four["status"] == "Pass",
+              "a connect answer that carries its lookup time, as Env.tcp "
+              "returns it, is read and not a crash  <-- pinned defect")
+
+    proxy_and_trust_decisions()
+
     addins = lambda folders, path=r"C:\a": make_check(
         **decide_addins(folders, path, 2))
     check(addins([])["status"] == "Pass", "no add-in folders passes")
@@ -24447,6 +27573,20 @@ def _self_test_body():
           in render_html(dict(document, checks=always, fixable=[], notes=[],
                               applied=[])),
           "and a run that measured nothing does not claim to be healthy")
+    page_script = render_html(document).split("<script>")[1]
+    check('copied = document.execCommand("copy")' in page_script
+          and "if (copied) { done(); } else { manual(); }" in page_script,
+          "the Copy button says Copied only when the browser reports that it "
+          "copied, because execCommand returns false rather than throwing "
+          "when a copy is blocked  <-- pinned defect")
+    check("navigator.clipboard.writeText" in page_script
+          and "isSecureContext" not in page_script,
+          "and it tries the clipboard API first, on a page opened from disk "
+          "too")
+    check("Select and copy manually" in page_script
+          and "selectNodeContents(source)" in page_script,
+          "when the copy is blocked it selects the text and says to copy it "
+          "by hand  <-- pinned defect")
     html_dir = tempfile.mkdtemp(prefix="prostall-html-")
     # self_test clears OPEN_HTML for the live runs. These runs go through
     # FakeEnv.open_file, which opens nothing, and they assert the shipped
@@ -24954,19 +28094,170 @@ def _self_test_body():
         check("\n" not in batch.replace("\r\n", ""),
               "prostall.bat has Windows line endings throughout, which cmd.exe "
               "needs to find its labels  <-- pinned defect")
-        check('"%SCRIPT%" --report' in batch and "--apply" not in batch,
-              "the launcher writes the report and never runs --apply")
+        check('"%PYEXE%" %PYARG% -I "%SCRIPT%" --report' in batch,
+              "the launcher writes the report, and starts Python isolated so "
+              "a stray PYTHONHOME cannot stop it  <-- pinned defect")
         check("pause" in batch,
               "and it waits for a key, so the window does not vanish with the "
               "result")
+        check("reg query" in batch,
+              "it asks the registry where Pro is, which the runs below prove "
+              "by behaviour")
         return True
 
     launcher_dir = os.path.dirname(os.path.abspath(__file__))
-    launcher_checks(os.path.join(launcher_dir, "prostall.bat"))
+    launcher = os.path.join(launcher_dir, "prostall.bat")
+    launcher_checks(launcher)
     check(launcher_checks(os.path.join(launcher_dir, "no-such-launcher.bat"))
           is False,
           "a missing launcher is skipped, not failed, so the script still "
           "self-tests when it is copied somewhere on its own")
+
+    if os.name == "nt" and os.path.isfile(launcher):
+        # Run a copy of the real launcher beside a stand-in prostall.py that
+        # only prints and exits with the code it is told to. The launcher is
+        # byte for byte the shipped one; nothing is diagnosed or written.
+        bat_dir = tempfile.mkdtemp(prefix="prostall bat ")
+        try:
+            shutil.copy(launcher, os.path.join(bat_dir, "prostall.bat"))
+            handle = io.open(os.path.join(bat_dir, "prostall.py"), "w")
+            handle.write(u"import os, sys\n"
+                         u"print('STUB RAN isolated=%d args=%s' % "
+                         u"(sys.flags.isolated, ' '.join(sys.argv[1:])))\n"
+                         u"sys.exit(int(os.environ['STUB_EXIT']))\n")
+            handle.close()
+
+            def launch(args, code=0, bat="prostall.bat", path=None):
+                """(exit code, output) of the launcher, with no keyboard."""
+                env = dict(os.environ, STUB_EXIT=str(code))
+                # This interpreter is on the path, so the launcher can always
+                # find one even on a machine with neither Pro nor py.
+                env["PATH"] = path if path is not None else (
+                    os.path.dirname(sys.executable) + os.pathsep
+                    + env.get("PATH", ""))
+                done = subprocess.run(
+                    ["cmd", "/c", ".\\" + bat] + args, cwd=bat_dir,
+                    env=env, stdin=subprocess.DEVNULL, timeout=120,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    universal_newlines=True)
+                return done.returncode, done.stdout
+
+            code, shown = launch([])
+            check(code == 0 and "STUB RAN" in shown,
+                  "the launcher finds a Python 3.9 or later, this one at the "
+                  "least, and runs the script")
+            check("isolated=1" in shown,
+                  "the launcher ran Python isolated (-I)  <-- pinned "
+                  "defect")
+            for want, text in ((0, "nothing needs fixing"),
+                               (1, "some things are slowing"),
+                               (2, "at least one problem can cause lost"),
+                               (3, "almost nothing could be checked")):
+                code, shown = launch([], want)
+                check(code == want and "Result: " + text in shown
+                      and "Reports are saved in" in shown,
+                      "exit code %d prints its result and the report "
+                      "folder, and passes the code on" % want)
+            for want in (64, 70, 9, 255):
+                code, shown = launch([], want)
+                check(code == want and "Reports are saved" not in shown
+                      and "nothing needs fixing" not in shown
+                      and "slowing ArcGIS Pro" not in shown,
+                      "exit code %d is not read as a diagnostic result, "
+                      "and the launcher names no report folder  <-- "
+                      "pinned defect" % want)
+            code, shown = launch([], 9)
+            check("stopped unexpectedly, with code 9" in shown,
+                  "a code the launcher does not know says the run "
+                  "stopped unexpectedly  <-- pinned defect")
+            code, shown = launch([], 70)
+            check("stopped unexpectedly" in shown,
+                  "and so does 70")
+            code, shown = launch(["--apply"])
+            check(code == 64 and "STUB RAN" not in shown
+                  and "only checks" in shown,
+                  "--apply is refused before Python starts, so the "
+                  "launcher that says it changes nothing never does  "
+                  "<-- pinned defect")
+            code, shown = launch(["--no-open", "--APPLY"])
+            check(code == 64 and "STUB RAN" not in shown,
+                  "in any letter case")
+            code, shown = launch(["--self-test"], 1)
+            check(code == 1 and "Result:" not in shown
+                  and "not a workstation check" in shown
+                  and "slowing ArcGIS Pro" not in shown
+                  and "Checking this workstation" not in shown,
+                  "a self-test through the launcher is not reported as a "
+                  "finding  <-- pinned defect")
+            code, shown = launch(["--help"])
+            check(code == 0 and "nothing needs fixing" not in shown,
+                  "and --help is not reported as a healthy machine  "
+                  "<-- pinned defect")
+            code, shown = launch(["--report", "X", "--no-open"], 1)
+            check("where --report pointed" in shown
+                  and "Reports are saved in" not in shown
+                  and "--report X --no-open" in shown,
+                  "options typed after the launcher are passed on, and "
+                  "when one is --report the launcher does not name its "
+                  "own folder  <-- pinned defect")
+
+            def variant(name, *swaps):
+                """Write a copy of the launcher with each (old, new) swapped."""
+                handle = open(launcher, "rb")
+                try:
+                    text = handle.read().decode("ascii")
+                finally:
+                    handle.close()
+                for old, new in swaps:
+                    check(old in text, "the launcher still holds %r, which "
+                          "the variant runs rewrite" % old)
+                    text = text.replace(old, new)
+                handle = open(os.path.join(bat_dir, name), "wb")
+                try:
+                    handle.write(text.encode("ascii"))
+                finally:
+                    handle.close()
+
+            # A PATH of System32 alone holds no python and no py launcher.
+            bare = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"),
+                                "System32")
+            no_pro = (
+                ("HKLM\\SOFTWARE\\ESRI\\ArcGISPro",
+                 "HKLM\\SOFTWARE\\prostall-none"),
+                ("HKCU\\Software\\ESRI\\ArcGISPro",
+                 "HKCU\\Software\\prostall-none"),
+                ("%ProgramFiles%\\ArcGIS\\Pro", "%ProgramFiles%\\prostall-none"),
+                ("%LOCALAPPDATA%\\Programs\\ArcGIS\\Pro",
+                 "%LOCALAPPDATA%\\prostall-none"))
+            variant("gate.bat", ("(3, 9)", "(99, 0)"))
+            code, shown = launch([], bat="gate.bat")
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "STUB RAN" not in shown,
+                  "a Python older than 3.9 is refused by the version gate, so "
+                  "the script never runs on it  <-- pinned defect")
+            variant("nopython.bat", *no_pro)
+            code, shown = launch([], bat="nopython.bat", path=bare)
+            check(code == 64 and "No Python 3.9 or later" in shown
+                  and "Install ArcGIS Pro or Python" in shown
+                  and "STUB RAN" not in shown,
+                  "with no Pro and no Python anywhere it says so and exits "
+                  "64  <-- pinned defect")
+            # Point the registry answer at this interpreter's folder. Only the
+            # InstallDir lookup can then reach a Python. The parentheses stop
+            # echo from adding a space to the path, as reg query never does;
+            # the caret keeps the closing one out of the for loop's own list.
+            variant("registry.bat", no_pro[2], no_pro[3],
+                    ('reg query "HKLM\\SOFTWARE\\ESRI\\ArcGISPro" /v InstallDir',
+                     "(echo InstallDir REG_SZ " + os.path.dirname(sys.executable)
+                     + "^)"),
+                    ("%PROINST%\\bin\\Python\\envs\\arcgispro-py3\\python.exe",
+                     "%PROINST%\\" + os.path.basename(sys.executable)))
+            code, shown = launch([], bat="registry.bat", path=bare)
+            check(code == 0 and "STUB RAN" in shown,
+                  "the Python is found through the registry InstallDir alone, "
+                  "with nothing on the PATH  <-- pinned defect")
+        finally:
+            shutil.rmtree(bat_dir, ignore_errors=True)
 
     # ----------------------------------- reads and renders the main run skips
     print("-" * 70)
@@ -25045,11 +28336,13 @@ def _self_test_body():
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 0)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.6", 0))])
         found = live.resolve("gisdb01")
+        # Env.resolve answers each host once per run, so each case asks a
+        # name of its own.
         socket.getaddrinfo = lookup(socket.gaierror(11001, "getaddrinfo "
                                                             "failed"))
-        missing = live.resolve("gisdb01")
+        missing = live.resolve("gisdb02")
         socket.getaddrinfo = lookup(UnicodeError("label too long"))
-        unencodable = live.resolve("gisdb01")
+        unencodable = live.resolve("gisdb03")
     finally:
         socket.getaddrinfo = real_lookup
     check(found[0] == ["10.0.0.5", "10.0.0.6"] and found[2] is None,
@@ -26275,6 +29568,12 @@ def _self_test_body():
 # =============================================================================
 
 USAGE_ERROR = 64
+# prostall stopped on a bug of its own. Not 1: 1 means performance findings,
+# and a wrapper that reads it must not take a crash for a diagnosis.
+UNEXPECTED_ERROR = 70
+ISSUES_URL = "https://github.com/uhsear/prostall/issues"
+# The oldest Python prostall runs on. prostall.bat applies the same floor.
+MIN_PYTHON = (3, 9)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -26350,8 +29649,10 @@ def _parse(argv):
                     help="port for the geodatabase probe (default %d)"
                          % SDE_PORT)
     ap.add_argument("--portal", metavar="HOST", default=PORTAL,
-                    help="TCP-probe this portal host on 443. Without it the "
-                         "probe is skipped.")
+                    help="TCP-probe this portal host on 443, check the hosts "
+                         "its certificate names for revocation (PF-40), and "
+                         "fetch a PAC script if Windows has one (PF-35). "
+                         "Without it all three are skipped.")
     ap.add_argument("--timeout", type=int, default=TIMEOUT_MS, metavar="MS",
                     help="bound on each network probe in milliseconds "
                          "(default %d)" % TIMEOUT_MS)
@@ -26362,8 +29663,48 @@ def _parse(argv):
     return ap.parse_args(argv)
 
 
+def python_problem(version=None):
+    """Why this Python cannot run prostall, or None."""
+    version = tuple((sys.version_info if version is None else version)[:2])
+    if version >= MIN_PYTHON:
+        return None
+    return ("prostall needs Python %d.%d or later and this is Python %d.%d. "
+            "Run it with ArcGIS Pro's own Python, or use prostall.bat, which "
+            "finds one." % (MIN_PYTHON + version))
+
+
 def main(argv=None):
-    args = _parse(sys.argv[1:] if argv is None else argv)
+    """Run prostall. Returns the exit code.
+
+    Anything this tool did not foresee ends as UNEXPECTED_ERROR with one line
+    saying so and where to report it. An uncaught traceback would exit 1, the
+    code for performance findings, and a wrapper would read a crash as a result.
+    """
+    problem = python_problem()
+    if problem:
+        print("error: %s" % problem, file=sys.stderr)
+        return USAGE_ERROR
+    argv = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return _main(argv)
+    except Exception as exc:
+        if "--verbose" in argv:
+            import traceback
+            traceback.print_exc()
+        print("error: prostall stopped unexpectedly (%s: %s), so this run has "
+              "no result. Report it at %s%s."
+              % (type(exc).__name__, exc, ISSUES_URL,
+                 "" if "--verbose" in argv else ", and add --verbose to get "
+                 "the trace"), file=sys.stderr)
+        if "--apply" in argv:
+            print("error: --apply was given, so a fix may already have been "
+                  "made. Run prostall again without it to see the current "
+                  "state.", file=sys.stderr)
+        return UNEXPECTED_ERROR
+
+
+def _main(argv):
+    args = _parse(argv)
 
     # The self-test wins over everything. A test run must never be able to
     # reach a real machine, whatever else is on the command line.
@@ -26420,33 +29761,40 @@ def main(argv=None):
 
     # With --json, stdout is one document and nothing else.
     out = sys.stderr if args.json else sys.stdout
+    # Every output that was asked for is tried, and each failure is named, so
+    # one bad path does not cost the others or hide what was written.
+    html_path = None
+    failures = 0
     if args.html:
         try:
             html_path = write_html(document, args.html)
         except (OSError, IOError) as exc:
-            print("error: could not write the HTML report: %s" % exc,
-                  file=sys.stderr)
-            return USAGE_ERROR
-        print("", file=out)
-        print("  web page : %s" % html_path, file=out)
+            print("error: could not write the HTML report at %s: %s"
+                  % (args.html, reason_of(exc)), file=sys.stderr)
+            failures += 1
+        else:
+            print("", file=out)
+            print("  web page : %s" % html_path, file=out)
 
     if args.report:
-        try:
-            paths = write_report(document, args.report, args.verbose)
-        except (OSError, IOError) as exc:
-            print("error: could not write the report: %s" % exc,
+        written, failed = write_report(document, args.report, args.verbose)
+        if written:
+            print("", file=out)
+            for path in written:
+                print("  report : %s" % path, file=out)
+            print("  Diff the JSON against a known-good workstation to "
+                  "isolate what is different about this one.", file=out)
+        for path, why in failed:
+            print("error: could not write the report at %s: %s" % (path, why),
                   file=sys.stderr)
-            return USAGE_ERROR
-        print("", file=out)
-        for path in paths:
-            print("  report : %s" % path, file=out)
-        print("  Diff the JSON against a known-good workstation to isolate "
-              "what is different about this one.", file=out)
-        if not args.html:
-            html_path = paths[2]
+        failures += len(failed)
+        if html_path is None:
+            html_path = ([p for p in written if p.endswith(".html")]
+                         or [None])[0]
 
     # One page opens, even when both --html and --report wrote one.
-    if (args.html or args.report) and OPEN_HTML and not args.no_open:
+    if (html_path and (args.html or args.report) and OPEN_HTML
+            and not args.no_open):
         why = env.open_file(html_path)
         if why:
             print("  Could not open the web page automatically (%s). Open "
@@ -26454,7 +29802,7 @@ def main(argv=None):
         else:
             print("  Opened the web page in your browser.", file=out)
 
-    return exit_code(document["checks"])
+    return USAGE_ERROR if failures else exit_code(document["checks"])
 
 
 if __name__ == "__main__":
