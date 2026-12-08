@@ -8046,7 +8046,7 @@ def self_test():
                   and len(strip_extended(found[0].path)) > 300,
                   "the real reader lists a file under a folder longer than "
                   "300 characters through the prefix  <-- pinned defect")
-        else:
+        else:  # pragma: no cover - POSIX hosts only, coverage runs on Windows
             check(True, "the long-path listing is Windows-only and is "
                         "skipped on this host")
     finally:
@@ -8082,7 +8082,7 @@ def self_test():
                 made = made and subprocess.call(
                     ["cmd", "/c", "mklink", "/J", link, lk_far],
                     stdout=open(os.devnull, "w")) == 0
-            else:
+            else:  # pragma: no cover - POSIX hosts only
                 os.symlink(lk_far, link)
         check(made, "the test built two real links")
         listed = dict((e.name, e) for e in Env().scan(lk_proj, depth=1)[0])
@@ -8109,15 +8109,14 @@ def self_test():
                   and lk_links[0] not in LinkedEnv.scanned,
                   "PF-56 lists a real geodatabase but not a junction named "
                   ".gdb  <-- pinned defect")
-        else:
+        else:  # pragma: no cover - POSIX hosts only
             # The probe reads Windows paths: it turns every slash into a
             # backslash, which a POSIX folder walk cannot open.
             check(True, "the PF-56 link listing is Windows-only and is "
                         "skipped on this host")
     finally:
-        for link in lk_links:
-            if os.path.lexists(link):
-                (os.rmdir if os.name == "nt" else os.unlink)(link)
+        for link in filter(os.path.lexists, lk_links):
+            (os.rmdir if os.name == "nt" else os.unlink)(link)
         shutil.rmtree(lk_root)
 
     # the rarer branches of the same checks
