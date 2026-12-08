@@ -4,32 +4,34 @@ r"""Diagnose why ArcGIS Pro is slow on this workstation, and never report a find
 An editor says Pro takes five minutes to open, hangs mid-edit, and sometimes
 their saved edits are gone. There is no error message. The causes are spread
 across the registry, the filesystem, OneDrive's redirection state, Offline
-Files and the per-app GPU preference, and no single pane shows them together.
+Files and the per-app GPU preference. No single pane shows them together.
 The deeper problem is the diagnostic itself. A check that prints a verdict on
-something it never measured teaches the operator to distrust the whole report,
-and the report is the only thing standing between them and a rebuild.
+something it never measured teaches the operator to distrust the whole report.
+And the report is the only thing standing between them and a rebuild.
 
 ArcGIS Pro ships a Diagnostic Monitor, and it is the right tool for what it
-does: it traces Pro from inside the process, timestamps every event, and hands
+does. It traces Pro from inside the process, timestamps every event, and hands
 Esri support a log they can read. It cannot see the workstation. Known Folder
-Move, a dehydrated project file, Offline Files, the GPU Windows chose, the
-storage class of the project folder - all of that is outside the process, and a
+Move, a dehydrated project file and Offline Files are outside the process. So
+are the GPU Windows chose and the storage class of the project folder. A
 session that never finished opening produces no trace at all. That is the gap
 this fills, from the outside, before the case is opened.
 
 Check by default. A plain run reads and prints. --apply is the only path that
-changes machine state, every applied change prints its own undo, and nothing
+changes machine state. Every applied change prints its own undo, and nothing
 here deletes anything. By default a run contacts the portal (ArcGIS Online,
-or the one --portal names), the revocation hosts its certificate names (PF-40),
-a PAC script address if Windows has one (PF-35), and up to three database
-servers named in your .sde connection files (only SERVER and INSTANCE are read,
-never a credential). --offline contacts no host.
+or the one --portal names). It also contacts the revocation hosts its
+certificate names (PF-40), and a PAC script address if Windows has one (PF-35).
+It contacts up to three database servers named in your .sde connection files.
+Only SERVER and INSTANCE are read, never a credential. --offline contacts no
+host.
 The one exception is a folder Pro already uses that lives on a share. These
-folders are a project, an add-in folder, TEMP, the cache, the log folder, the
-administrator settings folder, a start-up configuration folder, a redirected
-AppData folder, a conda environment folder or a folder a GIS variable such as
-GDAL_DATA names. Reading one crosses the network, as Pro does. PF-03 times one
-listing of a project folder there.
+folders are a project, an add-in folder, TEMP, the cache and the log folder.
+They are also the administrator settings folder, a start-up configuration
+folder and a redirected AppData folder. The last are a conda environment
+folder and a folder a GIS variable such as GDAL_DATA names. Reading one
+crosses the network, as Pro does. PF-03 times one listing of a project folder
+there.
 Each such read has a 5-second deadline. A share that missed it is not asked
 again in the run.
 
@@ -41,15 +43,19 @@ again in the run.
     python prostall.py --apply
     python prostall.py --no-elevate
 
-Defender hides its exclusions from a normal user, so PF-17 starts ONE helper
-through the Windows admin prompt (UAC) that only runs Get-MpPreference and
-writes the exclusions to a temporary file. The rest of prostall stays a normal
-user. Decline the prompt, or give --no-elevate, and PF-17 stays Info.
+Defender hides its exclusions from a normal user. So PF-17 starts ONE helper
+through the Windows admin prompt (UAC). That helper only runs Get-MpPreference
+and writes the exclusions to a temporary file. The rest of prostall stays a
+normal user. Decline the prompt, or give --no-elevate, and PF-17 stays Info.
 
-Exit codes: 0 nothing to act on, 1 performance findings only, 2 at least one
-finding bearing on lost edits, 3 no finding but nothing was determined either,
-64 usage error, an unsupported Python, or a report that could not be written,
-70 prostall itself stopped on an unexpected error and produced no result.
+Exit codes:
+
+    0   nothing to act on
+    1   performance findings only
+    2   at least one finding bearing on lost edits
+    3   no finding, but nothing was determined either
+    64  usage error, an unsupported Python, or a report that could not be written
+    70  prostall itself stopped on an unexpected error and produced no result
 """
 
 from __future__ import print_function
@@ -25804,10 +25810,11 @@ def _self_test_body():
           "the help gives the --sde-port and --timeout ranges that exit 64 "
           "enforces  <-- pinned defect")
     for told in (" ".join(out.split()), " ".join(__doc__.split())):
-        check("an add-in folder, TEMP, the cache, the log folder, the "
-              "administrator settings folder, a start-up configuration "
-              "folder, a redirected AppData folder, a conda environment "
-              "folder or a folder a GIS variable such as GDAL_DATA names"
+        check("These folders are a project, an add-in folder, TEMP, the "
+              "cache and the log folder. They are also the administrator "
+              "settings folder, a start-up configuration folder and a "
+              "redirected AppData folder. The last are a conda environment "
+              "folder and a folder a GIS variable such as GDAL_DATA names."
               in told,
               "the help and the module docstring name every folder on a share "
               "that is read unasked, not only a project folder  "
@@ -34376,7 +34383,7 @@ def _self_test_body():
     readme_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "README.md")
     if not os.path.isfile(readme_path):
-        skip(9, "README.md is not beside this copy of prostall.py")
+        skip(10, "README.md is not beside this copy of prostall.py")
     else:
         readme_start = tally()
         handle = open(readme_path, "rb")
@@ -34453,7 +34460,17 @@ def _self_test_body():
               "the README states the real check count, no stale intro "
               "wording, and lists the folders read on a share once  "
               "<-- pinned defect")
-        ran(readme_start, 9, "the README block")
+        sample = ("# Title\n\nShort one. " + "word " * 30 + "\n"
+                  + "word " * 14 + "end.\n```\n" + "code " * 50 + "\n```\n"
+                  + "| a | " + "cell " * 41 + "|\n- item " + "w " * 36
+                  + "\n- item two\n")
+        too_long = long_sentences(readme)
+        check(too_long == [] and [len(s.split()) for s in
+                                  long_sentences(sample)] == [45, 41],
+              "the README has no sentence over 40 words; a table row is "
+              "checked cell by cell and a code block is skipped  [%s]  "
+              "<-- pinned defect" % " / ".join(s[:60] for s in too_long))
+        ran(readme_start, 10, "the README block")
 
     # ------------------------------------------------------- the harness itself
     print("-" * 70)
@@ -34828,21 +34845,21 @@ def _parse(argv):
         description="Diagnose why ArcGIS Pro is slow on this workstation, and "
                     "never report a finding the machine did not produce.",
         epilog="Check by default. Without --apply nothing on the machine "
-               "changes. By default the hosts contacted are the portal "
-               "(ArcGIS Online unless --portal names another), the "
-               "revocation hosts its certificate names, and the database "
-               "servers named in your .sde connection files (up to three; "
-               "only SERVER and INSTANCE are read, never a credential). "
-               "--offline contacts no host. Prostall also reads a folder "
-               "Pro already uses that lives on a share. These folders are "
-               "a project, an "
-               "add-in folder, TEMP, the cache, the log folder, the "
-               "administrator settings folder, a start-up configuration "
-               "folder, a redirected AppData folder, a conda environment "
-               "folder or a folder a GIS variable such as GDAL_DATA names. "
-               "On Windows without administrator rights it asks Windows "
-               "once (a UAC prompt) to read Defender's exclusion list, and "
-               "--no-elevate skips that prompt.")
+               "changes. By default prostall contacts the portal (ArcGIS "
+               "Online unless --portal names another). It also contacts "
+               "the revocation hosts the portal's certificate names. It "
+               "contacts up to three database servers named in your .sde "
+               "connection files. Only SERVER and INSTANCE are read, never "
+               "a credential. --offline contacts no host. Prostall also "
+               "reads a folder Pro already uses that lives on a share. "
+               "These folders are a project, an add-in folder, TEMP, the "
+               "cache and the log folder. They are also the administrator "
+               "settings folder, a start-up configuration folder and a "
+               "redirected AppData folder. The last are a conda "
+               "environment folder and a folder a GIS variable such as "
+               "GDAL_DATA names. On Windows without administrator rights "
+               "it asks Windows once (a UAC prompt) to read Defender's "
+               "exclusion list. --no-elevate skips that prompt.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     ap.add_argument("--verbose", action="store_true",
@@ -34852,8 +34869,8 @@ def _parse(argv):
                     help="print the report as JSON instead of the console form")
     ap.add_argument("--report", metavar="DIR", default=REPORT_DIR,
                     help="write the text, JSON and HTML reports into this "
-                         "directory, and open the HTML report in your "
-                         "browser unless --no-open is given. "
+                         "directory. Open the HTML report in your browser "
+                         "unless --no-open is given. "
                          "Without it or --html, nothing is written anywhere.")
     ap.add_argument("--html", metavar="FILE", default=HTML_FILE,
                     help="also write the report as a web page to this file, "
@@ -34877,9 +34894,9 @@ def _parse(argv):
                     help="port for the geodatabase probe, 1 to 65535 "
                          "(default %d)" % SDE_PORT)
     ap.add_argument("--portal", metavar="HOST", default=PORTAL,
-                    help="TCP-probe this portal host on 443, check the hosts "
-                         "its certificate names for revocation (PF-40), and "
-                         "fetch a PAC script if Windows has one (PF-35). "
+                    help="TCP-probe this portal host on 443. Check the hosts "
+                         "its certificate names for revocation (PF-40). "
+                         "Fetch a PAC script if Windows has one (PF-35). "
                          "Without it the portal is ArcGIS Online "
                          "(www.arcgis.com), Pro's default.")
     ap.add_argument("--offline", action="store_true", default=OFFLINE,
@@ -34892,9 +34909,39 @@ def _parse(argv):
     ap.add_argument("--apply", action="store_true",
                     help="run the gated fixes. Off by default. Each one is "
                          "refused unless its check found a problem (Warn or "
-                         "Fail), prints its own undo, and never deletes "
+                         "Fail). Each prints its own undo and never deletes "
                          "anything.")
     return ap.parse_args(argv)
+
+
+def long_sentences(markdown, limit=40):
+    """The sentences in a Markdown text that have more than limit words.
+
+    Fenced code is skipped. A table row is checked cell by cell. A blank line,
+    a heading, a list item, a fence or a table row ends a sentence, so list
+    items without a full stop are not read as one sentence.
+    """
+    found, block, fenced = [], [], False
+
+    def flush(pieces):
+        for piece in pieces:
+            for sentence in re.split(r"(?<=[.!?])\s+", piece):
+                if len(sentence.split()) > limit:
+                    found.append(" ".join(sentence.split()))
+
+    for line in markdown.splitlines() + [""]:
+        text = line.strip()
+        if (fenced or not text or text[0] in "#|" or text.startswith("```")
+                or re.match(r"([-*]|\d+\.)\s", text)):
+            flush([" ".join(block)])
+            block = []
+        if text.startswith("```"):
+            fenced = not fenced
+        elif text.startswith("|") and not fenced:
+            flush(text.strip("|").split("|"))
+        elif not fenced:
+            block.append(text)
+    return found
 
 
 def python_problem(version=None):
