@@ -130,8 +130,13 @@ PORTAL_LATENCY_WARN_MS = 1500   # a portal over the WAN is allowed to be slower
 MIN_MEMORY_GB = 16.0            # below this, enterprise SDE editing pages
 MEMORY_RESERVED_GB = 1.0        # usable memory reads this far under installed
 LOW_FREE_MEMORY_GB = 2.0
-MIN_FREE_DISK_GB = 20.0
+# Esri's minimum free disk for Pro, and the most its temporary visualization
+# cache "can consume ... in the user-selected location" (system requirements
+# page, "latest"; UNCONFIRMED for 3.8 specifically). Whether Esri's GB means
+# GiB is UNCONFIRMED: GiB is this tool's convention, so 32.0 exactly passes.
+MIN_FREE_DISK_GB = 32.0
 MIN_FREE_DISK_PCT = 10.0
+DISK_NETWORK_TIMEOUT = 5.0      # seconds; a dead share must not hang the run
 CACHE_BIG_BYTES = 2 * 1024 ** 3
 CACHE_BIG_FILES = 20000
 CACHE_STALE_DAYS = 30
@@ -1184,59 +1189,97 @@ def decide_placeholders(roots, inspected, placeholders, truncated=False):
         expected="No dehydrated items.", paths=list(roots))
 
 
-def decide_offline_files(policy_value):
+def decide_offline_files(policy_value, cim=None, error=None):
     """DL-08. The Offline Files (CSC) client-side cache.
 
     Deliberately not the CSC service start value. That minifilter is
     boot-started on stock Windows whether or not the cache is enabled, so
     reading it as a stand-in reported the cache ENABLED and raised a warning on
     a machine whose cache was off - and it only ever ran on the one path where
-    nobody could cross-check it, on a check that bears on data loss. Only the
-    policy value states intent, so an unset policy is reported as unknown.
+    nobody could cross-check it, on a check that bears on data loss.
+
+    Two things state the truth. The policy value states intent. The
+    Win32_OfflineFilesCache instance states the running cache: Enabled is the
+    configured state, Active the running one, and Enabled without Active means
+    a restart is pending. cim is that instance as {"Enabled": bool, "Active":
+    bool}, or None when it could not be read, with the reason in error. Both
+    unread is unknown, never a pass. Behaviour on a Server SKU without the
+    feature is UNCONFIRMED, and it reads as unread.
     """
     title = "Windows Offline Files"
-    if policy_value is None:
+    measured = (isinstance(cim, dict)
+                and isinstance(cim.get("Enabled"), bool)
+                and isinstance(cim.get("Active"), bool))
+    policy_on = policy_value is not None and bool(policy_value)
+    lines = ["Offline Files policy (NetCache, Enabled): %s"
+             % ("<absent>" if policy_value is None else policy_value)]
+    if measured:
+        lines.append("Win32_OfflineFilesCache: Enabled = %s, Active = %s"
+                     % (cim["Enabled"], cim["Active"]))
+    else:
+        lines.append("Win32_OfflineFilesCache: not read (%s)"
+                     % (error or "no instance was returned"))
+    active = measured and cim["Active"]
+    if policy_on or active:
+        if active:
+            result = ("Offline Files is running. Windows may keep its own "
+                      "copies of files from network drives.")
+        else:
+            result = ("Offline Files is turned on. Windows may keep its own "
+                      "copies of files from network drives.")
+        return dict(
+            cid="DL-08", category="Network", dataloss=True, status="Warn",
+            title=title, result=result, observed=lines,
+            expected="Disabled. A cached copy of a geodatabase component file "
+                     "can be served to Pro while the share holds a newer one.",
+            impact="Pro can be handed an old copy of a geodatabase file, or "
+                   "have its writes held back. Both look exactly like lost "
+                   "edits.",
+            fix="Ask IT to turn off Offline Files for the GIS network shares "
+                "(Control Panel > Sync Center > Manage offline files). It is "
+                "a machine-wide setting that other work may rely on, so "
+                "prostall does not change it.")
+    if measured and cim["Enabled"]:
         return dict(
             cid="DL-08", category="Network", dataloss=True, status="Info",
-            measured=False, title=title,
-            result="Could not check: no Offline Files policy is set, so "
-                   "whether it is on is unknown.",
-            observed="No Offline Files policy value is set, so the cache state "
-                     "could not be determined. The CSC service start value is "
-                     "not used as a stand-in: it is boot-started on stock "
-                     "Windows regardless of the cache, and inferring from it "
-                     "produced a false warning.",
-            expected="Offline Files disabled where geodatabases are accessed.",
-            fix="Open Control Panel > Sync Center > Manage offline files and "
-                "see whether Offline Files is enabled.")
-    enabled = bool(policy_value)
-    if not enabled:
+            title=title,
+            result="Offline Files is turned on but not running yet. A restart "
+                   "is needed before it takes effect.",
+            observed=lines,
+            expected="Disabled.",
+            fix="If Offline Files should be off, ask IT to turn it off before "
+                "the next restart.")
+    if measured or policy_value is not None:
         return dict(
             cid="DL-08", category="Network", dataloss=True, status="Pass",
             title=title,
             result="Offline Files is turned off.",
-            observed="The Offline Files cache is disabled by policy (value "
-                     "%s)." % policy_value,
+            observed=lines,
             expected="Disabled.")
     return dict(
-        cid="DL-08", category="Network", dataloss=True, status="Warn",
-        title=title,
-        result="Offline Files is turned on. Windows may keep its own copies "
-               "of files from network drives.",
-        observed="The Offline Files cache is ENABLED by policy (value %s)."
-                 % policy_value,
-        expected="Disabled. A cached copy of a geodatabase component file can "
-                 "be served to Pro while the share holds a newer one.",
-        impact="Pro can be handed an old copy of a geodatabase file, or have "
-               "its writes held back. Both look exactly like lost edits.",
-        fix="Ask IT to turn off Offline Files for the GIS network shares "
-            "(Control Panel > Sync Center > Manage offline files). It is a "
-            "machine-wide setting that other work may rely on, so prostall "
-            "does not change it.")
+        cid="DL-08", category="Network", dataloss=True, status="Info",
+        measured=False, title=title,
+        result="Could not check: no Offline Files policy is set and Windows "
+               "did not report the cache state, so whether it is on is "
+               "unknown.",
+        observed=lines + [
+            "The CSC service start value is not used as a stand-in: it is "
+            "boot-started on stock Windows regardless of the cache, and "
+            "inferring from it produced a false warning."],
+        expected="Offline Files disabled where geodatabases are accessed.",
+        fix="Open Control Panel > Sync Center > Manage offline files and "
+            "see whether Offline Files is enabled.")
 
 
-def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
+def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
+                 helpers=()):
     """DL-09. Crash artefacts, and the honest reading of finding none.
+
+    helpers: (prefix, count, newest_epoch, total_bytes) for dumps that other
+    Esri processes wrote beside Pro's own. They are listed and never counted:
+    the status comes from dumps and recent alone. That a helper dump is not a
+    Pro crash is UNCONFIRMED, so the line says it is not counted rather than
+    that it is harmless.
 
     No dump is not health. Ending a hang with Task Manager writes no minidump
     at all, and per-process dump collection is off by default, so absence of a
@@ -1251,6 +1294,11 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
     title = "ArcGIS Pro crash files"
     if total is None:
         total = len(dumps)
+    extra = ["%s: %d dump%s (%s), newest %s (Esri documents ErrorReports as "
+             "the dump location; helper dumps are not counted as Pro crashes)"
+             % (prefix, count, "" if count == 1 else "s", format_bytes(size),
+                stamp(newest)[:10])
+             for prefix, count, newest, size in helpers]
     if dumps:
         return dict(
             cid="DL-09", category="ArcGISPro", dataloss=True,
@@ -1261,7 +1309,7 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
             observed=(list(dumps) if total <= len(dumps) else
                       list(dumps) + ["%d more not listed (the newest %d are "
                                      "shown)" % (total - len(dumps),
-                                                 len(dumps))]),
+                                                 len(dumps))]) + extra,
             expected="No recent ArcGIS Pro dump. A dump timestamped inside an "
                      "editing window is the moment the session died.",
             impact="Each crash file marks the moment Pro crashed. Compare the "
@@ -1274,7 +1322,7 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None):
         title=title,
         result="No crash files found. This does not rule out a crash: "
                "closing a frozen Pro from Task Manager leaves no crash file.",
-        observed=wer_lines,
+        observed=list(wer_lines) + extra,
         expected="Dump collection configured for ArcGISPro.exe before the next "
                  "hang, so there is an artefact to timestamp.",
         impact="Without a crash file there is no record of when Pro died.",
@@ -1683,21 +1731,36 @@ def cache_target_problem(path, shell_folders, names):
 
 
 def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
-                  stale_files, problem=None):
+                  stale_files, problem=None, default=None, newest=None):
     """PF-06. The local display and geoprocessing cache.
 
     Not a data-loss cause. It is the one folder that grows unattended and that
     Pro does not reliably purge, so it is the cheapest thing to fix first.
     problem is why cache_target_problem refused the folder: the check still
     reports, but it offers no fix and no script that would rename it.
+
+    default: the default cache folder, when Cache Path points somewhere else,
+    as {"path", "bytes", "files", "newest", "limited"} (newest is an epoch).
+    newest is the newest file in the configured cache, or None when it holds
+    none. A default holding data and older than the configured cache is a
+    folder Pro abandoned. It is reported as Info on a cache that would
+    otherwise pass, and only as a line on a Warn or an absent cache. A scan
+    that hit its limit cannot say which file is newest, so it never reports
+    the folder as abandoned.
     """
     title = "Pro local cache"
+    extra = []
+    if default and default["files"]:
+        extra.append("Default cache %s: %s%s in %d files; newest %s"
+                     % (default["path"], "at least " if default["limited"]
+                        else "", format_bytes(default["bytes"]),
+                        default["files"], stamp(default["newest"])))
     if not exists:
         return dict(
             cid="PF-06", category="Cache", status="Info",
             title=title,
             result="There is no local cache folder yet.",
-            observed="%s  <absent>" % path,
+            observed=["%s  <absent>" % path] + extra,
             expected="Present, modest and self-clearing.", paths=[path])
     big, stale, ratio = cache_triggers(total_bytes, files, cache_files,
                                        stale_files)
@@ -1724,10 +1787,22 @@ def decide_caches(path, exists, total_bytes, files, oldest, cache_files,
     if problem:
         observed.append("not safe to move aside: %s" % problem)
     status = "Warn" if (big or stale) else "Pass"
+    unused = (status == "Pass" and extra and newest is not None
+              and not default["limited"] and default["newest"] < newest)
+    if unused:
+        return dict(
+            cid="PF-06", category="Cache", status="Info", title=title,
+            result="%s The old default cache at %s (%s) is no longer used."
+                   % (result, default["path"], format_bytes(default["bytes"])),
+            observed=observed + extra, paths=[path],
+            expected="One cache folder, the one Pro is set to use.",
+            fix="Pro no longer writes to the old default cache. With Pro "
+                "closed you can delete that folder yourself. prostall does "
+                "not delete it.")
     return dict(
         cid="PF-06", category="Cache", status=status,
         title=title, result=result, paths=[path],
-        observed=observed,
+        observed=observed + extra,
         expected="A display and geoprocessing cache Pro is actually reusing, "
                  "not months of orphaned cache files. Pro does not reliably "
                  "purge these.",
@@ -1916,54 +1991,105 @@ def decide_memory(total_gb, free_gb):
         fix=fix)
 
 
-def decide_disk(volumes):
-    """PF-13. Free space on the system volume and on any local project volume.
+def _volume_label(name, roles):
+    """A volume and the reasons Pro writes there, such as "C: (system, TEMP)"."""
+    return "%s (%s)" % (name, ", ".join(roles)) if roles else name
 
-    volumes: (name, total_bytes, free_bytes).
+
+def decide_disk(volumes, unread=()):
+    """PF-13. Free space on every volume Pro writes to.
+
+    volumes: (name, total_bytes, free_bytes, roles), one per volume with its
+    roles merged, such as ["system", "install", "TEMP"]. unread: (name, roles)
+    for a volume that could not be read. It is named and never counted as
+    enough: an unread volume is not a full one, and it is not an empty one.
+
+    The 10% floor is kept on purpose. It catches a large volume that is nearly
+    full while still showing more than the minimum, and the 32 GB floor alone
+    does not.
+
+    The figure is what Windows reports to this user, so on a share it can be
+    a quota and not the disk.
     """
     title = "Free disk space"
+    expected = ("At least %.0f GB and %.0f%% free on every volume Pro writes "
+                "to: the system drive, the install, the cache, TEMP, the "
+                "conda environments and any local project. The figure is "
+                "what Windows reports free for this user, so on a share it "
+                "can be a quota."
+                % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT))
     if not volumes:
         return dict(
             cid="PF-13", category="Hardware", status="Info", measured=False,
             title=title,
             result="Could not check: no drive could be read.",
             observed="No volume could be read, so free space was not measured "
-                     "this run.",
-            expected="At least %.0f GB and %.0f%% free."
-                     % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT),
+                     "this run." + "".join(
+                         ["\n%s  not measured" % _volume_label(n, r)
+                          for n, r in unread]),
+            expected=expected,
             fix="Check free space in File Explorer > This PC.")
     lines = []
     low = []
-    for name, total, free in volumes:
+    low_roles = []
+    for name, total, free, roles in volumes:
         free_gb = free / float(1024 ** 3)
         total_gb = total / float(1024 ** 3)
         pct = (100.0 * free / total) if total else 0.0
+        label = _volume_label(name, roles)
         lines.append("%s %.2f GB free of %.2f GB (%.1f%%)"
-                     % (name, free_gb, total_gb, pct))
-        floors = []
+                     % (label, free_gb, total_gb, pct))
+        why = []
         if free_gb < MIN_FREE_DISK_GB:
-            floors.append("%.0f GB" % MIN_FREE_DISK_GB)
+            why.append("under the %.0f GB minimum" % MIN_FREE_DISK_GB)
         if pct < MIN_FREE_DISK_PCT:
-            floors.append("%.0f%%" % MIN_FREE_DISK_PCT)
-        if floors:
-            low.append("%s has %.1f GB free, %.1f%% of the drive (at least %s "
-                       "is recommended)" % (name.rstrip("\\"), free_gb, pct,
-                                            " and ".join(floors)))
-    return dict(
-        cid="PF-13", category="Hardware", status="Warn" if low else "Pass",
-        title=title,
-        result=("Low disk space: %s." % "; ".join(low) if low else
-                "Enough free disk space on every drive checked."),
-        observed=lines,
-        expected="At least %.0f GB and %.0f%% free on the volume holding the "
-                 "caches, the scratch workspace and any local project."
-                 % (MIN_FREE_DISK_GB, MIN_FREE_DISK_PCT),
-        impact="" if not low else
-               "Pro needs free space for its cache and for geoprocessing. A "
-               "nearly full drive makes it slow and can make it freeze.",
-        fix="" if not low else
-            "Free up space. Start with Pro's local cache (PF-06) and old "
-            "session folders (PF-07), which grow on their own.")
+            why.append("under %.0f%% free" % MIN_FREE_DISK_PCT)
+        if why:
+            low.append("%s has %.1f GB free (%.1f%%), %s"
+                       % (_volume_label(name.rstrip("\\"), roles), free_gb,
+                          pct, " and ".join(why)))
+            low_roles.extend(roles)
+    for name, roles in unread:
+        lines.append("%s  not measured: it could not be read"
+                     % _volume_label(name, roles))
+    if low:
+        hints = []
+        if "cache" in low_roles:
+            hints.append("Pro's local cache (PF-06)")
+        if "TEMP" in low_roles:
+            hints.append("old session folders (PF-07)")
+        status = "Warn"
+        result = ("Low disk space: %s." % "; ".join(low))
+        impact = ("A nearly full volume that Pro writes to makes it slow and "
+                  "can make it freeze."
+                  + (" Pro's display cache is written there."
+                     if "cache" in low_roles else "")
+                  + (" Geoprocessing scratch files are written there."
+                     if "TEMP" in low_roles else ""))
+        fix = ("Free up space on the volume named above."
+               + (" Start with %s, which grow on their own."
+                  % " and ".join(hints) if hints else ""))
+        measured = True
+    elif unread:
+        status = "Info"
+        measured = False
+        result = ("Not every volume Pro writes to could be read: %s. The ones "
+                  "that were read have enough free space."
+                  % "; ".join([_volume_label(n, r) for n, r in unread]))
+        impact = ""
+        fix = "Check free space on the unread volume in File Explorer > This PC."
+    else:
+        status = "Pass"
+        measured = True
+        result = "Enough free disk space on every volume Pro writes to."
+        impact = ""
+        fix = ""
+    check = dict(cid="PF-13", category="Hardware", status=status, title=title,
+                 result=result, observed=lines, expected=expected,
+                 impact=impact, fix=fix)
+    if not measured:
+        check["measured"] = False
+    return check
 
 
 def decide_power_plan(guid, name):
@@ -3472,14 +3598,29 @@ class Env(object):
         except Exception:
             return None, None
 
-    def disk(self, root):
-        """(total_bytes, free_bytes) for a volume, or None."""
-        try:
-            import shutil
-            usage = shutil.disk_usage(root)
-            return usage.total, usage.free
-        except Exception:
-            return None
+    def disk(self, root, timeout=None):
+        """(total_bytes, free_bytes) for a volume, or None.
+
+        With a timeout in seconds the read runs on a thread that is given up
+        on: a mapped drive whose server has gone can otherwise block the whole
+        run for as long as Windows takes to give up, which is not short.
+        """
+        def read():
+            try:
+                import shutil
+                usage = shutil.disk_usage(root)
+                return usage.total, usage.free
+            except Exception:
+                return None
+        if timeout is None:
+            return read()
+        import threading
+        box = []
+        worker = threading.Thread(target=lambda: box.append(read()))
+        worker.daemon = True
+        worker.start()
+        worker.join(timeout)
+        return box[0] if box else None
 
     def power_plan(self):
         """(guid, name) of the active power scheme, or (None, None)."""
@@ -3641,6 +3782,18 @@ class Env(object):
             "DirectoryCacheLifetime = $c.DirectoryCacheLifetime; "
             "FileInfoCacheLifetime = $c.FileInfoCacheLifetime; "
             "SessionTimeout = $c.SessionTimeout}")
+
+    def offline_files(self):
+        """The Offline Files cache state DL-08 reads, or (None, reason).
+
+        A null instance (the feature is not installed) prints null, so it
+        comes back as (None, None) and never as an Enabled = False answer
+        invented from an empty object.
+        """
+        return self._powershell_json(
+            "$c = Get-CimInstance Win32_OfflineFilesCache; if ($null -eq $c) "
+            "{ 'null' } else { ConvertTo-Json -Compress -InputObject "
+            "@{Enabled = [bool]$c.Enabled; Active = [bool]$c.Active} }")
 
     def events(self, log, query, count):
         """(XML text, None) or (None, reason) for one bounded event query.
@@ -4054,14 +4207,14 @@ def probe_placeholders(env, facts):
 def probe_offline_files(env, facts):
     value = env.reg(r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache",
                     "Enabled")
-    return decide_offline_files(value)
+    cim, error = env.offline_files()
+    return decide_offline_files(value, cim, error)
 
 
 def probe_crash(env, facts):
     local = env.getenv("LOCALAPPDATA") or ""
     now = env.now()
-    dumps = []
-    recent = 0
+    found = []
     for root in (ntpath.join(local, "ESRI", "ErrorReports"),
                  ntpath.join(local, "CrashDumps")):
         entries, _, _ = env.scan(root, depth=2, limit=500)
@@ -4073,10 +4226,30 @@ def probe_crash(env, facts):
                 continue
             if "arcgis" not in e.name.lower() and "esri" not in root.lower():
                 continue
-            dumps.append("%s  %s  %s" % (stamp(e.mtime), format_bytes(e.size),
-                                         e.path))
-            if (now - e.mtime) / 86400.0 <= CRASH_RECENT_DAYS:
-                recent += 1
+            found.append(e)
+    # A separate pass, never a primary root: Esri's helper processes (the
+    # sharing server, for one) write dumps here too, and counting those as Pro
+    # crashes turned a quiet machine into a Warn. Only ArcGISPro_*.dmp, or a
+    # dump named for Pro alone, is Pro's own.
+    groups = {}
+    entries, _, _ = env.scan(ntpath.join(local, "ESRI", "ArcGISPro"), depth=1,
+                             limit=500)
+    for e in entries:
+        if e.isdir or not e.name.lower().endswith(".dmp"):
+            continue
+        stem = e.name[:-4]
+        if e.name.lower().startswith("arcgispro_") or stem.lower() == "arcgispro":
+            found.append(e)
+            continue
+        prefix = stem.split("_")[0]
+        count, newest, size = groups.get(prefix, (0, 0, 0))
+        groups[prefix] = (count + 1, max(newest, e.mtime), size + e.size)
+    helpers = sorted([(name, count, newest, size)
+                      for name, (count, newest, size) in groups.items()])
+    dumps = ["%s  %s  %s" % (stamp(e.mtime), format_bytes(e.size), e.path)
+             for e in found]
+    recent = len([e for e in found
+                  if (now - e.mtime) / 86400.0 <= CRASH_RECENT_DAYS])
     dumps.sort(reverse=True)
     wer = r"HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
     glob = env.reg(wer, "DumpFolder")
@@ -4088,7 +4261,7 @@ def probe_crash(env, facts):
              % ("<absent>" if pro is None else pro,
                 "<absent>" if kind is None else kind)]
     return decide_crash(dumps[:20], recent, lines, bool(glob or pro),
-                        len(dumps))
+                        len(dumps), helpers)
 
 
 def probe_sde_reach(env, facts, opts):
@@ -4189,25 +4362,54 @@ def probe_rendering(env, facts):
     return decide_rendering(facts.get("user_config"), facts.get("settings"))
 
 
-def probe_caches(env, facts):
-    path = env.reg(r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path")
-    if not path:
-        path = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
-                           "Local Caches")
-    facts["cache_path"] = path
-    if not env.isdir(path):
-        return decide_caches(path, False, 0, 0, "n/a", None, 0)
-    entries, _, _ = env.scan(path, depth=CACHE_SCAN_DEPTH, limit=30000)
+def cache_locations(env):
+    """(the cache folder Pro uses, the default cache folder).
+
+    Cache Path is read as typed and expanded: Pro lets the user type %VAR% in
+    it, and a path left unexpanded names a folder that does not exist.
+    """
+    default = ntpath.join(env.getenv("LOCALAPPDATA") or "", "ESRI",
+                          "Local Caches")
+    path = expand_vars(env, env.reg(
+        r"HKCU\Software\ESRI\ArcGISPro\Settings", "Cache Path"))
+    return path or default, default
+
+
+def scan_cache(env, path):
+    """(entries, files, total_bytes, newest, oldest, cache_files, stale,
+    hit_limit) of a cache. Only .cache files count as stale."""
+    entries, _, truncated = env.scan(path, depth=CACHE_SCAN_DEPTH,
+                                     limit=30000)
     files = [e for e in entries if not e.isdir]
-    total = sum([e.size for e in files])
     now = env.now()
-    oldest = min([e.mtime for e in files]) if files else now
     cache_files = [e for e in files if e.name.lower().endswith(".cache")]
     stale = len([e for e in cache_files
                  if (now - e.mtime) / 86400.0 > CACHE_STALE_DAYS])
+    return (entries, files, sum([e.size for e in files]),
+            max([e.mtime for e in files]) if files else None,
+            min([e.mtime for e in files]) if files else now,
+            len(cache_files), stale, truncated or len(entries) >= 30000)
+
+
+def probe_caches(env, facts):
+    path, default = cache_locations(env)
+    facts["cache_path"] = path
+    other = None
+    if (env.getenv("LOCALAPPDATA")
+            and ntpath.normcase(ntpath.normpath(path))
+            != ntpath.normcase(ntpath.normpath(default))):
+        _e, old, size, newest, _o, _c, _s, limited = scan_cache(env, default)
+        other = {"path": default, "bytes": size, "files": len(old),
+                 "newest": newest, "limited": limited}
+        facts["default_cache"] = other
+    if not env.isdir(path):
+        return decide_caches(path, False, 0, 0, "n/a", None, 0, default=other)
+    (entries, files, total, newest, oldest, cache_files, stale,
+     _limited) = scan_cache(env, path)
     return decide_caches(path, True, total, len(files), stamp(oldest),
-                         len(cache_files), stale,
-                         cache_problem(env, path, [x.name for x in entries]))
+                         cache_files, stale,
+                         cache_problem(env, path, [x.name for x in entries]),
+                         other, newest)
 
 
 def probe_index(env, facts):
@@ -4244,21 +4446,42 @@ def probe_memory(env, facts):
 
 
 def probe_disk(env, facts):
-    roots = []
-    system = env.getenv("SystemDrive") or "C:"
-    roots.append(system if system.endswith("\\") else system + "\\")
-    for path, _when, cls in (facts.get("recent") or []):
-        if cls != "LOCAL":
-            continue
+    # Keyed on the lower-cased root, so C:\ and c:\ are one volume and every
+    # reason Pro writes there is kept on it.
+    roots = collections.OrderedDict()
+
+    def add(path, role):
         root = path_root(path)
-        if root and (root + "\\") not in roots:
-            roots.append(root + "\\")
+        if root:
+            entry = roots.setdefault((root + "\\").lower(), [root + "\\", []])
+            if role not in entry[1]:
+                entry[1].append(role)
+
+    add(env.getenv("SystemDrive") or "C:", "system")
+    exe = facts.get("pro_exe") or pro_exe_path(env)
+    add(exe, "install")
+    # PF-06 may be off, so the cache folder is read again here rather than
+    # dropped: the volume most likely to fill is the one the user chose.
+    add(facts.get("cache_path") or cache_locations(env)[0], "cache")
+    add(env.getenv("TEMP"), "TEMP")
+    local = env.getenv("LOCALAPPDATA") or ""
+    add(ntpath.join(local, "ESRI", "conda", "envs") if local else "", "conda")
+    add(ntpath.join(ntpath.dirname(ntpath.dirname(exe)), "bin", "Python",
+                    "envs", "arcgispro-py3"), "conda")
+    for path, _when, cls in (facts.get("recent") or []):
+        if cls == "LOCAL":
+            add(path, "recent projects")
+    network = env.network_drives()
     volumes = []
-    for root in roots:
-        usage = env.disk(root)
+    unread = []
+    for root, roles in roots.values():
+        usage = env.disk(root, DISK_NETWORK_TIMEOUT
+                         if is_network_path(root, network) else None)
         if usage:
-            volumes.append((root, usage[0], usage[1]))
-    return decide_disk(volumes)
+            volumes.append((root, usage[0], usage[1], roles))
+        else:
+            unread.append((root, roles))
+    return decide_disk(volumes, unread)
 
 
 def probe_power_plan(env, facts):
@@ -5683,6 +5906,9 @@ def cleanup_scripts(check):
             "$env:LOCALAPPDATA 'ESRI\\ErrorReports') -Recurse -File -Filter "
             "'*.dmp' -ErrorAction SilentlyContinue) +\n"
             "             @(Get-ChildItem -LiteralPath (Join-Path "
+            "$env:LOCALAPPDATA 'ESRI\\ArcGISPro') -File -Filter "
+            "'ArcGISPro_*.dmp' -ErrorAction SilentlyContinue) +\n"
+            "             @(Get-ChildItem -LiteralPath (Join-Path "
             "$env:LOCALAPPDATA 'CrashDumps') -File -Filter '*ArcGIS*.dmp' "
             "-ErrorAction SilentlyContinue)\n"
             "    if (-not $dumps) { Write-Host 'No crash files found.'; "
@@ -6282,6 +6508,7 @@ class FakeEnv(Env):
         self.zip_reads = []
         self.stat_calls = []
         self.written = []
+        self.disk_timeouts = {}
 
     def now(self):
         return self._clock
@@ -6407,7 +6634,8 @@ class FakeEnv(Env):
     def memory(self):
         return self._mem
 
-    def disk(self, root):
+    def disk(self, root, timeout=None):
+        self.disk_timeouts[_norm(root)] = timeout
         return self._disks.get(_norm(root))
 
     def power_plan(self):
@@ -6438,6 +6666,9 @@ class FakeEnv(Env):
 
     def smb_client(self):
         return self._answer("smb")
+
+    def offline_files(self):
+        return self._answer("offline_files")
 
     def events(self, log, query, count):
         return self._events.get(log, (None, "no such log on the stand-in "
@@ -7235,6 +7466,274 @@ def _self_test_body():
           "window is thirty days, and the forty-day log sitting beside them "
           "is not counted because it is not a cache file  <-- pinned defect")
 
+    # ---------- PF-06: the default cache Pro no longer uses, and PF-13: every
+    # volume Pro writes to
+    local = r"C:\Users\editor\AppData\Local"
+    default_cache = local + r"\ESRI\Local Caches"
+    set_cache = r"HKCU\Software\ESRI\ArcGISPro\Settings"
+
+    class Recording(FakeEnv):
+        def __init__(self, *args, **kwargs):
+            FakeEnv.__init__(self, *args, **kwargs)
+            self.scanned = []
+
+        def scan(self, root, depth=3, limit=5000):
+            self.scanned.append(_norm(root))
+            return FakeEnv.scan(self, root, depth, limit)
+
+    def cache_env(path, configured, old_default=500, **extra):
+        tree = {default_cache: [("g0.AAAA.cache", 1024 ** 2, old_default, 0,
+                                 False)]}
+        tree.update(configured)
+        values = {"Cache Path": path} if path else {}
+        return Recording(envvars=dict({"LOCALAPPDATA": local,
+                                       "CACHEDRIVE": "D:"}, **extra),
+                         reg={set_cache: values}, tree=tree)
+
+    fresh = [("g0.BBBB.cache", 1024, 2, 0, False)]
+    facts = {}
+    unused = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                    {r"D:\ArcGISProCache": fresh}), facts)
+    check(unused["status"] == "Info"
+          and "no longer used" in unused["result"]
+          and "delete that folder yourself" in unused["fix"]
+          and "Clear Cache" not in unused["fix"],
+          "a default cache holding data, older than the cache Pro is set to "
+          "use, is Info that says it is no longer used and that you can "
+          "delete it yourself, and does not offer Clear Cache, which clears "
+          "only the current path  <-- pinned defect")
+    check(facts["cache_path"] == r"D:\ArcGISProCache"
+          and facts["default_cache"]["files"] == 1
+          and facts["default_cache"]["limited"] is False
+          and not unused.get("autofixable"),
+          "the default cache is recorded under its own fact, the configured "
+          "path stays what AP-01 acts on, and the Info offers no fix")
+    check("Default cache %s: 1.00 MB in 1 files" % default_cache
+          in _join(unused["observed"]),
+          "and its path and size are in the evidence")
+    renamed = cache_env(r"D:\ArcGISProCache", {r"D:\ArcGISProCache": fresh})
+    fix_cache_aside(renamed, [], facts)
+    check([w[1] for w in renamed.written] == [r"D:\ArcGISProCache"],
+          "AP-01 renames the configured cache and never the old default")
+
+    same = cache_env(default_cache.replace("\\", "/") + "/",
+                     {default_cache: fresh})
+    same_record = probe_caches(same, {})
+    check(same.scanned == [_norm(default_cache)]
+          and same_record["status"] == "Pass",
+          "a Cache Path equal to the default, written with forward slashes "
+          "and a trailing separator, is the same folder: scanned once, and "
+          "no old-default finding  <-- pinned defect")
+    unset = cache_env(None, {default_cache: fresh})
+    check(probe_caches(unset, {})["status"] == "Pass"
+          and unset.scanned == [_norm(default_cache)],
+          "with no Cache Path the default is the cache and is scanned once")
+
+    expanded = {}
+    probe_caches(cache_env(r"%CACHEDRIVE%\ArcGISProCache",
+                           {r"D:\ArcGISProCache": fresh}), expanded)
+    check(expanded["cache_path"] == r"D:\ArcGISProCache",
+          "a %VAR% in Cache Path is expanded before it is read, because "
+          "Pro lets the user type one  <-- pinned defect")
+
+    newer = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                   {r"D:\ArcGISProCache": fresh},
+                                   old_default=1), {})
+    check(newer["status"] == "Pass",
+          "a default cache newer than the configured one is not called "
+          "unused")
+    stale = [("g%d.cache" % n, 4096, 700, 0, False) for n in range(14)]
+    warned = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                    {r"D:\ArcGISProCache": stale}), {})
+    check(warned["status"] == "Warn"
+          and "Default cache" in _join(warned["observed"]),
+          "a Warn on the configured cache stays a Warn and carries the "
+          "default-cache line")
+    absent = probe_caches(cache_env(r"D:\ArcGISProCache", {}), {})
+    check(absent["status"] == "Info"
+          and "no longer used" not in absent["result"]
+          and "Default cache" in _join(absent["observed"]),
+          "with the configured cache absent the sizes are recorded and the "
+          "default is not called unused")
+    empty_cfg = probe_caches(cache_env(r"D:\ArcGISProCache",
+                                       {r"D:\ArcGISProCache": []}), {})
+    check(empty_cfg["status"] == "Pass",
+          "an empty configured cache has no newest file to compare, so the "
+          "default is not called unused")
+    huge = cache_env(r"D:\ArcGISProCache", {r"D:\ArcGISProCache": fresh})
+    huge._tree[_norm(default_cache)] = (default_cache, [
+        ("g%d.cache" % n, 1024, 500, 0, False) for n in range(30000)])
+    huge_record = probe_caches(huge, {})
+    check(huge_record["status"] == "Pass"
+          and "at least" in _join(huge_record["observed"]),
+          "a default cache scan that hit its limit labels its size at "
+          "least, and cannot say which file is newest, so it is never "
+          "called unused")
+
+    def disk_env(cache, disks, installdir=r"C:\Program Files\ArcGIS\Pro",
+                 **kwargs):
+        return Recording(
+            envvars=dict({"SystemDrive": "C:", "LOCALAPPDATA": local,
+                          "TEMP": local + r"\Temp", "CD": "D:"}, **kwargs),
+            reg={set_cache: {"Cache Path": cache} if cache else {},
+                 PRO_REG_KEY: {"InstallDir": installdir}},
+            disks=disks)
+
+    gib = 1024 ** 3
+    two = {"c:\\": (500 * gib, 195 * gib), "d:\\": (100 * gib, 25 * gib)}
+    cache_low = probe_disk(disk_env(r"D:\ArcGISProCache", two), {})
+    check(cache_low["status"] == "Warn"
+          and "D: (cache) has 25.0 GB free" in cache_low["result"]
+          and "C:" not in cache_low["result"],
+          "25 GB free on the cache volume warns and names it, while C: has "
+          "195 GB: a probe that reads only the system drive never sees it  "
+          "<-- pinned defect")
+    check("C:\\ (system, install, TEMP, conda) 195.00 GB free"
+          in _join(cache_low["observed"])
+          and len(cache_low["observed"]) == 2,
+          "and the roles that share C: are one line, the system drive, the "
+          "install, TEMP and the conda environments")
+    check(probe_disk(disk_env(r"D:\ArcGISProCache",
+                              {"c:\\": (500 * gib, 195 * gib),
+                               "d:\\": (100 * gib, 32 * gib)}),
+                     {})["status"] == "Pass",
+          "exactly 32 GB free on the cache volume passes")
+    check("D:\\ (cache)" in _join(probe_disk(
+        disk_env("%CD%\\ArcGISProCache\\", two), {})["observed"]),
+          "a %VAR% and a trailing separator in Cache Path still name the "
+          "volume")
+    check("D:\\ (cache)" in _join(probe_disk(
+        disk_env(r"D:\ArcGISProCache", two), {"cache_path": ""})["observed"]),
+          "with PF-06 off the cache path is read again, not dropped  "
+          "<-- pinned defect")
+    elsewhere = probe_disk(
+        disk_env(None, {"c:\\": (500 * gib, 195 * gib),
+                        "e:\\": (500 * gib, 300 * gib)},
+                 installdir="E:\\Pro"), {})
+    check("E:\\ (install" in _join(elsewhere["observed"]),
+          "the install volume comes from the registry install folder when "
+          "PF-11 has not recorded the executable")
+    blind = probe_disk(disk_env(r"D:\ArcGISProCache",
+                                {"c:\\": (500 * gib, 195 * gib)}), {})
+    check(blind["status"] == "Info" and blind["measured"] is False
+          and "D:\\ (cache)" in blind["result"],
+          "a cache volume that could not be read is named and the check is "
+          "not measured, never a pass  <-- pinned defect")
+    share = disk_env(r"\\files\gis\cache", {"c:\\": (500 * gib, 195 * gib),
+                                            "\\\\files\\gis\\":
+                                            (500 * gib, 10 * gib)})
+    share_record = probe_disk(share, {})
+    check(share_record["status"] == "Warn"
+          and "\\\\files\\gis (cache)" in share_record["result"]
+          and share.disk_timeouts[_norm("\\\\files\\gis\\")]
+          == DISK_NETWORK_TIMEOUT
+          and share.disk_timeouts[_norm("c:\\")] is None,
+          "a share cache is read with a timeout and a local volume is not")
+    mapped = disk_env(r"Z:\cache", {"c:\\": (500 * gib, 195 * gib)})
+    mapped._netdrives = ["Z:"]
+    probe_disk(mapped, {})
+    check(mapped.disk_timeouts[_norm("z:\\")] == DISK_NETWORK_TIMEOUT,
+          "and so is a mapped drive")
+    check(probe_disk(disk_env(r"D:\ArcGISProCache", two),
+                     {"recent": [(r"E:\Work\a.aprx", 0, "LOCAL"),
+                                 (r"F:\Work\b.aprx", 0, "NETWORK")]})
+          ["observed"][-1].startswith("E:\\ (recent projects)  not measured"),
+          "a local recent project adds its volume and a share one does not")
+
+    off_cim = {"Enabled": False, "Active": False}
+    check(decide_offline_files(None, off_cim)["status"] == "Pass",
+          "no policy, and Windows reports the cache neither enabled nor "
+          "active: Pass, where it used to be an unknown Info  "
+          "<-- pinned defect")
+    check(decide_offline_files(None, {"Enabled": True,
+                                      "Active": True})["status"] == "Warn",
+          "the cache running warns without any policy")
+    check(decide_offline_files(0, {"Enabled": False,
+                                   "Active": True})["status"] == "Warn",
+          "and running warns whatever the policy says, because a restart "
+          "may not have applied it yet")
+    restart = decide_offline_files(None, {"Enabled": True, "Active": False})
+    check(restart["status"] == "Info" and "restart" in restart["result"]
+          and restart.get("measured") is not False,
+          "enabled but not yet running is Info that says a restart is "
+          "needed, and it is a measured answer")
+    check(decide_offline_files(1, off_cim)["status"] == "Warn",
+          "a policy that turns it on warns even when Windows says it is off")
+    unread = decide_offline_files(None, None, "access is denied")
+    check(unread["status"] == "Info" and unread["measured"] is False
+          and "access is denied" in _join(unread["observed"]),
+          "an unreadable cache state with no policy is not measured, and the "
+          "reason is shown")
+    check(decide_offline_files(None, None)["measured"] is False
+          and decide_offline_files(None, {"Enabled": None,
+                                          "Active": None})["measured"]
+          is False,
+          "a null instance, or one with no answer in it, is not measured: "
+          "it is never read as Enabled = False  <-- pinned defect")
+    check(decide_offline_files(0, None, "denied")["status"] == "Pass",
+          "a policy that says off still passes when the state is unreadable")
+    check(probe_offline_files(
+        FakeEnv(ps={"offline_files": (off_cim, None)}), {})["status"]
+          == "Pass"
+          and probe_offline_files(
+              FakeEnv(ps={"offline_files": (None, None)}),
+              {})["measured"] is False,
+          "the probe passes the instance on, and a null one is unmeasured")
+
+    helper_tree = local + r"\ESRI\ArcGISPro"
+
+    def crash_env(files, sub=None):
+        tree = {helper_tree: files}
+        if sub:
+            tree[helper_tree + "\\Sub"] = sub
+        return FakeEnv(envvars={"LOCALAPPDATA": local}, tree=tree)
+
+    sharing = [("ArcGISSharingServer_13.5.0.57366_%d.dmp" % n, 1024 ** 2, 3,
+                0, False) for n in range(8)]
+    quiet = probe_crash(crash_env(sharing), {})
+    check(quiet["status"] == "Info"
+          and "No crash files found" in quiet["result"]
+          and "ArcGISSharingServer: 8 dumps (8.00 MB), newest"
+          in _join(quiet["observed"])
+          and "helper dumps are not counted as Pro crashes"
+          in _join(quiet["observed"]),
+          "eight recent helper dumps are one line and no Warn, and the "
+          "empty-primary text and the Windows Error Reporting lines stay  "
+          "<-- pinned defect")
+    check("Windows Error Reporting" in _join(quiet["observed"]),
+          "the Windows Error Reporting lines are kept beside the helper line")
+    own = probe_crash(crash_env(sharing + [("ArcGISPro_1.dmp", 2048, 2, 0,
+                                            False)]), {})
+    check(own["status"] == "Warn" and "Found 1 crash file(s)" in own["result"]
+          and "ArcGISSharingServer: 8 dumps" in _join(own["observed"]),
+          "ArcGISPro_1.dmp is Pro's own and warns, and the helper line "
+          "still follows the dump list without being counted")
+    bare = probe_crash(crash_env([("ArcGISPro.dmp", 2048, 2, 0, False),
+                                  ("ARCGISPRO_2.DMP", 2048, 2, 0, False)]), {})
+    check("Found 2 crash file(s)" in bare["result"],
+          "a dump named for Pro alone counts, whatever its case")
+    check("helper dumps" not in _join(probe_crash(crash_env([]), {})
+                                      ["observed"]),
+          "no files in the folder is no helper line")
+    sloppy = probe_crash(crash_env(
+        [("ArcGISSharingServer_1.dmpold", 10, 3, 0, False),
+         ("Other.dmp", 10, 3, 0, False), ("a_b_c.dmp", 10, 3, 0, False),
+         ("a_d.dmp", 30, 9, 0, False), ("notes.txt", 10, 3, 0, False),
+         ("Sub", 0, 3, 0, True)],
+        sub=[("ArcGISPro_9.dmp", 10, 1, 0, False)]), {})
+    lines = [l for l in sloppy["observed"] if "dump" in l and ": " in l
+             and "Windows" not in l and "LocalDumps" not in l]
+    check(sloppy["status"] == "Info"
+          and not [l for l in lines if "Sharing" in l]
+          and any(l.startswith("Other: 1 dump (10 B)") for l in lines)
+          and any(l.startswith("a: 2 dumps (40 B), newest") for l in lines),
+          ".dmpold is ignored, a subfolder is not read, and the prefix is "
+          "the text before the first underscore, or the whole stem")
+    check(decide_crash(["a dump"], 0, [], True,
+                       helpers=[("X", 1, 0, 5)])["observed"][-1].startswith(
+                           "X: 1 dump (5 B), newest 1970-01-01"),
+          "helper lines follow the dump list when there are Pro dumps")
+
     # ------------------------------------------------------- the decisions
     print("-" * 70)
     print("every decision, on both sides of its branch")
@@ -7877,39 +8376,108 @@ def _self_test_body():
           "the free-memory warning prints the total with one decimal too")
 
     check(decide_disk([])["status"] == "Info", "no volume read: undetermined")
-    check(decide_disk([("C:\\", 500 * 1024 ** 3,
-                        300 * 1024 ** 3)])["status"] == "Pass",
+    check(decide_disk([("C:\\", 500 * 1024 ** 3, 300 * 1024 ** 3,
+                        ["system"])])["status"] == "Pass",
           "plenty of free space passes")
-    check(decide_disk([("C:\\", 500 * 1024 ** 3,
-                        5 * 1024 ** 3)])["status"] == "Warn",
+    check(decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3,
+                        ["system"])])["status"] == "Warn",
           "five gigabytes free of five hundred warns on both triggers")
-    check(decide_disk([("C:\\", 0, 0)])["status"] == "Warn",
+    check(decide_disk([("C:\\", 0, 0, ["system"])])["status"] == "Warn",
           "a volume reporting zero size divides by nothing and still warns")
-    check(decide_disk([("C:\\", 40 * 1024 ** 3,
-                        10 * 1024 ** 3)])["status"] == "Warn",
+    check(decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3,
+                        ["system"])])["status"] == "Warn",
           "ten gigabytes free of forty is twenty-five percent, well clear of "
-          "the percentage floor, and still warns: the twenty gigabyte floor "
-          "fires on its own  <-- pinned defect")
-    check(decide_disk([("C:\\", 1000 * 1024 ** 3,
-                        50 * 1024 ** 3)])["status"] == "Warn",
-          "fifty gigabytes free of a thousand clears the twenty gigabyte "
-          "floor and warns on five percent: the ten percent floor fires on "
-          "its own too  <-- pinned defect")
-    check(decide_disk([("C:\\", 200 * 1024 ** 3,
-                        40 * 1024 ** 3)])["status"] == "Pass",
+          "the percentage floor, and still warns: the gigabyte floor fires "
+          "on its own  <-- pinned defect")
+    check(decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3,
+                        ["system"])])["status"] == "Warn",
+          "fifty gigabytes free of a thousand clears the gigabyte floor and "
+          "warns on five percent: the ten percent floor fires on its own too  "
+          "<-- pinned defect")
+    check(decide_disk([("C:\\", 200 * 1024 ** 3, 40 * 1024 ** 3,
+                        ["system"])])["status"] == "Pass",
           "forty gigabytes and twenty percent clears both and passes")
-    pct_only = decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3)])
-    check("10%" in pct_only["result"] and "20 GB" not in pct_only["result"],
+    pct_only = decide_disk([("C:\\", 1000 * 1024 ** 3, 50 * 1024 ** 3,
+                             ["system"])])
+    check("10%" in pct_only["result"] and "32 GB" not in pct_only["result"],
           "fifty of a thousand gigabytes names the ten percent floor that "
-          "fired and not the twenty gigabyte floor it cleared: the result "
+          "fired and not the gigabyte floor it cleared: the result "
           "read '50.0 GB free (at least 20 GB is recommended)'  "
           "<-- pinned defect")
-    gb_only = decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3)])
-    check("20 GB" in gb_only["result"] and "10%" not in gb_only["result"],
-          "ten of forty names the twenty gigabyte floor alone")
-    both_floors = decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3)])
-    check("20 GB and 10%" in both_floors["result"],
+    gb_only = decide_disk([("C:\\", 40 * 1024 ** 3, 10 * 1024 ** 3,
+                            ["system"])])
+    check("32 GB" in gb_only["result"] and "10%" not in gb_only["result"],
+          "ten of forty names the thirty-two gigabyte floor alone")
+    both_floors = decide_disk([("C:\\", 500 * 1024 ** 3, 5 * 1024 ** 3,
+                                ["system"])])
+    check("32 GB minimum and under 10%" in both_floors["result"],
           "and five of five hundred names both floors")
+
+    gib = 1024 ** 3
+    check(MIN_FREE_DISK_GB == 32.0,
+          "the free-space floor is Esri's 32 GB minimum, not the old 20 GB  "
+          "<-- pinned defect")
+    low_gb = decide_disk([("C:\\", 500 * gib, 195 * gib, ["system"]),
+                          ("D:\\", 100 * gib, 25 * gib, ["cache"])])
+    check(low_gb["status"] == "Warn" and "D: (cache) has 25.0 GB free"
+          in low_gb["result"] and "C:" not in low_gb["result"],
+          "twenty-five gigabytes free on the cache volume warns and names that "
+          "volume and its role, and not the system drive that is fine: a probe "
+          "that reads only C: never sees it  <-- pinned defect")
+    check("under the 32 GB minimum" in low_gb["result"]
+          and "% free" not in low_gb["result"],
+          "and it names the trigger that fired, the gigabyte floor and not "
+          "the percentage, because twenty-five percent is well clear of ten")
+    check(decide_disk([("C:\\", 200 * gib, 32 * gib,
+                        ["system"])])["status"] == "Pass"
+          and decide_disk([("C:\\", 200 * gib, 32 * gib - 1,
+                            ["system"])])["status"] == "Warn",
+          "exactly thirty-two gibibytes free passes and one byte less warns")
+    percent = decide_disk([("C:\\", 2000 * gib, 100 * gib, ["system"])])
+    check(percent["status"] == "Warn" and "under 10% free" in percent["result"]
+          and "minimum" not in percent["result"],
+          "a hundred gigabytes free of two thousand names the percentage and "
+          "not the gigabyte floor it clears")
+    merged = decide_disk([("C:\\", 500 * gib, 300 * gib,
+                           ["system", "install", "TEMP", "conda"])])
+    check(merged["result"].startswith("Enough free disk space on every "
+                                      "volume Pro writes to")
+          and merged["observed"][0].startswith(
+              "C:\\ (system, install, TEMP, conda) 300.00 GB free"),
+          "roles that share one volume are one line carrying all of them, and "
+          "a pass says every volume Pro writes to, not every drive checked")
+    fix_system = decide_disk([("C:\\", 500 * gib, 5 * gib, ["system"])])["fix"]
+    check("PF-06" not in fix_system and "PF-07" not in fix_system,
+          "the fix does not point at the cache when the low volume is not the "
+          "cache volume  <-- pinned defect")
+    low_cache = decide_disk([("D:\\", 500 * gib, 5 * gib,
+                              ["cache", "TEMP"])])
+    check("PF-06" in low_cache["fix"] and "PF-07" in low_cache["fix"]
+          and "display cache" in low_cache["impact"]
+          and "scratch" in low_cache["impact"],
+          "and it does when the cache or TEMP volume is the low one")
+    unread_ok = decide_disk([("C:\\", 500 * gib, 300 * gib, ["system"])],
+                            [("\\\\files\\gis\\", ["cache"])])
+    check(unread_ok["status"] == "Info" and unread_ok["measured"] is False
+          and "\\\\files\\gis\\ (cache)" in unread_ok["result"],
+          "a volume that could not be read is named and never passed: the "
+          "rest being fine makes the check not measured, not OK  "
+          "<-- pinned defect")
+    unread_low = decide_disk([("C:\\", 500 * gib, 5 * gib, ["system"])],
+                             [("E:\\", ["recent projects"])])
+    check(unread_low["status"] == "Warn"
+          and "E:\\ (recent projects)  not measured"
+          in _join(unread_low["observed"]),
+          "a low volume still warns when another could not be read, and the "
+          "unread one is listed")
+    only_unread = decide_disk([], [("E:\\", ["cache"])])
+    check(only_unread["measured"] is False
+          and "E:\\ (cache)  not measured" in only_unread["observed"],
+          "with nothing readable the unread volumes are named too")
+    check("for this user" in merged["expected"]
+          and "quota" in merged["expected"],
+          "free space is described as free for this user, and a share's figure "
+          "as possibly a quota")
 
     check(decide_power_plan(None, None)["status"] == "Info",
           "an unparsable power scheme is undetermined")
@@ -8883,8 +9451,8 @@ def _self_test_body():
         other_drive._tree[_norm(path)] = (path, children)
     other_drive._disks[_norm("d:\\")] = (200 * 1024 ** 3, 100 * 1024 ** 3)
     other_run = run(other_drive, opts_with())
-    check("D: 100.00 GB free" in
-          by_id(other_run["checks"], "PF-13")["observed"].replace("D:\\ ", "D: "),
+    check("D:\\ (recent projects) 100.00 GB free" in
+          by_id(other_run["checks"], "PF-13")["observed"],
           "the volume holding the projects is measured as well as the system "
           "volume, because that is the one the caches and the scratch fill")
 
@@ -9588,6 +10156,22 @@ def _self_test_body():
               "a real volume reports a real size and a real free space")
         check(live.disk(os.path.join(root, "nope", "nope")) is None,
               "and a volume that is not there reports nothing")
+        check((live.disk(root, 5.0) or (0,))[0] == usage[0]
+              and live.disk(os.path.join(root, "nope", "nope"), 5.0) is None,
+              "and the same read with a timeout answers the same")
+        import time as _time
+        real_usage = shutil.disk_usage
+        shutil.disk_usage = lambda path: _time.sleep(2)
+        try:
+            started = _time.time()
+            hung = live.disk(root, 0.05)
+            quick = _time.time() - started < 1.5
+        finally:
+            shutil.disk_usage = real_usage
+        check(hung is None and quick,
+              "a volume that never answers is given up on at the timeout and "
+              "reads as nothing, so a dead share cannot hang the run  "
+              "<-- pinned defect")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -9644,6 +10228,7 @@ def _self_test_body():
           "off Windows every Windows read answers absence, never a guess")
     check(offline.defender_preferences()[0] is None
           and offline.nic_power()[1] and offline.smb_client()[1]
+          and offline.offline_files()[1]
           and offline.events("System", "*", 1)[1],
           "and the PowerShell and event log reads answer a reason, not an "
           "empty result")
@@ -9666,7 +10251,8 @@ def _self_test_body():
           "a script that throws is a reason, not an empty answer")
     check(live._powershell_json("Write-Output 'not json'")[1],
           "and output that is not JSON is a reason too")
-    for name in ("defender_preferences", "nic_power", "smb_client"):
+    for name in ("defender_preferences", "nic_power", "smb_client",
+                 "offline_files"):
         data, reason = getattr(live, name)()
         check((data is None) != (reason is None),
               "the %s read on this machine answers data or a reason" % name)
