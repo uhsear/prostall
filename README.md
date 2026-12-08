@@ -285,6 +285,19 @@ Patch 1 installed. Every run was read-only. `--apply` was not used.
 Not tested on 3.8: an elevated run, a run with `--sde-server` or `--portal`, `--apply`, and any
 other Pro release. Treat a result from those as unproven until you have run it.
 
+The self-test exercised the conditions below against a stand-in machine only. No real run covered
+them, so treat a result on such a machine as unproven:
+
+- Windows Server 2019, 2022 and 2025. This includes the Server branches of PF-34 (RDSH), PF-42
+  and PF-46, and the path where Security Center is not available.
+- Windows 10, and a Windows display language other than English.
+- An ARM64 machine, and a 32-bit Python.
+- A multi-session host: Remote Desktop Services, Citrix, PCoIP or Blast.
+- A per-user Pro install, found through `HKCU\Software\ESRI\ArcGISPro`.
+- Constrained Language Mode that AppLocker or WDAC enforces.
+- A real SMB share that stops answering.
+- Real GPU reset (Display 4101), low-memory (2004), disk and Ntfs events.
+
 ## The existing alternatives
 
 ArcGIS Pro ships the [Diagnostic Monitor](https://doc.esri.com/en/arcgis-pro/latest/get-started/arcgis-diagnostic-monitor.html),
@@ -1086,7 +1099,10 @@ so a profile called `o'brien` still gives a line that parses.
   searches the current directory for a program name, so run it from a folder you control.
 - When PowerShell fails, the reason shown is its first line on stderr, which can be unhelpful. Every
   child process (`powershell.exe`, `wevtutil`, `tasklist`, `powercfg`) is given 30 seconds, and one
-  that is slower is reported as unread. Under Constrained Language Mode the UTF-8 output setting is
+  that is slower is reported as unread. All child processes of one run share a budget of 120
+  seconds. When the budget is used up, no further child is started, and its read is reported as
+  unread with the reason "run budget used up". Child processes therefore add at most two minutes to
+  a run. Each share read has its own 5-second deadline beside that. Under Constrained Language Mode the UTF-8 output setting is
   skipped, so a non-ASCII adapter name can print wrongly. The reads themselves are unchanged. That
   mode was tested only by switching a normal session to it, not on a machine that enforces it.
   `wevtutil` output is decoded as UTF-8 with replacement characters, so a non-ASCII event field can
