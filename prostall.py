@@ -947,7 +947,9 @@ def is_network_path(path, network_drives=()):
     """
     if not path or not path.strip():
         return False
-    path = path.replace("/", "\\")
+    path = from_long_path(path.replace("/", "\\"))
+    if path.startswith((LONG_PATH_PREFIX, "\\\\.\\")):
+        return False
     if path.startswith("\\\\"):
         return True
     drive = ntpath.splitdrive(path)[0]
@@ -1041,7 +1043,7 @@ def path_root(path):
     """The drive or share root of a Windows path, or an empty string."""
     if not path:
         return ""
-    return ntpath.splitdrive(path.replace("/", "\\"))[0]
+    return ntpath.splitdrive(from_long_path(path.replace("/", "\\")))[0]
 
 
 def expand_vars(env, text):
@@ -17351,6 +17353,17 @@ def _self_test_body():
           "and is not one when nothing says it is mapped")
     check(not is_network_path(r"C:\GIS\Roads.aprx", ["Z:"]),
           "a local drive is not a network path")
+    check(not is_network_path("\\\\?\\C:\\x") and not is_network_path(
+        "\\\\.\\PhysicalDrive0") and not is_network_path("\\\\?\\Volume{1}\\x")
+          and is_network_path("\\\\?\\UNC\\s\\v\\x")
+          and is_network_path("\\\\?\\Z:\\x", ["Z:"]),
+          "an extended-length or device path is local, and an extended UNC "
+          "path is still a share  <-- pinned defect")
+    check(share_root("\\\\?\\UNC\\s\\v\\x") == share_root("\\\\s\\v\\x")
+          == share_root("//s/v/x") == "\\\\s\\v"
+          and share_root("\\\\?\\C:\\x") == "c:",
+          "an extended UNC path has the same share root as the plain one, "
+          "so a dead share gets one stall-memo key  <-- pinned defect")
     check(not is_network_path(""), "an empty path is not a network path")
     check(not is_network_path("   "), "and neither is whitespace")
     check(path_root(r"C:\GIS\Roads.aprx") == "C:",
