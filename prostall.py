@@ -2172,11 +2172,14 @@ def decide_events(rows, unreadable, queried, capped):
 
     rows: (when, what). unreadable: (log, reason). capped: logs that hit the
     event cap. No event is never Pass: a hang the editor waits out leaves no
-    event at all, so an empty window is absence of evidence.
+    event at all, so an empty window is absence of evidence. The Application
+    log holds the Pro crash and hang events, so an empty timeline with that log
+    unread is not measured.
     """
     title = "Crashes and freezes in the Windows event log"
     lines = ["Window: the last %d days, newest first, times in UTC."
              % EVENT_WINDOW_DAYS]
+    app_unreadable = any(log == "Application" for log, _ in unreadable)
     for log, reason in unreadable:
         lines.append("%s: unreadable (%s)" % (log, reason))
     for log in capped:
@@ -2212,6 +2215,17 @@ def decide_events(rows, unreadable, queried, capped):
                    "Hang 1002, naming ArcGISPro.exe); System (Kernel-Power "
                    "41, EventLog 6008); SMB client connectivity warnings and "
                    "errors, ids printed uninterpreted.")
+    if app_unreadable or len(unreadable) == queried:
+        return dict(
+            cid="DL-13", category="System", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the Application log, which records Pro "
+                   "crashes and hangs, could not be read.",
+            observed=lines + ["The Application log was not read, so the "
+                              "timeline was not measured this run."],
+            expected="Readable Application and System logs.",
+            fix="Open Event Viewer and look in the Application and System "
+                "logs for ArcGIS Pro errors and unexpected shutdowns.")
     if rows:
         # SMB events alone say nothing about a Pro hang or a crash. A laptop
         # off the VPN raises them, and a Warn titled "Pro hangs" on that
@@ -2228,16 +2242,6 @@ def decide_events(rows, unreadable, queried, capped):
                    "freeze on a project stored on a share.",
             fix="Compare these times with when the editor lost work. If a "
                 "project is on a network share, see PF-02 and PF-03 too.")
-    if len(unreadable) == queried:
-        return dict(
-            cid="DL-13", category="System", dataloss=True, status="Info",
-            measured=False, title=title,
-            result="Could not check: the Windows event logs could not be read.",
-            observed=lines + ["No log could be read, so the timeline was not "
-                              "measured this run."],
-            expected="Readable Application and System logs.",
-            fix="Open Event Viewer and look in the Application and System "
-                "logs for ArcGIS Pro errors and unexpected shutdowns.")
     lines.append(quiet_note)
     return dict(
         cid="DL-13", category="System", dataloss=True, status="Info",
@@ -6647,6 +6651,12 @@ def self_test():
     check("SMB: unreadable (Access is denied.)" in _join(quiet["observed"]),
           "and the log that could not be read is named rather than counted "
           "as quiet  <-- pinned defect")
+    app_gone = decide_events([], [("Application", "Access is denied."),
+                                  ("System", "x")], 3, [])
+    check(app_gone["status"] == "Info" and app_gone.get("measured") is False
+          and "nothing recorded" not in app_gone["result"].lower(),
+          "an unreadable Application log is not measured, and the result does "
+          "not say nothing was recorded  <-- pinned defect")
     long_run = decide_events([("2026-09-%02d 00:00:00" % (n % 28 + 1), "e%d" % n)
                               for n in range(45)], [], 3, ["System"])
     check("5 more event(s) not listed" in _join(long_run["observed"]),
