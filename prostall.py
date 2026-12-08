@@ -3662,13 +3662,15 @@ def decide_search_index(start, state, local_roots, network_roots, counts,
     if not indexed:
         return dict(
             cid="PF-43", category="System", status="Pass", title=title,
-            result="Windows Search holds no item from the project folders.",
+            result="Windows Search holds no item from the project folders."
+                   + sample,
             observed=lines, expected="Project folders excluded from Windows "
                                      "Search.",
             impact="")
     return dict(
         cid="PF-43", category="System", status="Info", title=title,
-        result="Windows Search is indexing %d project folder(s)." % len(indexed),
+        result="Windows Search is indexing %d project folder(s)."
+               % len(indexed) + sample,
         observed=lines + ["Microsoft says an index above 400,000 items can "
                           "slow Windows Search. This check counts only the "
                           "project folders, up to %d each." % SEARCH_ROW_CAP],
@@ -3681,6 +3683,10 @@ def decide_search_index(start, state, local_roots, network_roots, counts,
             "Searching Windows > Exclude folders from enhanced search "
             "(Windows 11), or Settings > Search > Searching Windows > Add an "
             "excluded folder (Windows 10).")
+    sample = ""
+    if unqueried:
+        sample = (" Only %d of %d project folders were queried."
+                  % (len(local_roots), len(local_roots) + unqueried))
 
 
 def gpu_preference_flags(value):
@@ -8047,6 +8053,10 @@ def _pattern_covers(pattern, target, same_depth=False):
     def parts(path):
         return [p for p in path.replace("/", "\\").lower().rstrip("\\")
                 .split("\\")]
+        if omitted:
+            result = ("Listing a project folder on the share took %d ms, "
+                      "which is fine. Only %d of %d share folders were timed."
+                      % (worst, len(rows), len(rows) + omitted))
     want = parts(pattern)
     have = parts(target)
     if len(want) > len(have) or (same_depth and len(want) != len(have)):
@@ -8906,7 +8916,7 @@ def decide_aprx(pro_state, projects, omitted=0):
                      "this computer that OneDrive does not sync.")
     if found:
         status = "Warn"
-        result = "In the recent projects, %s." % " and ".join(found)
+        result = "In %s, %s." % (scope, " and ".join(found))
     elif incomplete:
         status = "Info"
         result = ("Could not read every project file in full; no refresh "
@@ -8938,6 +8948,10 @@ def decide_aprx(pro_state, projects, omitted=0):
 # the whole diagnostic can be driven from a stand-in machine in the self-test.
 # =============================================================================
 
+    scope = "the recent projects"
+    if omitted:
+        scope = ("the newest %d of %d recent projects"
+                 % (len(projects), len(projects) + omitted))
 LONG_PATH_PREFIX = "\\\\?\\"
 LONG_UNC_PREFIX = "\\\\?\\UNC\\"
 
@@ -8949,6 +8963,9 @@ LONG_PATH_FROM = 248
 
 def to_long_path(path):
     """The extended-length form of an absolute Windows path.
+        if omitted:
+            result = ("In %s, no layer refreshes on a timer, and the default "
+                      "geodatabase is on this computer." % scope)
 
     Windows stops at 260 characters unless the path starts with the
     extended-length prefix, and LongPathsEnabled is off on a default install,
@@ -19557,6 +19574,11 @@ def _self_test_body():
           "a project at the top of a drive keeps its drive root, and a share "
           "folder loses the trailing backslash  <-- pinned defect")
     wide = [(r"C:\P\p%d\a.aprx" % n, "t", "LOCAL")
+    check("Only 1 of 3 project folders were queried"
+          in pf43(unqueried=2)["result"]
+          and "queried" not in pf43()["result"],
+          "pf-43 names how many project folders it queried when others were "
+          "skipped  <-- pinned defect")
             for n in range(SEARCH_MAX_ROOTS + 3)]
     check(search_roots(wide)[2] == 3
           and len(search_roots(wide)[0]) == SEARCH_MAX_ROOTS,
@@ -20949,6 +20971,11 @@ def _self_test_body():
           == {"ExclusionPath": None},
           "the helper's file must hold the lists, and a BOM is skipped")
     check(elevate_case((None, "x"), allow=False)[1] == []
+    check("Only 1 of 6 share folders were timed" in decide_share_latency(
+              [("s", 10, 5, None)], omitted=5)["result"]
+          and "timed" not in decide_share_latency([("s", 10, 5, None)])["result"],
+          "pf-03 names how many share folders it timed when others were "
+          "skipped  <-- pinned defect")
           and elevate_case((None, "x"), admin=True)[1] == []
           and elevate_case((None, "x"), windows=False)[1] == [],
           "--no-elevate, an elevated run and a non-Windows run never ask  "
@@ -21791,6 +21818,14 @@ def _self_test_body():
           "measured, because nothing listed where the editor works  "
           "<-- pinned defect")
     check(r"C:\Docs\ArcGIS\Projects" in single["result"]
+    sampled = decide_aprx("closed", [project()] * 3, omitted=8)
+    check(sampled["status"] == "Pass"
+          and sampled["result"].startswith("In the newest 3 of 11 recent "
+                                           "projects, no layer refreshes")
+          and decide_aprx("closed", [project()])["result"].startswith(
+              "No layer refreshes"),
+          "pf-22 names how many recent projects it read when older ones were "
+          "skipped  <-- pinned defect")
           and "every recent project" not in single["result"].lower(),
           "and the result names the folder that was scanned and does not "
           "claim every recent project  <-- pinned defect")
