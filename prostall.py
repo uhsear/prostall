@@ -2573,6 +2573,7 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
              % (prefix, count, "" if count == 1 else "s", format_bytes(size),
                 stamp(newest)[:10])
              for prefix, count, newest, size in helpers]
+    helper_total = sum(count for prefix, count, newest, size in helpers)
     if dumps:
         return dict(
             cid="DL-09", category="ArcGISPro", dataloss=True,
@@ -2611,8 +2612,12 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
     return dict(
         cid="DL-09", category="ArcGISPro", dataloss=True, status="Info",
         title=title,
-        result="No crash files found. This does not rule out a crash: "
-               "closing a frozen Pro from Task Manager leaves no crash file.",
+        result="No %scrash files found%s. This does not rule out a crash: "
+               "closing a frozen Pro from Task Manager leaves no crash file."
+               % (("ArcGIS Pro ",
+                   " (%d dump%s from other Esri processes are listed below)"
+                   % (helper_total, "" if helper_total == 1 else "s"))
+                  if helper_total else ("", "")),
         observed=list(wer_lines) + extra,
         expected="Dump collection configured for ArcGISPro.exe before the next "
                  "hang, so there is an artefact to timestamp.",
@@ -17865,7 +17870,9 @@ def _self_test_body():
                 0, False) for n in range(8)]
     quiet = probe_crash(crash_env(sharing), {})
     check(quiet["status"] == "Info"
-          and "No crash files found" in quiet["result"]
+          and "No ArcGIS Pro crash files found (8 dumps from other Esri "
+              "processes are listed below)." in quiet["result"]
+          and "No crash files found" not in quiet["result"]
           and "ArcGISSharingServer: 8 dumps (8.00 MB), newest"
           in _join(quiet["observed"])
           and "helper dumps are not counted as Pro crashes"
