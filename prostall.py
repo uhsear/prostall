@@ -9249,6 +9249,11 @@ class Env(object):
         import tempfile
         folder = tempfile.mkdtemp(prefix="prostall-")
         out_path = os.path.join(folder, "out.json")
+        # The UAC prompt waits on a person, so it gets its own whole timeout
+        # and its wait is not charged to the run's child budget: a slow click
+        # must not starve the checks after it, nor a spent budget cut it.
+        spent = self._child_spent
+        self._child_spent = 0
         try:
             try:
                 self._run(elevated_defender_argv(self.powershell, out_path),
@@ -9256,6 +9261,8 @@ class Env(object):
                           env=without_psmodulepath(os.environ))
             except Exception as exc:
                 return None, self._why(exc)
+            finally:
+                self._child_spent = spent
             if not os.path.isfile(out_path):
                 return None, "no answer was written"
             with open(out_path, "rb") as handle:
@@ -25883,6 +25890,26 @@ def _self_test_body():
           "PowerShell child is started, and each read is unread with the "
           "reason, never an empty answer: 21 children at 30 seconds each "
           "could hold a run for ten minutes  <-- pinned defect")
+
+    class SlowUac(Env):
+        windows = True
+        seen = []
+
+        def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S, env=None):
+            def start(limit):
+                self.seen.append(limit)
+                self._child_spent += 100
+            return self._child(start, timeout)
+
+    slow_uac = SlowUac()
+    slow_uac._child_spent = slow_uac.child_budget_s - 1
+    uac_answer = slow_uac.read_defender_elevated()
+    check(slow_uac.seen == [min(ELEVATE_TIMEOUT_S, slow_uac.child_budget_s)]
+          and slow_uac._child_spent == slow_uac.child_budget_s - 1
+          and uac_answer == (None, "no answer was written"),
+          "the admin prompt gets its whole timeout even when the run budget "
+          "is nearly spent, and the time a person takes to answer it is not "
+          "charged to the checks after it  <-- pinned defect")
 
     class HungChild(Env):
         windows = True
