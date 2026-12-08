@@ -3653,7 +3653,11 @@ def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
     for name in env.subdirs(temp):
-        if not name.lower().startswith("arcgisprotemp"):
+        low_name = name.lower()
+        if not low_name.startswith("arcgisprotemp"):
+            continue
+        # the PF-07 script and its undo leave these behind on purpose
+        if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
         root = ntpath.join(temp, name)
         entries, _, _ = env.scan(root, depth=4, limit=4000)
@@ -4189,7 +4193,7 @@ def fix_cache_aside(env, checks, facts):
             "what": "Renamed the ESRI local cache folder aside. Pro rebuilds "
                     "it on the next launch.",
             "result": "%s -> %s" % (path, moved),
-            "undo": 'move "%s" "%s"' % (moved, path),
+            "undo": _undo_aside_command(path, moved),
             "when": stamp(env.now())}
 
 
@@ -4600,6 +4604,40 @@ def _ps_quote(text):
     return "'%s'" % _PS_SINGLE_QUOTES.sub(lambda m: m.group(0) * 2, text)
 
 
+# The undo for a folder renamed aside. Pro has usually rebuilt the folder by
+# the time anyone runs it, so it first renames the rebuilt one out of the way
+# (a rename onto an existing name fails, and `move` would nest the old folder
+# inside the new one), then renames the saved one back. The same text is
+# filled in here and, as a template, inside the generated scripts.
+_UNDO_ASIDE = (
+    "try { if (-not (Test-Path -LiteralPath @ASIDE@)) { throw 'The saved "
+    "copy is not there, so there is nothing to put back.' }; if (Test-Path "
+    "-LiteralPath @ORIG@) { Rename-Item -LiteralPath @ORIG@ -NewName "
+    "(@REBUILT@ + (Get-Date -Format yyyyMMddHHmmss)) -ErrorAction Stop }; "
+    "Rename-Item -LiteralPath @ASIDE@ -NewName @LEAF@ -ErrorAction Stop } "
+    "catch { Write-Warning ('Undo stopped: ' + $_.Exception.Message) }")
+
+# The same for the g*.cache files moved out of the local cache, one by one.
+_UNDO_GP = (
+    "try { $rebuilt = @REBUILT@ + (Get-Date -Format yyyyMMddHHmmss); foreach "
+    "($f in Get-ChildItem -LiteralPath @DEST@ -File -ErrorAction Stop) { "
+    "$now = Join-Path @CACHE@ $f.Name; if (Test-Path -LiteralPath $now) { "
+    "New-Item -ItemType Directory -Path $rebuilt -Force -ErrorAction Stop | "
+    "Out-Null; Move-Item -LiteralPath $now -Destination $rebuilt "
+    "-ErrorAction Stop }; Move-Item -LiteralPath $f.FullName -Destination "
+    "$now -ErrorAction Stop } } catch { Write-Warning ('Undo stopped: ' + "
+    "$_.Exception.Message) }")
+
+
+def _undo_aside_command(original, aside):
+    """The PowerShell line that puts a folder renamed aside back."""
+    leaf = ntpath.basename(original)
+    return (_UNDO_ASIDE.replace("@ORIG@", _ps_quote(original))
+            .replace("@REBUILT@", _ps_quote(leaf + ".rebuilt-"))
+            .replace("@ASIDE@", _ps_quote(aside))
+            .replace("@LEAF@", _ps_quote(leaf)))
+
+
 _PRO_CLOSED = ("    if (Get-Process ArcGISPro -ErrorAction SilentlyContinue) {\n"
                "        Write-Warning 'Close ArcGIS Pro first, then run this "
                "again.'; return\n"
@@ -4609,24 +4647,55 @@ _PRO_CLOSED = ("    if (Get-Process ArcGISPro -ErrorAction SilentlyContinue) {\n
 # -- the optional clean-up scripts ------------------------------------------
 # Each moves a folder aside with a dated name and prints the command that puts
 # it back. Pro rebuilds every one of these folders on its next start, so they
-# are safe to run whenever Pro is closed, alone or all together.
+# are safe to run whenever Pro is closed, alone or all together. Every step
+# that changes something stops on its first error (-ErrorAction Stop inside
+# try/catch) and says so, so a script never reports "Moved" for a rename that
+# failed.
 
 _STAMP = "    $stamp = '{0:yyyyMMddHHmmss}' -f (Get-Date)\n"
 
-# A script block, defined once per script, that renames one folder aside.
+# A script block that returns a path in single quotes, doubling any quote
+# inside it. The undo lines are built while the script runs, so the quoting
+# has to happen then: a profile called o'brien must still give a line that
+# parses.
+_QUOTE = (
+    "    $q = { param($s) \"'\" + ($s -replace "
+    "'[''\\u2018\\u2019\\u201a\\u201b]', '$0$0') + \"'\" }\n")
+
+# A script block, defined once per script, that renames one folder aside. It
+# returns $true when the folder is moved or was never there, $false when the
+# rename failed, so a caller can tell.
 _ASIDE = (
+    _QUOTE +
+    "    $undoAside = " + _ps_quote(_UNDO_ASIDE) + "\n"
+    "    $undoLine = {\n"
+    "        param($Original, $Aside)\n"
+    "        $leaf = Split-Path $Original -Leaf\n"
+    "        $undoAside.Replace('@ORIG@', (& $q $Original)).Replace("
+    "'@REBUILT@', (& $q ($leaf + '.rebuilt-'))).Replace('@ASIDE@', "
+    "(& $q $Aside)).Replace('@LEAF@', (& $q $leaf))\n"
+    "    }\n"
     "    $aside = {\n"
     "        param($Folder)\n"
     "        if (-not (Test-Path -LiteralPath $Folder)) {\n"
-    "            Write-Host \"Nothing to move: $Folder is not there.\"; return\n"
+    "            Write-Host \"Nothing to move: $Folder is not there.\"\n"
+    "            return $true\n"
     "        }\n"
     "        $leaf = Split-Path $Folder -Leaf\n"
     "        $name = '{0}.aside-{1}' -f $leaf, $stamp\n"
-    "        Rename-Item -LiteralPath $Folder -NewName $name\n"
+    "        try {\n"
+    "            Rename-Item -LiteralPath $Folder -NewName $name "
+    "-ErrorAction Stop\n"
+    "        } catch {\n"
+    "            Write-Warning \"Could not move $Folder aside, so nothing "
+    "changed there: $($_.Exception.Message) Close anything still using it "
+    "(Pro, or the Catalog indexer) and run this again.\"\n"
+    "            return $false\n"
+    "        }\n"
     "        Write-Host \"Moved aside: $Folder\"\n"
-    "        Write-Host \"  To undo, close Pro and run: Rename-Item "
-    "-LiteralPath '$(Join-Path (Split-Path $Folder) $name)' -NewName "
-    "'$leaf'\"\n"
+    "        Write-Host (\"  To undo, close Pro and run: \" + (& $undoLine "
+    "$Folder (Join-Path (Split-Path $Folder) $name)))\n"
+    "        return $true\n"
     "    }\n")
 
 _CACHE_PATH = (
@@ -4666,20 +4735,43 @@ _CACHE_GUARD = (
     "    }\n"
     "    $why = & $cacheUnsafe $cache\n" % (CACHE_SCAN_DEPTH - 1))
 
+# Each file moves on its own, so one that is locked is reported and left
+# where it was while the rest still go, and the count is of files moved.
 _GP_FILES = (
     "    $files = @(Get-ChildItem -LiteralPath $cache -File -Filter 'g*.cache' "
     "-ErrorAction SilentlyContinue |\n"
     "               Where-Object { $_.Name -match '^g\\d*\\.cache$' })\n"
     "    if (-not $files) {\n"
     "        Write-Host \"No geoprocessing cache files in $cache.\"\n"
-    "    } else {\n"
-    "        $dest = '{0}.gp-aside-{1}' -f $cache, $stamp\n"
-    "        New-Item -ItemType Directory -Path $dest | Out-Null\n"
-    "        $files | Move-Item -Destination $dest\n"
-    "        Write-Host \"Moved $($files.Count) geoprocessing cache file(s) to "
-    "$dest\"\n"
-    "        Write-Host \"  To undo, close Pro and run: Move-Item -Path "
-    "'$dest\\*' -Destination '$cache'\"\n"
+    "        return\n"
+    "    }\n"
+    "    $dest = '{0}.gp-aside-{1}' -f $cache, $stamp\n"
+    "    try {\n"
+    "        New-Item -ItemType Directory -Path $dest -ErrorAction Stop | "
+    "Out-Null\n"
+    "    } catch {\n"
+    "        Write-Warning \"Could not make $dest, so nothing was moved: "
+    "$($_.Exception.Message)\"\n"
+    "        return\n"
+    "    }\n"
+    "    $moved = 0\n"
+    "    foreach ($f in $files) {\n"
+    "        try {\n"
+    "            Move-Item -LiteralPath $f.FullName -Destination (Join-Path "
+    "$dest $f.Name) -ErrorAction Stop\n"
+    "            $moved++\n"
+    "        } catch {\n"
+    "            Write-Warning \"Could not move $($f.Name), so it stays where "
+    "it was: $($_.Exception.Message)\"\n"
+    "        }\n"
+    "    }\n"
+    "    Write-Host \"Moved $moved of $($files.Count) geoprocessing cache "
+    "file(s) to $dest\"\n"
+    "    if ($moved) {\n"
+    "        $undoGp = " + _ps_quote(_UNDO_GP) + "\n"
+    "        Write-Host (\"  To undo, close Pro and run: \" + $undoGp.Replace("
+    "'@REBUILT@', (& $q ($cache + '.gp-rebuilt-'))).Replace('@DEST@', "
+    "(& $q $dest)).Replace('@CACHE@', (& $q $cache)))\n"
     "    }\n")
 
 _FOLDERS = (
@@ -4692,7 +4784,7 @@ _FOLDERS = (
 def _aside_script(*folders):
     """One pasteable block that renames each named folder aside."""
     exprs = dict(_FOLDERS)
-    body = "".join(["    & $aside (%s)\n" % exprs[f] for f in folders])
+    body = "".join(["    $null = & $aside (%s)\n" % exprs[f] for f in folders])
     return "& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + body + "}"
 
 
@@ -4701,24 +4793,31 @@ _CACHE_REFUSED = ("    if ($why) { Write-Warning \"Not touching $cache because "
 
 
 def _gp_cache_script():
-    return ("& {\n" + _PRO_CLOSED + _STAMP + _CACHE_PATH + _CACHE_GUARD
-            + _CACHE_REFUSED + _GP_FILES + "}")
+    return ("& {\n" + _PRO_CLOSED + _STAMP + _QUOTE + _CACHE_PATH
+            + _CACHE_GUARD + _CACHE_REFUSED + _GP_FILES + "}")
 
 
 def _whole_cache_script():
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
-            + _CACHE_GUARD + _CACHE_REFUSED + "    & $aside $cache\n}")
+            + _CACHE_GUARD + _CACHE_REFUSED + "    $null = & $aside $cache\n}")
 
 
 def _everything_script():
     exprs = dict(_FOLDERS)
     return ("& {\n" + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_PATH
             + _CACHE_GUARD
+            + "    $failed = 0\n"
             + "    if ($why) { Write-Warning \"Not touching $cache because "
-              "$why.\" } else { & $aside $cache }\n"
-            + "".join(["    & $aside (%s)\n" % exprs[f]
-                       for f in ("index", "addins", "history")])
-            + "    Write-Host 'Done. Pro rebuilds these folders the next time "
+              "$why.\"; $failed++ }\n"
+              "    elseif (-not (& $aside $cache)) { $failed++ }\n"
+            + "".join(["    if (-not (& $aside (%s))) { $failed++ }\n"
+                       % exprs[f] for f in ("index", "addins", "history")])
+            + "    if ($failed) {\n"
+              "        Write-Warning \"$failed folder(s) could not be moved. "
+              "The ones that were are listed above, each with its undo.\"; "
+              "return\n"
+              "    }\n"
+              "    Write-Host 'Done. Pro rebuilds these folders the next time "
               "it starts, so the first start is slower than usual.'\n}")
 
 
@@ -4728,7 +4827,8 @@ _SOFT_RESET = (
     + _PRO_CLOSED + _STAMP + _ASIDE +
     "    $folders = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA "
     "'ESRI') -Directory -Filter 'ArcGISPro*' -ErrorAction SilentlyContinue |\n"
-    "                 Where-Object { $_.Name -notmatch '\\.aside-' } | "
+    "                 Where-Object { $_.Name -notmatch "
+    "'\\.(aside|rebuilt)-' } | "
     "ForEach-Object { $_.FullName })\n"
     "    $folders += Join-Path $env:APPDATA 'ESRI\\ArcGISPro'\n"
     "    $key = 'HKCU:\\Software\\ESRI\\ArcGISPro'\n"
@@ -4740,17 +4840,34 @@ _SOFT_RESET = (
     "        Write-Host 'Nothing changed. Set $Preview = $false to reset.'\n"
     "        return\n"
     "    }\n"
-    "    foreach ($f in $folders) { & $aside $f }\n"
+    "    $failed = 0\n"
+    "    foreach ($f in $folders) { if (-not (& $aside $f)) { $failed++ } }\n"
+    "    if ($failed) {\n"
+    "        Write-Warning \"$failed folder(s) could not be moved, so the "
+    "registry settings were left alone. Folders already moved are listed "
+    "above, each with its undo. Close anything still using the rest and run "
+    "this again.\"; return\n"
+    "    }\n"
     "    if (Test-Path -LiteralPath $key) {\n"
     "        $backup = Join-Path ([Environment]::GetFolderPath('Desktop')) "
     "('ArcGISPro-settings-{0}.reg' -f $stamp)\n"
     "        reg export 'HKCU\\Software\\ESRI\\ArcGISPro' \"$backup\" /y | "
     "Out-Null\n"
-    "        Rename-Item -LiteralPath $key -NewName \"ArcGISPro.aside-$stamp\"\n"
+    "        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "
+    "$backup)) {\n"
+    "            Write-Warning \"Could not save a copy of $key to $backup, so "
+    "the settings were left where they are.\"; return\n"
+    "        }\n"
+    "        try {\n"
+    "            Rename-Item -LiteralPath $key -NewName "
+    "\"ArcGISPro.aside-$stamp\" -ErrorAction Stop\n"
+    "        } catch {\n"
+    "            Write-Warning \"Could not move $key aside: "
+    "$($_.Exception.Message) The copy in $backup is still good.\"; return\n"
+    "        }\n"
     "        Write-Host \"Moved aside: $key (a copy is saved in $backup)\"\n"
-    "        Write-Host \"  To undo, close Pro and run: Rename-Item "
-    "-LiteralPath 'HKCU:\\Software\\ESRI\\ArcGISPro.aside-$stamp' -NewName "
-    "'ArcGISPro'\"\n"
+    "        Write-Host (\"  To undo, close Pro and run: \" + (& $undoLine $key "
+    "\"$key.aside-$stamp\"))\n"
     "    }\n"
     "    Write-Host 'Pro starts with default settings. Sign in again, and "
     "add your folder and database connections back from Favorites if they "
@@ -4815,17 +4932,23 @@ def _check_scripts(check):
                 "Removes PYTHONPATH, PYTHONHOME and PYTHONSTARTUP from your "
                 "user account and prints each old value so it can be put "
                 "back. A variable set for the whole computer needs IT.",
-                "& {\n"
+                "& {\n" + _QUOTE +
                 "    foreach ($name in 'PYTHONPATH', 'PYTHONHOME', "
                 "'PYTHONSTARTUP') {\n"
                 "        $value = [Environment]::GetEnvironmentVariable($name, "
                 "'User')\n"
                 "        if ($value) {\n"
-                "            [Environment]::SetEnvironmentVariable($name, $null, "
-                "'User')\n"
+                "            try {\n"
+                "                [Environment]::SetEnvironmentVariable($name, "
+                "$null, 'User')\n"
+                "            } catch {\n"
+                "                Write-Warning \"Could not remove ${name}: "
+                "$($_.Exception.Message)\"; continue\n"
+                "            }\n"
                 "            Write-Host \"Removed $name (it was $value).\"\n"
-                "            Write-Host \"  To undo: [Environment]::"
-                "SetEnvironmentVariable('$name', '$value', 'User')\"\n"
+                "            Write-Host (\"  To undo: [Environment]::"
+                "SetEnvironmentVariable(\" + (& $q $name) + ', ' + (& $q "
+                "$value) + \", 'User')\")\n"
                 "        }\n"
                 "        if ([Environment]::GetEnvironmentVariable($name, "
                 "'Machine')) {\n"
@@ -4854,6 +4977,11 @@ def _check_scripts(check):
                 "        Write-Warning \"proswap.bat is not at $swap.\"; return\n"
                 "    }\n"
                 "    & $swap arcgispro-py3\n"
+                "    if ($LASTEXITCODE -ne 0) {\n"
+                "        Write-Warning \"proswap.bat failed (exit code "
+                "$LASTEXITCODE), so Pro's Python environment was not "
+                "changed.\"; return\n"
+                "    }\n"
                 "    Write-Host 'Pro uses arcgispro-py3 from its next start. To "
                 "go back, pick the clone in Pro: Settings > Package Manager.'\n"
                 "}"))
@@ -4871,11 +4999,17 @@ def _check_scripts(check):
                 "    $key = 'HKCU:\\Software\\ODBC\\ODBC.INI\\ODBC'\n"
                 "    if ((Get-ItemProperty -LiteralPath $key -Name Trace "
                 "-ErrorAction SilentlyContinue).Trace -eq '1') {\n"
-                "        Set-ItemProperty -LiteralPath $key -Name Trace -Value "
-                "'0'\n"
-                "        Write-Host 'ODBC tracing is off for your account.'\n"
-                "        Write-Host \"  To undo: Set-ItemProperty -LiteralPath "
-                "'$key' -Name Trace -Value '1'\"\n"
+                "        try {\n"
+                "            Set-ItemProperty -LiteralPath $key -Name Trace "
+                "-Value '0' -ErrorAction Stop\n"
+                "            Write-Host 'ODBC tracing is off for your "
+                "account.'\n"
+                "            Write-Host \"  To undo: Set-ItemProperty "
+                "-LiteralPath '$key' -Name Trace -Value '1'\"\n"
+                "        } catch {\n"
+                "            Write-Warning \"Could not turn ODBC tracing off: "
+                "$($_.Exception.Message)\"\n"
+                "        }\n"
                 "    } else {\n"
                 "        Write-Host 'ODBC tracing was not on for your account.'\n"
                 "    }\n"
@@ -4939,9 +5073,10 @@ def cleanup_scripts(check):
 
     These are offered, not run: the person copies one into PowerShell. Each is
     wrapped in & { } so a pasted script stops as a whole when a guard says
-    stop, rather than one line at a time. Nothing here deletes a file
-    outright. The one that removes folders sends them to the Recycle Bin, and
-    only after a preview run that changes nothing.
+    stop, rather than one line at a time. Nothing here deletes a file or a
+    folder. The ones that clear folders rename them aside and print the
+    undo, and the session-folder one only after a preview run that changes
+    nothing.
     """
     cid = check["id"]
     # The folders the check measured. Never check_paths: that reads prose.
@@ -4971,21 +5106,25 @@ def cleanup_scripts(check):
             "        } | Format-Table -AutoSize\n"
             "}"))
         out.append((
-            "Recycle old session folders",
-            "Sends session folders older than 7 days to the Recycle Bin. It "
-            "keeps any folder that holds a project file, and the ones this "
-            "report says may hold unsaved work. The first run only lists what "
-            "it would do; change $Preview to $false to act.",
+            "Move old session folders aside",
+            "Renames session folders older than 7 days to <name>.aside-<date> "
+            "and prints the undo for each. It keeps any folder that holds a "
+            "project file, and the ones this report says may hold unsaved "
+            "work. Nothing is deleted: the renamed folders still take their "
+            "space until you remove them yourself. The first run only lists "
+            "what it would do; change $Preview to $false to act.",
             "& {\n"
-            "    $Preview = $true    # change to $false to recycle the folders\n"
+            "    $Preview = $true    # change to $false to move the folders "
+            "aside\n"
             "    $Days    = 7\n"
-            "    $Keep    = @(%s)\n"
-            "%s"
-            "    Add-Type -AssemblyName Microsoft.VisualBasic\n"
+            "    $Keep    = @(" + ", ".join([_ps_quote(k) for k in keep])
+            + ")\n"
+            + _PRO_CLOSED + _STAMP + _ASIDE +
             "    $cutoff = (Get-Date).AddDays(-$Days)\n"
             "    Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "
             "'ArcGISProTemp*' |\n"
-            "        Where-Object { $_.LastWriteTime -lt $cutoff } |\n"
+            "        Where-Object { $_.LastWriteTime -lt $cutoff -and "
+            "$_.Name -notmatch '\\.aside-' } |\n"
             "        ForEach-Object {\n"
             "            $held = Get-ChildItem -LiteralPath $_.FullName -Recurse "
             "-File -Filter '*.aprx' -ErrorAction SilentlyContinue\n"
@@ -4993,14 +5132,11 @@ def cleanup_scripts(check):
             "                Write-Host \"Kept, may hold unsaved work: "
             "$($_.FullName)\"; return\n"
             "            }\n"
-            "            if ($Preview) { Write-Host \"Would recycle: "
+            "            if ($Preview) { Write-Host \"Would move aside: "
             "$($_.FullName)\"; return }\n"
-            "            [Microsoft.VisualBasic.FileIO.FileSystem]::"
-            "DeleteDirectory($_.FullName, 'OnlyErrorDialogs', "
-            "'SendToRecycleBin')\n"
-            "            Write-Host \"Recycled: $($_.FullName)\"\n"
+            "            $null = & $aside $_.FullName\n"
             "        }\n"
-            "}" % (", ".join([_ps_quote(k) for k in keep]), _PRO_CLOSED)))
+            "}"))
     elif cid == "PF-06" and paths and check["autofixable"]:
         out.append((
             "Move the cache aside",
@@ -5008,22 +5144,17 @@ def cleanup_scripts(check):
             "fresh one. Nothing is deleted, and it prints the command to undo. "
             "Once Pro has worked well for a week, the renamed folder can go.",
             "& {\n"
-            "    $Cache = %s\n"
-            "%s%s%s"
+            "    $Cache = " + _ps_quote(paths[0]) + "\n"
+            + _PRO_CLOSED + _STAMP + _ASIDE + _CACHE_GUARD
+            + _CACHE_REFUSED +
             "    if (-not (Test-Path -LiteralPath $Cache)) {\n"
             "        Write-Warning \"There is no cache folder at $Cache.\"; "
             "return\n"
             "    }\n"
-            "    $name = '{0}.aside-{1:yyyyMMddHHmmss}' -f (Split-Path $Cache "
-            "-Leaf), (Get-Date)\n"
-            "    Rename-Item -LiteralPath $Cache -NewName $name\n"
-            "    Write-Host \"Renamed to $name. Pro builds a new cache when it "
-            "next starts.\"\n"
-            "    Write-Host \"To undo, close Pro and run: Rename-Item "
-            "-LiteralPath '$(Join-Path (Split-Path $Cache) $name)' -NewName "
-            "'$(Split-Path $Cache -Leaf)'\"\n"
-            "}" % (_ps_quote(paths[0]), _PRO_CLOSED, _CACHE_GUARD,
-                   _CACHE_REFUSED)))
+            "    if (& $aside $Cache) {\n"
+            "        Write-Host 'Pro builds a new cache when it next starts.'\n"
+            "    }\n"
+            "}"))
     elif cid == "DL-09":
         out.append((
             "Collect the crash files for a support case",
@@ -5040,8 +5171,13 @@ def cleanup_scripts(check):
             "-ErrorAction SilentlyContinue)\n"
             "    if (-not $dumps) { Write-Host 'No crash files found.'; "
             "return }\n"
-            "    Compress-Archive -LiteralPath $dumps.FullName "
-            "-DestinationPath $zip -Force\n"
+            "    try {\n"
+            "        Compress-Archive -LiteralPath $dumps.FullName "
+            "-DestinationPath $zip -Force -ErrorAction Stop\n"
+            "    } catch {\n"
+            "        Write-Warning \"Could not write $($zip): "
+            "$($_.Exception.Message)\"; return\n"
+            "    }\n"
             "    Write-Host \"Copied $($dumps.Count) crash file(s) into "
             "$zip\"\n"
             "}"))
@@ -5060,11 +5196,17 @@ def cleanup_scripts(check):
             "        Where-Object { $_.Message -match 'ArcGISPro' }\n"
             "    $sys = Get-WinEvent -FilterHashtable @{LogName='System'; "
             "Id=41,6008; StartTime=$since} -ErrorAction SilentlyContinue\n"
-            "    @($app) + @($sys) | Sort-Object TimeCreated -Descending |\n"
-            "        Select-Object TimeCreated, LogName, Id, ProviderName,\n"
-            "            @{n='Message'; e={ ($_.Message -split \"`r?`n\")[0] }} "
-            "|\n"
-            "        Export-Csv -LiteralPath $csv -NoTypeInformation\n"
+            "    try {\n"
+            "        @($app) + @($sys) | Sort-Object TimeCreated -Descending |\n"
+            "            Select-Object TimeCreated, LogName, Id, ProviderName,\n"
+            "                @{n='Message'; e={ ($_.Message -split "
+            "\"`r?`n\")[0] }} |\n"
+            "            Export-Csv -LiteralPath $csv -NoTypeInformation "
+            "-ErrorAction Stop\n"
+            "    } catch {\n"
+            "        Write-Warning \"Could not write $($csv): "
+            "$($_.Exception.Message)\"; return\n"
+            "    }\n"
             "    Write-Host \"Saved to $csv\"\n"
             "}" % EVENT_WINDOW_DAYS))
     elif cid == "DL-07" and [p for p in paths if is_projects_root(p)]:
@@ -7320,6 +7462,25 @@ def _self_test_body():
           "not a recovery lead  <-- pinned defect")
     check("ArcGISProTemp67890" not in leftovers["detail"],
           "so the husk is not on the list of folders to open first")
+    moved_temp = r"C:\Users\editor\AppData\Local\Temp"
+    moved_env = FakeEnv(
+        envvars={"TEMP": moved_temp},
+        tree={moved_temp: [("ArcGISProTemp1.aside-20260101", 0, 20, 0, True),
+                           ("ArcGISProTemp2.rebuilt-20260101", 0, 20, 0, True),
+                           ("ArcGISProTemp3", 0, 20, 0, True)],
+              moved_temp + r"\ArcGISProTemp1.aside-20260101":
+                  [("scratch.aprx", 180000, 20, 0, False)],
+              moved_temp + r"\ArcGISProTemp2.rebuilt-20260101":
+                  [("scratch.aprx", 180000, 20, 0, False)],
+              moved_temp + r"\ArcGISProTemp3":
+                  [("scratch.aprx", 180000, 20, 0, False)]})
+    moved_check = probe_protemp(moved_env, {})
+    check("1 of 1 folder(s) still hold" in _join(moved_check["observed"])
+          and ".aside-" not in moved_check["detail"]
+          and ".rebuilt-" not in moved_check["detail"],
+          "a session folder already renamed aside or rebuilt is not counted "
+          "as a leftover again, so a re-run after the cleanup stops warning "
+          "about folders the script moved  <-- pinned defect")
     check("readme.txt" not in by_id(document["checks"], "DL-09")["observed"],
           "a file that is not a dump is not counted as one, because a Windows "
           "name filter also matches the short alias  <-- pinned defect")
@@ -7575,8 +7736,14 @@ def _self_test_body():
     cache_record = [r for r in applied_run["applied"] if r["id"] == "AP-01"][0]
     check(".prostall-" in cache_record["result"],
           "the cache folder is renamed aside, never deleted  <-- pinned defect")
-    check(cache_record["undo"].startswith("move "),
-          "and the undo moves it straight back")
+    cache_undo = cache_record["undo"]
+    check("Rename-Item -LiteralPath" in cache_undo
+          and not re.search(r"\bmove\b", cache_undo),
+          "and the undo is a PowerShell rename, not the cmd move that nested "
+          "the old folder inside the rebuilt one  <-- pinned defect")
+    check(0 < cache_undo.find(".rebuilt-") < cache_undo.rfind("-NewName"),
+          "and it renames the folder Pro rebuilt out of the way before it "
+          "puts the old one back  <-- pinned defect")
     applied_text = "\n".join(render(applied_run))
     check("Changed by --apply:" in applied_text
           and "- [AP-02]" in applied_text,
@@ -9117,11 +9284,17 @@ def _self_test_body():
           "each folder has a Copy button and a link that opens it")
     temp_scripts = cleanup_scripts(temp_check)
     recycle = [code for title, what, code in temp_scripts
-               if "Recycle" in title][0]
-    check("$Preview = $true" in recycle and "SendToRecycleBin" in recycle
-          and "Remove-Item" not in recycle,
-          "the folder cleanup previews by default and sends to the Recycle "
-          "Bin, never deleting outright  <-- pinned defect")
+               if "aside" in title][0]
+    check("$Preview = $true" in recycle and "& $aside $_.FullName" in recycle
+          and "Remove-Item" not in recycle
+          and "DeleteDirectory" not in recycle
+          and "SendToRecycleBin" not in recycle,
+          "the folder cleanup previews by default and renames aside, because "
+          "the Recycle Bin call deleted for good where the bin was off or "
+          "too small  <-- pinned defect")
+    check("-notmatch '\\.aside-'" in recycle,
+          "and it does not pick up its own renamed folders on the next run  "
+          "<-- pinned defect")
     check("'ArcGISProTemp12345', 'ArcGISProTemp24680'" in recycle
           and "*.aprx" in recycle,
           "and it keeps the folders this report says may hold unsaved work")
@@ -9136,9 +9309,8 @@ def _self_test_body():
           "stops the whole paste, not one line of it  <-- pinned defect")
     check(all(["Get-Process ArcGISPro" in code
                for c in sick_doc["checks"] for t, w, code in cleanup_scripts(c)
-               if "Rename-Item" in code or "Recycle" in t]),
-          "a script that moves or recycles Pro's files first checks that Pro "
-          "is closed")
+               if "Rename-Item" in code]),
+          "a script that moves Pro's files first checks that Pro is closed")
 
     def script_of(cid, title_part, observed="", detail="", paths=()):
         """The one script for a check whose title holds title_part, or None."""
@@ -9185,8 +9357,8 @@ def _self_test_body():
           "apostrophe in the path doubled  <-- pinned defect")
     check(cache_script is not None
           and in_order(cache_script, "Get-Process ArcGISPro",
-                       "Test-Path -LiteralPath $Cache",
-                       "Rename-Item -LiteralPath $Cache", "To undo"),
+                       "Test-Path -LiteralPath $Cache", "& $aside $Cache")
+          and "To undo" in cache_script,
           "it checks that Pro is closed and the folder exists before the "
           "rename, and prints the undo")
     check(script_of("PF-06", "Move the cache", "no folder named here") is None,
@@ -9479,12 +9651,216 @@ def _self_test_body():
           "and for the same file types, to the same depth, as the probe")
     check(all([code.index("& $cacheUnsafe") < code.index(move)
                for name, code in cache_scripts
-               for move in ("& $aside $cache", "Move-Item -Destination",
+               for move in ("& $aside $cache", "& $aside $Cache",
+                            "Move-Item -Destination", "Move-Item -LiteralPath",
                             "Rename-Item -LiteralPath $Cache")
                if move in code])
           and all(["if ($why)" in code for name, code in cache_scripts]),
           "and the check comes before the move, and stops it  "
           "<-- pinned defect")
+
+    # ------------------------------------------- undo lines and script errors
+    print("-" * 70)
+    print("undo lines and script errors")
+    quote_path = r"C:\Users\o'brien\Local Caches"
+    quote_undo = _undo_aside_command(quote_path, quote_path + ".prostall-1")
+    check("o''brien" in quote_undo
+          and "o'brien" not in quote_undo.replace("''", ""),
+          "a path with an apostrophe in it gives an undo line with the "
+          "apostrophe doubled, so it parses  <-- pinned defect")
+    check(u"bob\u2019\u2019s" in _undo_aside_command(
+              u"C:\\bob\u2019s", u"C:\\bob\u2019s.prostall-1"),
+          "and a curly quote is doubled too")
+    check(quote_undo.count("-LiteralPath") == 4
+          and 0 <= quote_undo.find("Test-Path") < quote_undo.find("Rename-Item"),
+          "every path in it is literal, so [ and ] in a folder name are not "
+          "wildcards, and the saved folder is checked for before anything "
+          "moves  <-- pinned defect")
+    check(all([("\\u%s" % n) in _QUOTE
+               for n in ("2018", "2019", "201a", "201b")]),
+          "the script's own quote doubler covers every quote PowerShell reads "
+          "as the end of a string")
+    cache_check = {"id": "PF-06", "detail": "", "autofixable": True,
+                   "observed": r"C:\Users\o'brien\ESRI\Local Caches and 3 files",
+                   "paths": [r"C:\Users\o'brien\ESRI\Local Caches"]}
+    quoted_script = cleanup_scripts(cache_check)[0][2]
+    check("$Cache = 'C:\\Users\\o''brien\\ESRI\\Local Caches'" in quoted_script
+          and "& $aside $Cache" in quoted_script,
+          "the cache script embeds a path with an apostrophe in it quoted, and "
+          "moves it with the shared rename")
+    py_vars = cleanup_scripts({"id": "PF-30", "detail": "",
+                               "observed": "PYTHONPATH = C:\\x"})
+    py_swap = cleanup_scripts({"id": "PF-30", "detail": "",
+                               "observed": "<older release>"})
+    scripts_all = (every_script + [code for t, w, code in optional]
+                   + [code for t, w, code in py_vars + py_swap])
+    state_cmdlets = re.compile(r"\b(Rename-Item|Move-Item|New-Item|"
+                               r"Set-ItemProperty|Compress-Archive|"
+                               r"Export-Csv)\b")
+    unguarded = [line.strip() for code in scripts_all
+                 for line in code.split("\n")
+                 if "Write-Host" not in line
+                 and len(state_cmdlets.findall(line))
+                 > line.count("-ErrorAction Stop")]
+    check(len(scripts_all) > 10 and not unguarded,
+          "every step that changes something carries -ErrorAction Stop, "
+          "because a failed rename or move does not stop a script on its own "
+          "and the next line reported success  <-- pinned defect")
+    check(all(["catch" in code for code in scripts_all
+               if state_cmdlets.search(code)]),
+          "and each such script catches the error and says what failed")
+    check(not [code for code in scripts_all
+               if "DeleteDirectory" in code or "VisualBasic" in code
+               or "SendToRecycleBin" in code or "Remove-Item" in code],
+          "no script anywhere deletes: not through Remove-Item, and not "
+          "through the shell's Recycle Bin call  <-- pinned defect")
+    old_undo_text = ("'$(Join-Path", "-NewName '$leaf'", "Move-Item -Path '$dest",
+                     "'$name', '$value'", "-NewName 'ArcGISPro'")
+    check(not [code for code in scripts_all for text in old_undo_text
+               if text in code],
+          "no script builds an undo line by pasting a value between single "
+          "quotes at run time  <-- pinned defect")
+    check(all(["$q = {" in code for code in scripts_all
+               if "& $undoLine" in code or "$undoGp" in code
+               or "SetEnvironmentVariable(" in code]),
+          "every script that prints an undo defines the quote doubler first")
+    check("(& $q $value)" in py_vars[0][2],
+          "the Python-variable undo quotes the old value too, which can hold "
+          "an apostrophe  <-- pinned defect")
+    check("if ($LASTEXITCODE -ne 0)" in [c for t, w, c in py_swap
+                                         if t.startswith("Switch Pro")][0],
+          "the environment switch checks proswap's exit code before it says "
+          "Pro will use the new one")
+    gp_script = [code for t, w, code in optional if "geoprocessing cache" in t
+                 and "Clear" in t][0]
+    check("Moved $moved of $($files.Count)" in gp_script
+          and "foreach ($f in $files)" in gp_script
+          and gp_script.index("$moved++") < gp_script.index("Moved $moved of")
+          and "Move-Item -Path" not in gp_script,
+          "the g*.cache script moves each file on its own and reports how "
+          "many actually moved, not how many it meant to  <-- pinned defect")
+    check(0 < everything.find("if ($failed)") < everything.find("Write-Host "
+                                                                "'Done.")
+          and everything.count("$failed++") == 5,
+          "the all-at-once script says Done only when every folder moved")
+    check(0 < reset.find("if ($failed)") < reset.find("reg export")
+          < reset.find("if ($LASTEXITCODE -ne 0")
+          < reset.find("Rename-Item -LiteralPath $key")
+          and "(aside|rebuilt)" in reset,
+          "the settings reset stops before the registry when a folder did not "
+          "move, and checks reg export worked before it renames the key  "
+          "<-- pinned defect")
+
+    # The same scripts, handed to PowerShell. Windows only: nothing here is
+    # asserted on a host with no powershell.exe, and the skip is printed.
+    ps_exe = shutil.which("powershell") if os.name == "nt" else None
+    if not ps_exe:
+        print("SKIP  the generated PowerShell is parsed and run only where "
+              "powershell.exe is found")
+    else:
+        import subprocess
+        box = tempfile.mkdtemp(prefix="prostall-ps-")
+        try:
+            names = []
+            for n, code in enumerate(scripts_all + [cache_undo, quote_undo]):
+                path = os.path.join(box, "script%03d.ps1" % n)
+                with io.open(path, "w", encoding="ascii") as handle:
+                    handle.write(u"%s\n" % code)
+                names.append(path)
+            parse = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                 "try { $bad = 0; foreach ($f in Get-ChildItem -LiteralPath "
+                 "'%s' -Filter *.ps1) { $t = $null; $e = $null; "
+                 "[void][System.Management.Automation.Language.Parser]::"
+                 "ParseFile($f.FullName, [ref]$t, [ref]$e); if ($e.Count) { "
+                 "$bad++; Write-Output ('BAD ' + $f.Name + ' ' + "
+                 "$e[0].Message) } }; Write-Output ('PARSED ' + %d + ' BAD ' "
+                 "+ $bad) } catch { Write-Output 'UNAVAILABLE' }"
+                 % (box.replace("'", "''"), len(names))],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=120)
+            parsed_all = "PARSED %d BAD 0" % len(names) in parse.stdout
+            if "PARSED" in parse.stdout:
+                check(parsed_all, "every generated script parses as "
+                      "PowerShell%s" % ("" if parsed_all else ": " +
+                      parse.stdout.strip().replace("\n", " | ")))
+            else:
+                print("SKIP  PowerShell here cannot call the parser (%s)"
+                      % (parse.stdout.strip() or "no output"))
+            for name in ("plain", "o'brien", u"bob\u2019s [x]"):
+                cache = os.path.join(box, name, "Local Caches")
+                os.makedirs(os.path.join(cache, "map"))
+                with io.open(os.path.join(cache, "g0.cache"), "w") as handle:
+                    handle.write(u"old")
+                moved = fix_cache_aside(Env(), [], {"cache_path": cache})
+                os.makedirs(os.path.join(cache, "rebuilt"))
+                with io.open(os.path.join(cache, "rebuilt", "new.bin"),
+                             "w") as handle:
+                    handle.write(u"new")
+                undo = subprocess.run(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                     moved["undo"]], stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, universal_newlines=True,
+                    timeout=120)
+                beside = os.listdir(os.path.join(box, name))
+                kept = [d for d in beside if ".rebuilt-" in d]
+                check(not undo.stderr.strip()
+                      and os.path.isfile(os.path.join(cache, "g0.cache"))
+                      and os.path.isdir(os.path.join(cache, "map"))
+                      and not os.path.exists(os.path.join(cache, "rebuilt"))
+                      and len(kept) == 1
+                      and os.path.isfile(os.path.join(box, name, kept[0],
+                                                      "rebuilt", "new.bin"))
+                      and not [d for d in beside if ".prostall-" in d],
+                      "run in PowerShell, the AP-01 undo for a cache under "
+                      "'%s' puts the old folder back after Pro rebuilt it, "
+                      "keeps the rebuilt one beside it, and nests nothing  "
+                      "<-- pinned defect" % name.replace(u"\u2019", "'"))
+                again = subprocess.run(
+                    [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                     moved["undo"]], stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, universal_newlines=True,
+                    timeout=120)
+                check("Undo stopped" in again.stdout + again.stderr
+                      and os.path.isfile(os.path.join(cache, "g0.cache")),
+                      "and running the undo a second time stops with a "
+                      "message and leaves the restored folder where it is")
+            gp_cache = os.path.join(box, "gp", "Local Caches")
+            gp_aside = gp_cache + ".gp-aside-1"
+            for folder in (gp_cache, gp_aside):
+                os.makedirs(folder)
+            for folder, name, text in ((gp_aside, "g0.cache", u"old0"),
+                                       (gp_aside, "g5.cache", u"old5"),
+                                       (gp_cache, "g0.cache", u"rebuilt0"),
+                                       (gp_cache, "keep.txt", u"keep")):
+                with io.open(os.path.join(folder, name), "w") as handle:
+                    handle.write(text)
+            gp_undo = (_UNDO_GP
+                       .replace("@REBUILT@", _ps_quote(gp_cache + ".gp-rebuilt-"))
+                       .replace("@DEST@", _ps_quote(gp_aside))
+                       .replace("@CACHE@", _ps_quote(gp_cache)))
+            gp_run = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", gp_undo],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=120)
+            gp_kept = [d for d in os.listdir(os.path.join(box, "gp"))
+                       if ".gp-rebuilt-" in d]
+
+            def gp_text(*parts):
+                with io.open(os.path.join(*parts)) as handle:
+                    return handle.read()
+            check(not gp_run.stderr.strip() and len(gp_kept) == 1
+                  and gp_text(gp_cache, "g0.cache") == u"old0"
+                  and gp_text(gp_cache, "g5.cache") == u"old5"
+                  and gp_text(gp_cache, "keep.txt") == u"keep"
+                  and gp_text(box, "gp", gp_kept[0], "g0.cache") == u"rebuilt0"
+                  and not os.listdir(gp_aside),
+                  "run in PowerShell, the g*.cache undo moves a file Pro "
+                  "rebuilt aside before it puts the old one back, so the "
+                  "rebuilt one is kept and nothing is overwritten  "
+                  "<-- pinned defect")
+        finally:
+            shutil.rmtree(box, ignore_errors=True)
 
     # --------------------------------- geoprocessing and database start-up
     print("-" * 70)
