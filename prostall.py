@@ -373,17 +373,6 @@ NOT_MEASURED = (
     "not re-verified",
 )
 
-# The symptoms the checks map onto, kept generic. An Impact line that does not
-# name one of these is describing a machine, not a complaint.
-SYMPTOMS = (
-    ("S1", "the project opens slowly, minutes rather than seconds"),
-    ("S2", "the session hangs for minutes mid-edit, sometimes to a force-close"),
-    ("S3", "saved edits are silently gone after such a hang (most serious)"),
-    ("S4", "a field-calculated value updates the table but the map does not redraw"),
-    ("S5", "copy or paste of a feature does nothing for many seconds, and "
-           "retries duplicate it"),
-)
-
 # Report format version. Bumped when the JSON shape changes, so a diff against
 # an older report from a known-good workstation fails loudly instead of quietly.
 # 2 added the plain-language "result" sentence to every check.
@@ -958,7 +947,9 @@ def is_network_path(path, network_drives=()):
     """
     if not path or not path.strip():
         return False
-    path = path.replace("/", "\\")
+    path = from_long_path(path.replace("/", "\\"))
+    if path.startswith((LONG_PATH_PREFIX, "\\\\.\\")):
+        return False
     if path.startswith("\\\\"):
         return True
     drive = ntpath.splitdrive(path)[0]
@@ -1052,7 +1043,7 @@ def path_root(path):
     """The drive or share root of a Windows path, or an empty string."""
     if not path:
         return ""
-    return ntpath.splitdrive(path.replace("/", "\\"))[0]
+    return ntpath.splitdrive(from_long_path(path.replace("/", "\\")))[0]
 
 
 def expand_vars(env, text):
@@ -2584,6 +2575,7 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
              % (prefix, count, "" if count == 1 else "s", format_bytes(size),
                 stamp(newest)[:10])
              for prefix, count, newest, size in helpers]
+    helper_total = sum(count for prefix, count, newest, size in helpers)
     if dumps:
         return dict(
             cid="DL-09", category="ArcGISPro", dataloss=True,
@@ -2622,8 +2614,12 @@ def decide_crash(dumps, recent, wer_lines, wer_configured, total=None,
     return dict(
         cid="DL-09", category="ArcGISPro", dataloss=True, status="Info",
         title=title,
-        result="No crash files found. This does not rule out a crash: "
-               "closing a frozen Pro from Task Manager leaves no crash file.",
+        result="No %scrash files found%s. This does not rule out a crash: "
+               "closing a frozen Pro from Task Manager leaves no crash file."
+               % (("ArcGIS Pro ",
+                   " (%d dump%s from other Esri processes are listed below)"
+                   % (helper_total, "" if helper_total == 1 else "s"))
+                  if helper_total else ("", "")),
         observed=list(wer_lines) + extra,
         expected="Dump collection configured for ArcGISPro.exe before the next "
                  "hang, so there is an artefact to timestamp.",
@@ -6114,7 +6110,7 @@ def effective_setting(section, name, default, user, admin, admin_unreadable):
 
 
 def decide_perf_settings(remote, config_path, user, admin, admin_unreadable,
-                         admin_file):
+                         admin_file, index_copies=0):
     """PF-50. Esri's recommended settings for people who work on remote data.
 
     remote: whether a database server, a portal or a user connection file was
@@ -6124,14 +6120,21 @@ def decide_perf_settings(remote, config_path, user, admin, admin_unreadable,
     Esri's defaults are published, so a setting that is not stored is read at
     its default, and four of the seven defaults are below the recommendation.
     That is reported as "at Esri default", never as misconfigured.
+
+    index_copies: how many connection files were ignored because they are
+    Pro's own search-index copies. The Skipped text then says why DL-11 lists
+    files that this check does not count.
     """
     title = "Esri-recommended settings for remote data"
     if not remote:
         return dict(
             cid="PF-50", category="Display", status="Skipped", measured=False,
             title=title,
-            result="Not checked: no database server, portal or connection "
-                   "file was found.",
+            result=("Not checked: no database server, portal or connection "
+                    "file was found." if not index_copies else
+                    "Not checked: no database server or portal was given, "
+                    "and the only connection files are Pro's search-index "
+                    "copies (see DL-11)."),
             observed="Nothing points at remote data, so the settings were "
                      "not read.",
             expected="Remote-data settings are checked only when remote data "
@@ -9000,8 +9003,6 @@ FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
 PLACEHOLDER_ATTRS = (FILE_ATTRIBUTE_RECALL_ON_OPEN
                      | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
 
-HIVES = ("HKCU", "HKLM", "HKCR", "HKU")
-
 
 def stamp(epoch):
     """UTC timestamp for a report line.
@@ -11526,7 +11527,7 @@ def probe_backup(env, facts):
     home = ("NETWORK" if "NETWORK" in classes
             else classes[0] if classes else "unknown")
     return decide_backup(path, settings, home,
-                         env.reg(PRO_REG_KEY, "Version"), facts["admin"],
+                         pro_reg(env, "Version"), facts["admin"],
                          facts["admin_state"])
 
 
@@ -12809,8 +12810,8 @@ def probe_platform(env, facts):
     # PF-04 publishes facts["pro_release"] from the exe. The registry release
     # stands in only when PF-04 did not run. Compared on major.minor only.
     release = (facts.get("pro_release")
-               or env.reg(PRO_REG_KEY, "RealVersion")
-               or env.reg(PRO_REG_KEY, "Version"))
+               or pro_reg(env, "RealVersion")
+               or pro_reg(env, "Version"))
     build, _ubr, kind, _edition = env.windows_build() or (None,) * 4
     return decide_platform(build, kind, release, env.cpu_info())
 
@@ -13377,7 +13378,8 @@ def probe_startup(env, facts):
 def probe_perf_settings(env, facts, opts):
     # Index\Connections holds Pro's own copies of connection files, so only a
     # user's favorites count as remote-data use.
-    favorites = [p for p, _c in (facts.get("sde_files") or [])
+    sde_paths = [p for p, _c in (facts.get("sde_files") or [])]
+    favorites = [p for p in sde_paths
                  if "\\index\\connections\\" not in p.lower().replace("/", "\\")]
     remote = bool(opts.get("sde_server") or opts.get("portal") or favorites)
     admin, state = admin_settings(env) if remote else ({}, "absent")
@@ -13391,7 +13393,8 @@ def probe_perf_settings(env, facts, opts):
             admin_file += " (not found)"
     return decide_perf_settings(remote, facts.get("user_config"),
                                 facts.get("settings") or {}, admin,
-                                unreadable, admin_file)
+                                unreadable, admin_file,
+                                len(sde_paths) - len(favorites))
 
 
 def probe_shims(env, facts):
@@ -17350,6 +17353,17 @@ def _self_test_body():
           "and is not one when nothing says it is mapped")
     check(not is_network_path(r"C:\GIS\Roads.aprx", ["Z:"]),
           "a local drive is not a network path")
+    check(not is_network_path("\\\\?\\C:\\x") and not is_network_path(
+        "\\\\.\\PhysicalDrive0") and not is_network_path("\\\\?\\Volume{1}\\x")
+          and is_network_path("\\\\?\\UNC\\s\\v\\x")
+          and is_network_path("\\\\?\\Z:\\x", ["Z:"]),
+          "an extended-length or device path is local, and an extended UNC "
+          "path is still a share  <-- pinned defect")
+    check(share_root("\\\\?\\UNC\\s\\v\\x") == share_root("\\\\s\\v\\x")
+          == share_root("//s/v/x") == "\\\\s\\v"
+          and share_root("\\\\?\\C:\\x") == "c:",
+          "an extended UNC path has the same share root as the plain one, "
+          "so a dead share gets one stall-memo key  <-- pinned defect")
     check(not is_network_path(""), "an empty path is not a network path")
     check(not is_network_path("   "), "and neither is whitespace")
     check(path_root(r"C:\GIS\Roads.aprx") == "C:",
@@ -17878,7 +17892,9 @@ def _self_test_body():
                 0, False) for n in range(8)]
     quiet = probe_crash(crash_env(sharing), {})
     check(quiet["status"] == "Info"
-          and "No crash files found" in quiet["result"]
+          and "No ArcGIS Pro crash files found (8 dumps from other Esri "
+              "processes are listed below)." in quiet["result"]
+          and "No crash files found" not in quiet["result"]
           and "ArcGISSharingServer: 8 dumps (8.00 MB), newest"
           in _join(quiet["observed"])
           and "helper dumps are not counted as Pro crashes"
@@ -18579,6 +18595,12 @@ def _self_test_body():
           and "stay on this computer and are not synced" in in_38["result"],
           "probe_backup hands the registry's Pro version to the decision: "
           "3.8 and OneDrive is no warning  <-- pinned defect")
+    per_user = fake_sick()
+    per_user._reg[_norm(PRO_REG_KEY)].pop("Version", None)
+    per_user._reg.setdefault(_norm(PRO_USER_KEY), {})["Version"] = "3.8"
+    check(probe_backup(per_user, backup_facts)["result"] == in_38["result"],
+          "a per-user install (version under HKCU) gets the same DL-03 text "
+          "as a per-machine one  <-- pinned defect")
     backup_env._reg[_norm(PRO_REG_KEY)]["Version"] = "3.4"
     check("unconfirmed for this version"
           in probe_backup(backup_env, backup_facts)["result"],
@@ -27705,6 +27727,15 @@ def _self_test_body():
           and probe_platform(powered, {})["status"] == "Warn",
           "the release the version check published wins over the registry "
           "one, and the registry one is the fallback")
+    machine_verdict = probe_platform(powered, {})
+    machine_values = powered._reg.pop(_norm(PRO_REG_KEY))
+    powered._reg[_norm(PRO_USER_KEY)] = machine_values
+    user_verdict = probe_platform(powered, {})
+    powered._reg[_norm(PRO_REG_KEY)] = powered._reg.pop(_norm(PRO_USER_KEY))
+    check(user_verdict == machine_verdict
+          and "3.8" in _join(machine_verdict["observed"]),
+          "a per-user install (release under HKCU) is judged like a "
+          "per-machine one  <-- pinned defect")
 
     registry_calls = []
 
@@ -30454,6 +30485,14 @@ def _self_test_body():
          "LOCAL")])["status"] == "Skipped",
           "but a copy under Pro's search index does not: Pro made it, the "
           "user did not  <-- pinned defect")
+    index_only = perf_of(remote=False, sde_files=[
+        (r"C:\Users\editor\AppData\Local\ESRI\Index\Connections\c.sde",
+         "LOCAL")])
+    check("search-index copies (see DL-11)" in index_only["result"]
+          and "or connection file was found" not in index_only["result"]
+          and "or connection file was found" in skipped["result"],
+          "Skipped says the only connection files are Pro's index copies, "
+          "and the old text stays when there are none  <-- pinned defect")
     tip = perf_of(stored=dict(all_good, PermitMapTips="True"))
     check(tip["status"] == "Info" and "PermitMapTips" in tip["result"]
           and "PermitMapTips = True (user.config), recommended false"
