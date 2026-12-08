@@ -1552,7 +1552,15 @@ def decide_session(me, profile, current_has_data, others, unreadable,
         expected="No other profile on this machine carries ArcGIS Pro user data.")
 
 
-def decide_backup(config_path, settings, home_class, pro_version=None):
+# user.config name -> the name in the Projects section of an administrator's
+# Pro.settingsConfig, from Esri's application-setting-management sample.
+BACKUP_ADMIN_NAMES = (("CreateProjectBackups", "CreateBackup"),
+                      ("CreateProjectBackupsIntervalMinutes",
+                       "BackupIntervalMinutes"))
+
+
+def decide_backup(config_path, settings, home_class, pro_version=None,
+                  admin=None, admin_state="absent"):
     """DL-03. The project backup interval, and what it does not protect.
 
     Editors read "Create backups of project" as an autosave for their edits; it
@@ -1567,6 +1575,11 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
     backup of a OneDrive project stays on this computer and is not synced. The
     page is stamped "latest", which is 3.8, so that is assumed from Pro 3.8 and
     reported as unconfirmed for an older or unreadable version.
+
+    A setting user.config does not store is resolved by effective_setting:
+    a locked administrator value, user.config, an unlocked administrator
+    value, then Esri's default (on, every five minutes). home_class is
+    NETWORK when any measured recent project is on a share.
     """
     title = "Project backup setting"
     if not config_path:
@@ -1592,31 +1605,94 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
             expected="A readable user.config for the installed Pro release.",
             fix="In Pro, open Project > Options > General and look at "
                 "\"Create backups of project\".")
-    enabled = cfg(settings, "CreateProjectBackups")
-    interval = cfg(settings, "CreateProjectBackupsIntervalMinutes")
+    # Esri: "By default, projects are backed up automatically every five
+    # minutes", and an administrator can set or lock that default. The admin
+    # file names the two settings Projects/CreateBackup and
+    # Projects/BackupIntervalMinutes (Esri's application-setting-management
+    # sample), not the user.config names.
+    admin = admin or {}
+    admin_view = dict([(("Projects", mine), admin[("Projects", theirs)])
+                       for mine, theirs in BACKUP_ADMIN_NAMES
+                       if ("Projects", theirs) in admin])
+    unreadable = admin_state == "unreadable"
+    enabled, enabled_from, enabled_locked = effective_setting(
+        "Projects", "CreateProjectBackups", "True", settings, admin_view,
+        unreadable)
+    interval, interval_from, interval_locked = effective_setting(
+        "Projects", "CreateProjectBackupsIntervalMinutes", "5", settings,
+        admin_view, unreadable)
     limit = cfg(settings, "SaveProProjectLimit")
+
+    def said(source, locked):
+        if locked:
+            return " (locked by the administrator)"
+        if source == "user.config":
+            return ""
+        if source.startswith("admin"):
+            return " (not written in user.config; the administrator's default)"
+        return " (not written in user.config; Esri default)"
+
+    on_from = said(enabled_from, enabled_locked)
+    every_from = said(interval_from, interval_locked)
+    observed = [cfg_line(settings, "CreateProjectBackups"),
+                cfg_line(settings, "CreateProjectBackupsIntervalMinutes"),
+                cfg_line(settings, "SaveProProjectLimit"),
+                "backups in effect = %s  (%s)" % (enabled, enabled_from),
+                "interval in effect = %s  (%s)" % (interval, interval_from),
+                "recent project storage: %s" % home_class,
+                "user.config: %s" % config_path,
+                "administrator settings file: %s" % admin_state]
+    if enabled is None:
+        return dict(
+            cid="DL-03", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not check: the backup setting is not written in "
+                   "user.config, and the administrator's settings file could "
+                   "not be read, so it may be locked there.",
+            observed=observed,
+            expected="A backup setting in user.config, or a readable "
+                     "administrator settings file.",
+            fix="In Pro, open Project > Options > General and look at "
+                "\"Create backups of project\".")
+    on = ("%s" % enabled).strip().lower() == "true"
+    if on and interval is None:
+        return dict(
+            cid="DL-03", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Project backups are on%s. The interval is not written in "
+                   "user.config, and the administrator's settings file could "
+                   "not be read, so the interval is unknown." % on_from,
+            observed=observed,
+            expected="A backup interval in user.config, or a readable "
+                     "administrator settings file.",
+            fix="In Pro, open Project > Options > General and look at "
+                "\"Create backups of project\".")
     try:
-        minutes = int(str(interval).strip())
-    except (TypeError, ValueError):
+        minutes = int(("%s" % interval).strip())
+    except ValueError:
         minutes = 0
     status = "Info"
     # A short interval plus a network home folder is the combination that
     # stalls. Either one alone is a setting, not a finding.
-    if str(enabled) == "True" and 0 < minutes <= 5 and home_class == "NETWORK":
+    if on and 0 < minutes <= 5 and home_class == "NETWORK":
         status = "Warn"
     mm = major_minor(pro_version)
     from_3_8 = bool(mm) and tuple(int(n) for n in mm.split(".")) >= (3, 8)
     if status == "Warn":
-        result = ("Pro backs up the project every %d minutes to a folder "
+        result = ("Pro backs up the project every %d minutes%s to a folder "
                   "on the network share that holds the project, which causes "
-                  "a short freeze each time." % minutes)
+                  "a short freeze each time." % (minutes, every_from))
+        if on_from and on_from != every_from:
+            result += " Backups are on%s." % on_from
         fix = ("In Pro, open Project > Options > General > \"Create "
                "backups of project\". Set the interval to 15 minutes or "
                "more, or turn backups off while the project is on a network "
                "folder. Tell the editor this setting does not "
                "save their edits.")
-    elif str(enabled) == "True":
-        result = "Project backups are on, every %s minutes." % interval
+    elif on:
+        result = ("Project backups are on%s, every %s minutes%s."
+                  % ("" if on_from == every_from else on_from, interval,
+                     every_from))
         if home_class == "ONEDRIVE":
             result += (" The project is in OneDrive, and on Pro 3.8 or "
                        "later the backups stay on this computer and are "
@@ -1625,21 +1701,13 @@ def decide_backup(config_path, settings, home_class, pro_version=None):
                        "stay on this computer is unconfirmed for this "
                        "version of Pro.")
         fix = ""
-    elif enabled is None:
-        result = ("The backup setting is not written in user.config, so Pro "
-                  "is using its default.")
-        fix = ""
     else:
-        result = "Project backups are off."
+        result = "Project backups are off%s." % on_from
         fix = ""
     return dict(
         cid="DL-03", category="ArcGISPro", dataloss=True, status=status,
         title=title, result=result,
-        observed=[cfg_line(settings, "CreateProjectBackups"),
-                  cfg_line(settings, "CreateProjectBackupsIntervalMinutes"),
-                  cfg_line(settings, "SaveProProjectLimit"),
-                  "recent project storage: %s" % home_class,
-                  "user.config: %s" % config_path],
+        observed=observed,
         expected="Understood as a project-file backup only. When the home "
                  "folder is on a network share, the backup folder is on the "
                  "share too (inferred, UNCONFIRMED by Esri), so an interval "
@@ -11326,9 +11394,12 @@ def probe_backup(env, facts):
     facts["settings"] = settings
     facts["admin"], facts["admin_state"] = admin_settings(env)
     recent = facts.get("recent") or []
-    home = recent[0][2] if recent else "unknown"
+    classes = [cls for _path, _when, cls in recent]
+    home = ("NETWORK" if "NETWORK" in classes
+            else classes[0] if classes else "unknown")
     return decide_backup(path, settings, home,
-                         env.reg(PRO_REG_KEY, "Version"))
+                         env.reg(PRO_REG_KEY, "Version"), facts["admin"],
+                         facts["admin_state"])
 
 
 def probe_storage(env, facts):
@@ -17622,9 +17693,10 @@ def _self_test_body():
           "the editor's feature edits, which is the whole reason the check is named that way")
 
     def backup(enabled, minutes, home):
-        return decide_backup("c", {"CreateProjectBackups": enabled,
-                                   "CreateProjectBackupsIntervalMinutes":
-                                   minutes}, home)
+        stored = {"CreateProjectBackups": enabled,
+                  "CreateProjectBackupsIntervalMinutes": minutes}
+        return decide_backup("c", dict([(k, v) for k, v in stored.items()
+                                        if v is not None]), home)
 
     check(backup("True", "5", "NETWORK")["status"] == "Warn"
           and "every 5 minutes" in backup("True", "5", "NETWORK")["result"],
@@ -17644,10 +17716,64 @@ def _self_test_body():
           "an interval of zero or less is not read as a short one")
     off_short = backup("False", "3", "ONEDRIVE")
     check(off_short["status"] == "Info"
-          and off_short["result"] == "Project backups are off."
-          and backup(None, "3", "NETWORK")["status"] == "Info",
-          "backups turned off, or never set, do not warn however short the "
-          "interval and however remote the folder  <-- pinned defect")
+          and off_short["result"] == "Project backups are off.",
+          "backups turned off do not warn however short the interval")
+    # The old assertion here pinned backup(None, "3", "NETWORK") as Info. Esri
+    # documents backups as on by default, so a switch user.config does not
+    # store is on, and a three-minute interval onto a share is the stall.
+    check(backup(None, "3", "NETWORK")["status"] == "Warn"
+          and "every 3 minutes" in backup(None, "3", "NETWORK")["result"],
+          "a backup switch never written in user.config is Esri's default, "
+          "on, so a short interval onto a share warns  <-- pinned defect")
+    defaulted = decide_backup("c", {}, "NETWORK", "3.8")
+    check(defaulted["status"] == "Warn"
+          and "every 5 minutes" in defaulted["result"]
+          and "Esri default" in defaulted["result"]
+          and "Esri default" in _join(defaulted["observed"]),
+          "neither backup key in user.config, with a project on a share, "
+          "is Esri's default of every five minutes and warns, naming the "
+          "source  <-- pinned defect")
+    on_no_interval = decide_backup("c", {"CreateProjectBackups": "True"},
+                                   "LOCAL", "3.8")
+    check("None" not in on_no_interval["result"]
+          and "every 5 minutes" in on_no_interval["result"]
+          and "Esri default" in on_no_interval["result"]
+          and decide_backup("c", {"CreateProjectBackups": "True"},
+                            "NETWORK", "3.8")["status"] == "Warn",
+          "backups on with no interval stored print the resolved five "
+          "minutes and its source, never 'every None minutes'  "
+          "<-- pinned defect")
+    locked_off = decide_backup(
+        "c", {"CreateProjectBackups": "True"}, "NETWORK", "3.8",
+        {("Projects", "CreateBackup"): ("false", True)}, "ok")
+    check(locked_off["status"] == "Info"
+          and locked_off["result"]
+          == "Project backups are off (locked by the administrator).",
+          "an administrator-locked off value wins over user.config and is "
+          "Info, even for a project on a share  <-- pinned defect")
+    admin_three = decide_backup(
+        "c", {}, "NETWORK", "3.8",
+        {("Projects", "BackupIntervalMinutes"): ("3", False)}, "ok")
+    check(admin_three["status"] == "Warn"
+          and "every 3 minutes" in admin_three["result"]
+          and "administrator's default" in admin_three["result"],
+          "an unlocked administrator interval is used when user.config "
+          "stores none, and is named as the administrator's default")
+    admin_unread = decide_backup("c", {}, "NETWORK", "3.8", {},
+                                 "unreadable")
+    check(admin_unread["status"] == "Info"
+          and admin_unread["measured"] is False
+          and "Could not check" in admin_unread["result"],
+          "an unreadable administrator file leaves an unstored backup "
+          "setting unmeasured, because it may be locked there  "
+          "<-- pinned defect")
+    interval_unread = decide_backup("c", {"CreateProjectBackups": "True"},
+                                    "NETWORK", "3.8", {}, "unreadable")
+    check(interval_unread["status"] == "Info"
+          and interval_unread["measured"] is False
+          and "None" not in interval_unread["result"],
+          "and backups on with an interval nobody could read are Info and "
+          "unmeasured, not a guess")
 
     check(decide_storage([])["status"] == "Info",
           "no recent project: where the editor works is undetermined")
@@ -17868,6 +17994,24 @@ def _self_test_body():
     check(probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
           ["status"] == "Warn",
           "while a share home folder still warns")
+    check(probe_backup(backup_env, {"recent": [
+        (b_path, "x", "LOCAL"), (c_path, "x", "NETWORK")]})["status"]
+          == "Warn",
+          "a share project further down the recent list is weighed too, not "
+          "only the newest  <-- pinned defect")
+    backup_env._reg.setdefault(_norm(PRO_SETTINGS_MACHINE), {})[
+        "AdminSettingsPath"] = r"C:\ProAdmin"
+    backup_env._tree[_norm(r"C:\ProAdmin")] = (
+        r"C:\ProAdmin", [(SETTINGS_CONFIG_FILE, 1, 1, 0, False)])
+    backup_env._text[_norm(r"C:\ProAdmin\Pro.settingsConfig")] = (
+        "<ArcGISProSettings xmlns='http://schemas.esri.com/ProSettings'>"
+        "<Projects><CreateBackup isLocked='true'>false</CreateBackup>"
+        "</Projects></ArcGISProSettings>")
+    admin_off = probe_backup(backup_env, {"recent": [(c_path, "x", "NETWORK")]})
+    check(admin_off["status"] == "Info"
+          and "locked by the administrator" in admin_off["result"],
+          "probe_backup hands the administrator's Pro.settingsConfig to the "
+          "decision, so a locked off value is honoured  <-- pinned defect")
 
     check(decide_kfm(None, None, [])["status"] == "Info",
           "an unreadable Documents path leaves redirection undetermined")
