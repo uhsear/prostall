@@ -2869,6 +2869,18 @@ def decide_pro_running(processes, elsewhere=None, account=None):
         title=title,
         result="ArcGIS Pro is closed in this session.",
         observed=["No ArcGIS Pro process is running in this session."]
+    if unknown:
+        return dict(
+            cid="DL-12", category="ArcGISPro", dataloss=True, status="Info",
+            measured=False, title=title,
+            result="Could not tell whether ArcGIS Pro is open: it runs in "
+                   "another session whose account could not be read, so the "
+                   "project-file check and the cache fix were not run.",
+            observed=["No ArcGIS Pro process is running in this session."]
+                     + notes + ["Whether Pro is closed for this account was "
+                                "not measured this run."],
+            expected="Pro closed.",
+            fix="Close ArcGIS Pro in every session, then run prostall again.")
                  + notes,
         expected="Pro closed.")
 
@@ -12320,7 +12332,7 @@ def probe_sde_files(env, facts):
 def probe_pro_running(env, facts):
     processes, elsewhere = env.pro_sessions("ArcGISPro.exe")
     check = decide_pro_running(processes, elsewhere, account_name(env))
-    facts["pro_running"] = (None if processes is None
+    facts["pro_running"] = (None if check.get("measured") is False
                             else check["status"] == "Warn")
     return check
 
@@ -14223,7 +14235,7 @@ def fix_cache_aside(env, checks, facts):
     elsewhere = env.processes_elsewhere("ArcGISPro.exe") or []
     if (env.processes("ArcGISPro.exe") != []
             or [1 for _line, owner in elsewhere
-                if same_account(owner, account_name(env))]):
+                if not owner or same_account(owner, account_name(env))]):
         raise FixRefused("ArcGIS Pro is open, or could not be checked, right "
                          "before the rename. Close it and run --apply again")
     moved = "%s.prostall-%s" % (path,
@@ -18882,12 +18894,28 @@ def _self_test_body():
           "Pro running during the diagnostic warns, and blocks the cache fix")
     remote = "ArcGISPro.exe 7788 RDP-Tcp#3 3 1,000 K"
     unknown_owner = decide_pro_running([], [(remote, None)], "CORP\\jsmith")
-    check(unknown_owner["status"] == "Pass"
+    check(unknown_owner["status"] == "Info"
+          and unknown_owner["measured"] is False
           and "account is unknown" in _join(unknown_owner["observed"])
           and "this account's cache" in _join(unknown_owner["observed"]),
-          "Pro in another session whose owner is unknown is a Pass for this "
-          "session, with a line saying it may still hold this account's "
-          "cache  <-- pinned defect")
+          "Pro in another session whose owner is unknown is Info and not "
+          "measured, with a line saying it may still hold this account's "
+          "cache")
+    check(unknown_owner["status"] == "Info"
+          and decide_pro_running([], [(remote, "CORP\\editor"),
+                                      (remote, None)],
+                                 "CORP\\jsmith")["measured"] is False
+          and decide_pro_running([], [(remote, "CORP\\editor")],
+                                 "CORP\\jsmith")["status"] == "Pass",
+          "dl-12 does not assume pro is closed when another session owner is "
+          "unknown  <-- pinned defect")
+    unknown_facts = {}
+    probe_pro_running(FakeEnv(procs=[], elsewhere=[(remote, None)]),
+                      unknown_facts)
+    check(unknown_facts["pro_running"] is None
+          and decide_aprx("unknown", [])["measured"] is False,
+          "and the fact PF-22 and the cache fix read is None, so they "
+          "refuse  <-- pinned defect")
     own_elsewhere = decide_pro_running([], [(remote, "CORP\\JSmith")],
                                        "CORP\\jsmith")
     check(own_elsewhere["status"] == "Warn"
@@ -23724,10 +23752,12 @@ def _self_test_body():
     stranger._procs = []
     stranger._elsewhere = [(remote_pro, None)]
     stranger_run = run(stranger, opts_with(apply=True))
-    check(by_id(stranger_run["checks"], "DL-12")["status"] == "Pass"
-          and "AP-01" in [r["id"] for r in stranger_run["applied"]],
-          "Pro in a session whose owner is unknown does not block the "
-          "cache fix, as the spec's same-user rule asks")
+    check(by_id(stranger_run["checks"], "DL-12")["status"] == "Info"
+          and "AP-01" not in [r["id"] for r in stranger_run["applied"]]
+          and not [w for w in stranger.written if w[0] == "rename"],
+          "Pro in a session whose owner is unknown blocks the cache fix: "
+          "that Pro may be this account's, and the owner was not read  "
+          "<-- pinned defect")
     own_late = fake_sick()
     own_late._procs = []
     own_late._elsewhere = [(remote_pro, "editor")]
