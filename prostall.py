@@ -39,6 +39,7 @@ from __future__ import print_function
 
 import argparse
 import collections
+import decimal
 import json
 import ntpath
 import os
@@ -73,6 +74,7 @@ CHECKS_ENABLED = {
     "DL-11": True,   # Database connection files (.sde)
     "DL-12": True,   # ArcGIS Pro open during the check
     "DL-13": True,   # Crashes and freezes in the Windows event log
+    "DL-14": True,   # Controlled Folder Access blocking Pro writes
     "PF-07": True,   # Leftover ArcGIS Pro session folders
     # Performance
     "PF-02": True,   # Network file-share (SMB) settings
@@ -94,6 +96,7 @@ CHECKS_ENABLED = {
     "PF-31": True,   # Database drivers (ODBC)
     "PF-32": True,   # Name lookup for the database server
     "PF-33": True,   # Add-ins loaded at start-up
+    "PF-51": True,   # Antivirus filter drivers registered
 }
 
 # -- Which fixes --apply may run ----------------------------------------------
@@ -149,6 +152,9 @@ PLACEHOLDER_SCAN_LIMIT = 3000
 # per log. A log that hits the cap is reported as capped, not as complete.
 EVENT_WINDOW_DAYS = 14
 EVENT_MAX = 200
+
+# Where Controlled Folder Access writes its blocks (1123) and audits (1124).
+CFA_LOG = "Microsoft-Windows-Windows Defender/Operational"
 
 # One directory listing on the project share. These are this tool's
 # allowances, not a published figure: Pro lists folders many times while it
@@ -2797,8 +2803,9 @@ def defender_expand(entry, system_env):
     return re.sub(r"%([A-Za-z_()0-9]+)%", replace, entry or "")
 
 
-def decide_defender(prefs, error, base_paths, pro_exe, system_env):
-    """PF-17. Is Defender scanning the folders Pro reads and writes most?
+def _decide_exclusions(prefs, error, base_paths, pro_exe, system_env):
+    """PF-17, the exclusion verdict. Is Defender scanning the folders Pro
+    reads and writes most? Only meaningful while Defender is the scanner.
 
     prefs: the Get-MpPreference fields, or None. The sentinel text an
     unprivileged read gets in place of each list is recognised as unreadable,
@@ -2910,6 +2917,584 @@ def decide_defender(prefs, error, base_paths, pro_exe, system_env):
             "variables as the system account, so %APPDATA% does not point at "
             "the editor's folder. Exclusions are a security decision, so "
             "prostall does not change them.")
+
+
+# The part of PF-17 that decides whether Defender is the scanner at all. The
+# exclusion verdict above is graded only when it is.
+
+# 0x800106ba is the HRESULT Get-MpComputerStatus throws when the Defender
+# service is not running, which is what a client with another antivirus gets.
+# Only this code and CommandNotFound are read as "not running" and "not
+# installed". Any other failure is an unread mode, never a verdict.
+DEFENDER_NOT_RUNNING_CODE = "0x800106ba"
+SECURITY_CENTER_NO_NAMESPACE = "0x8004100e"
+
+
+def defender_mode(prefs):
+    """(class, raw mode text) of how Defender says it is running.
+
+    Classes: legacy (the status was never asked for), normal, passive (also
+    SxS passive and EDR block), not_running, not_installed, unrecognized (a
+    string this tool does not know) and unknown (empty, or a read that threw
+    something else). The match is on the AMRunningMode enum text, which
+    Windows does not localise. The strings "SxS Passive Mode" and "Not
+    running" are UNCONFIRMED: no Microsoft page fetched lists them.
+    """
+    errors = prefs.get("Errors")
+    if not isinstance(errors, dict):
+        return "legacy", ""
+    raw = prefs.get("AMRunningMode")
+    raw = raw.strip() if isinstance(raw, str) else ""
+    fault = ("%s" % (errors.get("status") or "")).lower()
+    if fault:
+        # The error id is read, never the message: the message is localised.
+        if "commandnotfound" in fault:
+            return "not_installed", raw
+        if DEFENDER_NOT_RUNNING_CODE in fault:
+            return "not_running", raw
+        return "unknown", raw
+    low = raw.lower()
+    if "passive" in low or "edr block" in low:
+        return "passive", raw
+    if "not running" in low:
+        return "not_running", raw
+    if "normal" in low:
+        return "normal", raw
+    return ("unrecognized" if low else "unknown"), raw
+
+
+def describe_products(raw, path_exists):
+    """The Security Center products as dicts, from the decoded productState.
+
+    The state is read from the two masks that were checked on a real machine:
+    0xF000 says on (0x1000), snoozed (0x2000), expired (0x3000) or off (0),
+    and 0xF0 says whether the signatures are current. The middle-byte rule
+    some guides give reads "Windows Defender" 397568 (0x061100) as off. The
+    bit layout is community knowledge, UNCONFIRMED by any Microsoft page.
+    A single product arrives as a bare object, so the list is normalised.
+    path_exists(path) answers for a file path only: an empty path, or a URI
+    such as windowsdefender://, is never stale.
+    """
+    out = []
+    for item in as_list(raw):
+        if not isinstance(item, dict):
+            continue
+        state = item.get("productState")
+        word, current = "unknown", None
+        if isinstance(state, int) and not isinstance(state, bool):
+            word = {0x1000: "on", 0x2000: "snoozed", 0x3000: "expired",
+                    0: "off"}.get(state & 0xF000, "unknown")
+            current = (state & 0xF0) == 0
+        path = ("%s" % (item.get("pathToSignedProductExe") or "")
+                ).strip().strip('"')
+        out.append({
+            "name": "%s" % (item.get("displayName") or "unnamed product"),
+            "state": word, "current": current,
+            "stale": bool(path) and "://" not in path
+                     and not path_exists(path),
+            "defender": path.lower().startswith("windowsdefender:")})
+    return out
+
+
+def _product_line(product):
+    state = product["state"]
+    if state in ("on", "off"):
+        word = state
+    elif state == "unknown":
+        word = "state not decoded"
+    else:
+        word = "not on (%s)" % state
+    text = "%s: %s" % (product["name"], word)
+    if state == "on" and product["current"] is not None:
+        text += (", signatures current" if product["current"]
+                 else ", signatures out of date")
+    if product["stale"]:
+        text += ", its program file is missing (a leftover entry)"
+    return text
+
+
+def _center_lines(prefs, products):
+    """Observed lines for the Security Center list, as read."""
+    fault = ("%s" % ((prefs.get("Errors") or {}).get("products") or "")).lower()
+    if fault:
+        if SECURITY_CENTER_NO_NAMESPACE in fault:
+            return ["Windows Security Center product list: not applicable "
+                    "here (the namespace is absent, as on Windows Server)."]
+        return ["Windows Security Center product list: not available (%s)."
+                % fault]
+    if not products:
+        return ["Windows Security Center product list: no product reported."]
+    return ["Windows Security Center lists: " + "; ".join(
+        [_product_line(p) for p in products])]
+
+
+def _defender_inactive(prefs, mode, raw, products):
+    """PF-17 when Defender is not the scanner. Never Warn, never Fail."""
+    title = "Antivirus exclusions (Microsoft Defender)"
+    others = [p for p in products if p["state"] == "on" and not p["defender"]]
+    active = others or [p for p in products if p["state"] == "on"]
+    names = ", ".join([p["name"] for p in active])
+    shown = ("<Defender is not installed>" if mode == "not_installed"
+             else raw or "<none reported>")
+    lines = ["Defender running mode: %s" % shown]
+    if prefs.get("DisableRealtimeMonitoring") is not None:
+        lines.append("DisableRealtimeMonitoring = %s"
+                     % prefs.get("DisableRealtimeMonitoring"))
+    lines.extend(_center_lines(prefs, products))
+    if mode == "passive":
+        result = ("Defender is in passive mode, so its exclusions decide "
+                  "nothing. %s Its exclusions cannot be read from here."
+                  % ("%s is the product Security Center shows as on."
+                     % names if names else
+                     "Security Center names no product that is on."))
+        fix = ("Ask the security team which product scans files and whether "
+               "it excludes the Pro install folder and the editor's ESRI "
+               "folders. prostall reads Microsoft Defender's list only.")
+    else:
+        result = ("Defender is not the scanner here (it is %s). %s"
+                  % ("not installed" if mode == "not_installed" else
+                     "not running" if mode == "not_running" else
+                     "not reporting a running mode",
+                     "%s is shown as on." % names if names else
+                     "No other product is shown as on."))
+        fix = ("Ask the security team which antivirus product scans files "
+               "on this computer.")
+    return dict(
+        cid="PF-17", category="Security", status="Info",
+        measured=bool(others) or mode == "passive", title=title,
+        result=result, observed=lines,
+        expected="Defender exclusions matter only while Defender is the "
+                 "active scanner.",
+        fix=fix)
+
+
+def decide_defender(prefs, error, base_paths, pro_exe, system_env,
+                    products=None):
+    """PF-17. Is Defender scanning the folders Pro reads and writes most?
+
+    Grades the exclusions only while Defender is the active engine. In
+    passive, EDR block, not running or not installed it is Info and says
+    why. Whatever another antivirus product is installed beside a working
+    Defender is named, and never changes the exclusion verdict.
+
+    prefs: the one PowerShell read (see Env.defender_preferences), or None.
+    products: describe_products() output. prefs without an Errors key is a
+    read that never asked for the running mode: the exclusion verdict stands
+    and no mode is claimed.
+    """
+    products = products or []
+    if prefs is None:
+        return _decide_exclusions(prefs, error, base_paths, pro_exe,
+                                  system_env)
+    mode, raw = defender_mode(prefs)
+    if mode in ("passive", "not_running", "not_installed", "unknown"):
+        return _defender_inactive(prefs, mode, raw, products)
+    fault = (prefs.get("Errors") or {}).get("prefs")
+    rec = _decide_exclusions(None if fault else prefs, fault or error,
+                             base_paths, pro_exe, system_env)
+    notes = []
+    if mode == "normal":
+        notes.append("Defender running mode: %s" % raw)
+    if mode == "unrecognized":
+        notes.append("Defender reported the running mode %r, which this tool "
+                     "does not recognise, so the exclusions are graded as "
+                     "if Defender were the scanner." % raw)
+    if mode != "legacy":
+        notes.extend(_center_lines(prefs, products))
+    if prefs.get("DisableScanningNetworkFiles") is not None:
+        notes.append("DisableScanningNetworkFiles = %s (read only, not "
+                     "graded)" % prefs.get("DisableScanningNetworkFiles"))
+    if notes:
+        rec["observed"] = _join(rec["observed"]) + "\n" + "\n".join(notes)
+    return rec
+
+
+# ------------------------------------------------ DL-14, Controlled Folder Access
+
+CFA_MODES = {0: "off", 1: "block", 2: "audit",
+             3: "block disk modification only",
+             4: "audit disk modification only"}
+CFA_BLOCKED = 1123
+CFA_AUDITED = 1124
+CFA_NETWORK_NOTE = ("Microsoft notes that Controlled Folder Access can slow "
+                    "down network shares. That is background, not something "
+                    "this check measured, and no Esri document covers it.")
+
+
+def cfa_mode(value):
+    """The EnableControlledFolderAccess preference as an int, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def scrub_profile(path, profile=""):
+    """A path with the account name taken out, for a report that gets shared."""
+    path = path or ""
+    root = (profile or "").rstrip("\\/")
+    if root and (path.lower() == root.lower()
+                 or path.lower().startswith(root.lower() + "\\")):
+        path = "%USERPROFILE%" + path[len(root):]
+    return re.sub(r"(?i)^([A-Za-z]:\\Users\\)[^\\]+", r"\1<user>", path)
+
+
+def cfa_default_folders(profile, documents, public):
+    """The folders Controlled Folder Access protects without being told.
+
+    Documents is the real shell folder, because a redirected folder (Known
+    Folder Move) is protected where it now lives. The list the cmdlet offers
+    for this needs elevation, so it is built here instead.
+    """
+    out = [documents or ntpath.join(profile, "Documents")] if (
+        documents or profile) else []
+    if profile:
+        out.extend([ntpath.join(profile, n)
+                    for n in ("Favorites", "Music", "Pictures", "Videos")])
+    out.extend([ntpath.join(public, n)
+                for n in ("Documents", "Music", "Pictures", "Videos")])
+    return out
+
+
+def _field_key(name):
+    return re.sub(r"[^a-z]", "", (name or "").lower())
+
+
+def cfa_log(text, error, pro_dirs):
+    """The Pro rows of one Defender log reply, as a dict.
+
+    Events 1123 (blocked) and 1124 (audited) only. 1127 and 1128 are writes
+    to disk sectors and say nothing about a project save, so they are not
+    asked for. EventData is read by Data Name first. The positional fallback
+    (Path is the 7th value, Process Name the 8th) is UNCONFIRMED: no 1123
+    has been captured, so a row read that way is marked. The User field is
+    never read. A row is Pro's when its process is ArcGISPro.exe, or any exe
+    under the Pro install folder or a conda folder.
+    """
+    from xml.etree import ElementTree
+
+    out = {"error": error, "rows": [], "other": 0, "unparsed": 0,
+           "total": 0}
+    if error is not None:
+        return out
+    try:
+        root = ElementTree.fromstring(text or "")
+    except ElementTree.ParseError:
+        out["error"] = "the reply was not XML"
+        return out
+    for node in root.iter(EVENT_NS + "Event"):
+        system = node.find(EVENT_NS + "System")
+        if system is None:
+            continue
+        try:
+            eid = int(system.findtext(EVENT_NS + "EventID", "").strip())
+        except ValueError:
+            continue
+        if eid not in (CFA_BLOCKED, CFA_AUDITED):
+            continue
+        out["total"] += 1
+        created = system.find(EVENT_NS + "TimeCreated")
+        when = (created.get("SystemTime", "") if created is not None else "")
+        data = list(node.iter(EVENT_NS + "Data"))
+        named = dict([(_field_key(d.get("Name")), d.text or "")
+                      for d in data if d.get("Name")])
+        path, process = named.get("path"), named.get("processname")
+        positional = False
+        if (path is None or process is None) and len(data) >= 8:
+            path, process = data[6].text or "", data[7].text or ""
+            positional = True
+        leaf = ntpath.basename(process or "").lower()
+        if not leaf:
+            out["unparsed"] += 1
+        elif leaf == "arcgispro.exe" or (
+                leaf.endswith(".exe")
+                and [d for d in pro_dirs if _pattern_covers(d, process)]):
+            out["rows"].append({"id": eid, "when": when[:19].replace("T", " "),
+                                "path": path or "", "process": process,
+                                "positional": positional})
+        else:
+            out["other"] += 1
+    return out
+
+
+def _app_listed(entries, exe, expand):
+    """Is this program on the Controlled Folder Access allowed list?
+
+    Entries expand as the user, unlike a Defender exclusion, which expands
+    as LocalSystem. Apps trusted by reputation are on no list, so False here
+    means "not listed", never "blocked".
+    """
+    image = ntpath.basename(exe).lower()
+    for entry in entries:
+        shown = expand(entry)
+        if ("\\" not in shown and shown.lower() == image) or (
+                "\\" in shown and _pattern_covers(shown, exe,
+                                                  same_depth=True)):
+            return True
+    return False
+
+
+def decide_cfa(prefs, error, log, defaults, candidates, pro_exe, expand,
+               profile):
+    """DL-14. Could Controlled Folder Access stop Pro saving a project?
+
+    Fail only on a logged block of a Pro process under mode 1. A visible
+    allowed list that now names that program, or a row read by position,
+    caps it at Warn. Without a block, mode 1 warns only with "might".
+    """
+    title = "Controlled Folder Access blocking Pro writes"
+    note = CFA_NETWORK_NOTE
+
+    def rec(status, result, lines, measured=True, impact="", fix=""):
+        return dict(cid="DL-14", category="Security", dataloss=True,
+                    status=status, measured=measured, title=title,
+                    result=result, observed=lines,
+                    expected="Controlled Folder Access off, or ArcGISPro.exe "
+                             "allowed, so project saves are not blocked.",
+                    impact=impact, fix=fix, detail=note)
+
+    def unread(why, lines=()):
+        return rec("Info", "Could not check: %s" % why,
+                   list(lines) + [why],
+                   measured=False,
+                   fix="Open Windows Security, Virus and threat protection, "
+                       "Ransomware protection, and see whether Controlled "
+                       "folder access is on.")
+
+    if prefs is None:
+        return unread("the Defender settings could not be read (%s)."
+                      % error)
+    fault = (prefs.get("Errors") or {}).get("prefs")
+    if fault:
+        return unread("the Defender settings could not be read (%s)."
+                      % fault)
+    mode = cfa_mode(prefs.get("EnableControlledFolderAccess"))
+    if mode not in CFA_MODES:
+        return unread("the Controlled Folder Access setting held no mode "
+                      "this tool knows.")
+    engine, raw = defender_mode(prefs)
+    lines = ["Controlled Folder Access mode: %d (%s)" % (mode, CFA_MODES[mode]),
+             "Defender running mode: %s" % (raw or "<none reported>")]
+    if engine not in ("normal", "passive", "not_running", "not_installed"):
+        return unread("Defender did not report a running mode this tool "
+                      "recognises, so whether it enforces anything is "
+                      "unknown.", lines)
+    blocked = [r for r in log["rows"] if r["id"] == CFA_BLOCKED]
+    audited = [r for r in log["rows"] if r["id"] == CFA_AUDITED]
+
+    def rows_text(rows, verb):
+        return ["%s  %s  %s  wrote  %s" % (r["when"], verb,
+                                           scrub_profile(r["process"], profile),
+                                           scrub_profile(r["path"], profile))
+                for r in rows[:20]]
+
+    why = None
+    if engine != "normal":
+        why = ("Defender is %s, and it works only while Defender is the "
+               "active scanner."
+               % ("not installed" if engine == "not_installed" else
+                  "not running" if engine == "not_running" else
+                  "in passive or EDR block mode"))
+    elif (prefs.get("RealTimeProtectionEnabled") is False
+          or prefs.get("DisableRealtimeMonitoring") is True):
+        why = "Real-time protection is off, and it needs real-time protection."
+    elif mode == 0:
+        why = "It is set to off (mode 0)."
+    elif mode == 3:
+        why = ("It is set to block disk modification only: that covers "
+               "disk sectors only, and no folder.")
+    elif mode == 4:
+        why = ("It is set to audit disk modification only: that records "
+               "disk sector writes, never a file in a folder.")
+    if why:
+        if blocked:
+            lines.append("Earlier blocks of Pro in the log (nothing is "
+                         "enforced now):")
+            lines.extend(rows_text(blocked, "blocked"))
+        elif log["error"] is not None:
+            lines.append("The Defender log was not read, so earlier blocks "
+                         "are not listed.")
+        return rec("Pass", "Controlled Folder Access is not active. %s" % why,
+                   lines)
+
+    if log["error"] is not None:
+        return unread("the Defender log could not be read (%s)."
+                      % log["error"], lines)
+    if log["unparsed"]:
+        lines.append("%d block or audit event(s) carried no process name and "
+                     "were not matched to Pro." % log["unparsed"])
+    if log["total"] >= EVENT_MAX:
+        lines.append("The log answered %d events, the cap, so older ones are "
+                     "not shown." % EVENT_MAX)
+    allowed_raw = [p for p in as_list(
+        prefs.get("ControlledFolderAccessAllowedApplications")) if p]
+    hidden = (not allowed_raw
+              or bool([p for p in allowed_raw
+                       if DEFENDER_SENTINEL.search("%s" % p)]))
+    allowed = [] if hidden else allowed_raw
+    if hidden:
+        lines.append("Allowed apps: hidden. Windows shows that list to an "
+                     "administrator only, so whether Pro is on it is "
+                     "unknown. Apps trusted by reputation are on no list.")
+    else:
+        lines.append("Allowed apps: %d listed; ArcGISPro.exe %s"
+                     % (len(allowed), "is listed" if _app_listed(
+                         allowed, pro_exe, expand) else "is not listed"))
+
+    if mode == 2:
+        if blocked:
+            lines.append("Earlier blocks of Pro in the log (nothing is "
+                         "enforced now):")
+            lines.extend(rows_text(blocked, "blocked"))
+        if audited:
+            lines.append("Pro writes Controlled Folder Access would have "
+                         "blocked in block mode:")
+            lines.extend(rows_text(audited, "audited"))
+            return rec("Info",
+                       "Audit mode logged %d Pro write(s) that would be "
+                       "blocked if enforced." % len(audited), lines,
+                       impact="If this mode is switched to block, saves to "
+                              "those folders fail.",
+                       fix="Before block mode is switched on, ask the "
+                           "security team to allow ArcGISPro.exe.")
+        return rec("Pass", "Controlled Folder Access is only auditing, and "
+                           "logged no Pro write in the last %d days."
+                   % EVENT_WINDOW_DAYS, lines)
+
+    if blocked:
+        lines.append("Blocks of Pro in the last %d days:" % EVENT_WINDOW_DAYS)
+        lines.extend(rows_text(blocked, "blocked"))
+        open_rows = [r for r in blocked if hidden
+                     or not _app_listed(allowed, r["process"], expand)]
+        firm = [r for r in open_rows if not r["positional"]]
+        if not open_rows:
+            return rec("Warn", "Pro was blocked %d time(s), and the program "
+                               "is on the allowed list now. Restart Pro: an "
+                               "allowed app takes effect only after it "
+                               "restarts." % len(blocked), lines,
+                       fix="Restart ArcGIS Pro, then save a project again.")
+        if not firm:
+            lines.append("UNCONFIRMED layout: these rows were read by "
+                         "position, because the event carried no field names.")
+            return rec("Warn", "Controlled Folder Access may have blocked "
+                               "Pro %d time(s) (UNCONFIRMED layout)."
+                       % len(blocked), lines,
+                       fix="Open Event Viewer, Microsoft, Windows, Windows "
+                           "Defender, Operational, and look at event 1123.")
+        return rec("Fail", "Controlled Folder Access blocked ArcGIS Pro "
+                           "%d time(s) in the last %d days."
+                   % (len(blocked), EVENT_WINDOW_DAYS), lines,
+                   impact="A blocked write is a save that failed. The editor "
+                          "can lose the work and may see no clear error.",
+                   fix="Ask the security team to add ArcGISPro.exe, with its "
+                       "full path, to the allowed apps for Controlled "
+                       "folder access, then restart Pro. prostall does not "
+                       "change Defender settings.")
+
+    if not candidates:
+        return unread("no project folder is known to compare with the "
+                      "protected folders.", lines)
+    protected = list(defaults) + [expand(p) for p in as_list(
+        prefs.get("ControlledFolderAccessProtectedFolders"))
+        if p and not DEFENDER_SENTINEL.search("%s" % p)]
+    exposed = [c for c in candidates
+               if [f for f in protected if _pattern_covers(f, c)]]
+    lines.append("Projects under a protected folder: %s"
+                 % ("; ".join([scrub_profile(c, profile)
+                               for c in exposed[:5]]) or "none"))
+    if not exposed:
+        return rec("Pass", "No recent project or default project folder "
+                           "lies under a protected folder.", lines)
+    if not hidden and _app_listed(allowed, pro_exe, expand):
+        return rec("Pass", "Pro saves under a protected folder, and "
+                           "ArcGISPro.exe is on the allowed list.", lines)
+    return rec("Warn", "Controlled Folder Access might block Pro when it "
+                       "saves to a protected folder. No block is logged, "
+                       "but Pro is not shown as allowed.", lines,
+               impact="If Windows decides Pro is not trusted, saves to those "
+                      "folders fail. Reputation trust is on no list, so this "
+                      "may never happen.",
+               fix="Ask the security team whether ArcGISPro.exe is allowed "
+                   "for Controlled folder access. Watch Event Viewer for "
+                   "event 1123.")
+
+
+# ------------------------------------------------ PF-51, antivirus minifilters
+
+MINIFILTER_LOW = decimal.Decimal("320000")
+MINIFILTER_HIGH = decimal.Decimal("330000")
+SERVICES_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services"
+
+
+def altitude_in_range(value):
+    """The altitude text when it lies in 320000 up to 329999.x, else None.
+
+    The altitude is a string with a decimal point allowed ("385250.5"), so it
+    is read as a Decimal. A DWORD, bytes, an empty string, text that is not a
+    number and NaN are all ignored.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        altitude = decimal.Decimal(value.strip())
+        # NaN raises InvalidOperation here, and infinity is out of range.
+        if MINIFILTER_LOW <= altitude < MINIFILTER_HIGH:
+            return value.strip()
+    except (decimal.InvalidOperation, TypeError, ValueError):
+        pass
+    return None
+
+
+def decide_minifilters(services_seen, found):
+    """PF-51. How many filter drivers are registered as antivirus filters?
+
+    found: (service, group, [altitudes]) for each enabled service with an
+    instance in the range. Only Services\\<name>\\Instances is read: wcifs
+    keeps its instances under Parameters\\Instances at 189xxx, so no
+    antivirus filter hides there. Registered is not loaded, and loaded is not
+    scanning, so the words used are "registered in the range".
+    """
+    title = "Antivirus filter drivers registered"
+    lines = ["Services read: %d" % services_seen]
+    if not services_seen:
+        return dict(
+            cid="PF-51", category="Security", status="Info", measured=False,
+            title=title,
+            result="Could not check: no service keys could be read here.",
+            observed=lines + ["The Services key listed no subkeys, so the "
+                              "filter drivers were not measured."],
+            expected="A readable Services key.",
+            fix="Run prostall from the editor's own session.")
+    lines.extend(["%s  altitude %s%s" % (name, ", ".join(alts),
+                                          "  (%s)" % group if group else "")
+                  for name, group, alts in found])
+    if len(found) < 2:
+        return dict(
+            cid="PF-51", category="Security", status="Pass", title=title,
+            result="%s registered in the antivirus altitude range."
+                   % ("One filter driver is" if found else
+                      "No filter driver is"),
+            observed=lines,
+            expected="At most one filter driver registered in the antivirus "
+                     "altitude range (320000 to 329999).")
+    return dict(
+        cid="PF-51", category="Security", status="Info", title=title,
+        result="%d filter drivers are registered in the antivirus altitude "
+               "range: %s." % (len(found),
+                               ", ".join([f[0] for f in found])),
+        observed=lines,
+        expected="At most one filter driver registered in the antivirus "
+                 "altitude range (320000 to 329999).",
+        impact="Every file open passes through each filter registered. Two "
+               "antivirus-class filters can slow file access, but that is "
+               "UNCONFIRMED: no source gives a figure. Defender in passive "
+               "mode still registers WdFilter, and a registered driver may "
+               "not be loaded.",
+        fix="Ask the security team whether both products are meant to be "
+            "installed. prostall does not remove a driver.")
 
 
 def scan_aprx(path, texts, onedrive, network_drives=()):
@@ -3657,14 +4242,51 @@ class Env(object):
         return self._language_mode
 
     def defender_preferences(self):
-        """The Defender fields PF-17 reads, as a dict, or (None, reason)."""
+        """Everything PF-17 and DL-14 read about Defender, as a dict, or
+        (None, reason).
+
+        One PowerShell call that does not fail as a whole: each of the three
+        reads runs in its own try, and a failure is kept as the error id
+        (never the localised message) under Errors. Get-MpPreference gives
+        the exclusions and Controlled Folder Access fields,
+        Get-MpComputerStatus the running mode, and Security Center the
+        products. Windows Server has no Security Center namespace, and a
+        client running another antivirus has no Defender service. The lists
+        a non-administrator may not see come back as a sentinel string.
+        """
         return self._powershell_json(
-            "$p = Get-MpPreference; ConvertTo-Json -Compress -InputObject "
-            "@{DisableRealtimeMonitoring = $p.DisableRealtimeMonitoring; "
-            "HideExclusionsFromLocalAdmins = $p.HideExclusionsFromLocalAdmins; "
-            "HideExclusionsFromLocalUsers = $p.HideExclusionsFromLocalUsers; "
-            "ExclusionPath = @($p.ExclusionPath); "
-            "ExclusionProcess = @($p.ExclusionProcess)}")
+            "$o = @{}; $e = @{}; $o.AMRunningMode = $null; "
+            "$o.RealTimeProtectionEnabled = $null; $o.Products = @(); "
+            "try { $p = Get-MpPreference; "
+            "$o.DisableRealtimeMonitoring = $p.DisableRealtimeMonitoring; "
+            "$o.HideExclusionsFromLocalAdmins = "
+            "$p.HideExclusionsFromLocalAdmins; "
+            "$o.HideExclusionsFromLocalUsers = "
+            "$p.HideExclusionsFromLocalUsers; "
+            "$o.DisableScanningNetworkFiles = $p.DisableScanningNetworkFiles; "
+            "$o.ExclusionPath = @($p.ExclusionPath); "
+            "$o.ExclusionProcess = @($p.ExclusionProcess); "
+            "$o.EnableControlledFolderAccess = "
+            "$p.EnableControlledFolderAccess; "
+            "$o.ControlledFolderAccessProtectedFolders = "
+            "@($p.ControlledFolderAccessProtectedFolders); "
+            "$o.ControlledFolderAccessAllowedApplications = "
+            "@($p.ControlledFolderAccessAllowedApplications) } "
+            "catch { $e.prefs = [string]$_.FullyQualifiedErrorId }; "
+            "try { $s = Get-MpComputerStatus; "
+            "$o.AMRunningMode = [string]$s.AMRunningMode; "
+            "$o.AMServiceEnabled = $s.AMServiceEnabled; "
+            "$o.RealTimeProtectionEnabled = $s.RealTimeProtectionEnabled; "
+            "$o.IsTamperProtected = $s.IsTamperProtected } "
+            "catch { $e.status = [string]$_.FullyQualifiedErrorId }; "
+            "try { $o.Products = @(Get-CimInstance -Namespace "
+            "root/SecurityCenter2 -ClassName AntiVirusProduct | "
+            "ForEach-Object { @{displayName = [string]$_.displayName; "
+            "productState = [int64]$_.productState; "
+            "pathToSignedProductExe = [string]$_.pathToSignedProductExe} }) } "
+            "catch { $e.products = [string]$_.FullyQualifiedErrorId }; "
+            "$o.Errors = $e; ConvertTo-Json -Compress -Depth 4 "
+            "-InputObject $o")
 
     def nic_power(self):
         """[{name, description, state}] for each physical adapter that is up."""
@@ -4501,20 +5123,79 @@ def defender_system_env(env):
     return out
 
 
+def defender_read(env, facts):
+    """The one Defender read of the run, shared by DL-14 and PF-17."""
+    if "defender" not in facts:
+        facts["defender"] = env.defender_preferences()
+    prefs, error = facts["defender"]
+    if not isinstance(prefs, dict):
+        return None, powershell_reason(
+            env, error or "the answer was not a settings object")
+    return prefs, error
+
+
 def probe_defender(env, facts):
-    prefs, error = env.defender_preferences()
+    prefs, error = defender_read(env, facts)
     exe = facts.get("pro_exe") or pro_exe_path(env)
     base = [ntpath.dirname(ntpath.dirname(exe))]
     for name in ("LOCALAPPDATA", "APPDATA"):
         value = env.getenv(name)
         if value:
             base.append(ntpath.join(value, "ESRI"))
-    if not isinstance(prefs, dict):
-        prefs = None
-        error = error or "the answer was not a settings object"
-    if prefs is None:
-        error = powershell_reason(env, error)
-    return decide_defender(prefs, error, base, exe, defender_system_env(env))
+    products = None
+    if prefs is not None:
+        products = describe_products(
+            prefs.get("Products"),
+            lambda path: (env.isfile(expand_vars(env, path))
+                          or env.isdir(expand_vars(env, path))))
+    return decide_defender(prefs, error, base, exe, defender_system_env(env),
+                           products)
+
+
+def probe_cfa(env, facts):
+    prefs, error = defender_read(env, facts)
+    exe = facts.get("pro_exe") or pro_exe_path(env)
+    local = env.getenv("LOCALAPPDATA")
+    pro_dirs = [ntpath.dirname(ntpath.dirname(exe))]
+    if local:
+        pro_dirs.append(ntpath.join(local, "ESRI", "conda"))
+    text, log_error = env.events(
+        CFA_LOG, "*[System[(EventID=%d or EventID=%d) and TimeCreated"
+                 "[timediff(@SystemTime) <= %d]]]"
+                 % (CFA_BLOCKED, CFA_AUDITED, EVENT_WINDOW_DAYS * 86400000),
+        EVENT_MAX)
+    profile = (env.getenv("USERPROFILE") or "").rstrip("\\/")
+    docs = documents_path(env)
+    defaults = cfa_default_folders(profile, docs,
+                                   env.getenv("PUBLIC") or r"C:\Users\Public")
+    candidates = []
+    if docs:
+        candidates.append(ntpath.join(docs, "ArcGIS", "Projects"))
+    for path, _when, _cls in (facts.get("recent") or []):
+        if ntpath.dirname(path) not in candidates:
+            candidates.append(ntpath.dirname(path))
+    return decide_cfa(prefs, error, cfa_log(text, log_error, pro_dirs),
+                      defaults, candidates, exe,
+                      lambda entry: expand_vars(env, entry), profile)
+
+
+def probe_minifilters(env, facts):
+    services = env.reg_subkeys(SERVICES_KEY)
+    found = []
+    for name in services:
+        base = SERVICES_KEY + "\\" + name
+        # Most services have no Instances key, so that is read before Start.
+        instances = env.reg_subkeys(base + r"\Instances")
+        if not instances or "%s" % env.reg(base, "Start") == "4":
+            continue
+        altitudes = [altitude_in_range(env.reg(base + "\\Instances\\" + inst,
+                                               "Altitude"))
+                     for inst in instances]
+        altitudes = [a for a in altitudes if a is not None]
+        if altitudes:
+            found.append((name, "%s" % (env.reg(base, "Group") or ""),
+                          altitudes))
+    return decide_minifilters(len(services), found)
 
 
 def probe_aprx(env, facts):
@@ -4582,6 +5263,8 @@ def registrations(env, facts, opts):
          lambda: probe_pro_running(env, facts)),
         ("DL-13", "System", "Crashes and freezes in the Windows event log", True,
          lambda: probe_events(env, facts)),
+        ("DL-14", "Security", "Controlled Folder Access blocking Pro writes",
+         True, lambda: probe_cfa(env, facts)),
         ("PF-07", "Cache", "Leftover ArcGIS Pro session folders", True,
          lambda: probe_protemp(env, facts)),
 
@@ -4607,6 +5290,8 @@ def registrations(env, facts, opts):
          lambda: probe_power_plan(env, facts)),
         ("PF-17", "Security", "Antivirus exclusions (Microsoft Defender)", False,
          lambda: probe_defender(env, facts)),
+        ("PF-51", "Security", "Antivirus filter drivers registered", False,
+         lambda: probe_minifilters(env, facts)),
         ("PF-19", "Network", "Connection to the portal", False,
          lambda: probe_portal(env, facts, opts)),
         ("PF-22", "ArcGISPro", "Layer refresh timers and default geodatabase", False,
@@ -6537,7 +7222,10 @@ def with_recent(config_xml, *paths):
 
 
 def event_xml(*events):
-    """A synthetic wevtutil reply. events: (provider, id, when, data, level)."""
+    """A synthetic wevtutil reply. events: (provider, id, when, data, level).
+
+    A data item is a string, or a (name, value) pair for a named field.
+    """
     body = []
     for provider, eid, when, data, level in events:
         body.append(
@@ -6547,12 +7235,14 @@ def event_xml(*events):
             "<Computer>WS-EXAMPLE</Computer></System><EventData>%s"
             "</EventData></Event>"
             % (provider, eid, level, when,
-               "".join(["<Data>%s</Data>" % d for d in data])))
+               "".join(["<Data Name='%s'>%s</Data>" % d if isinstance(d, tuple)
+                        else "<Data>%s</Data>" % d for d in data])))
     return "<Events>\r\n%s</Events>\r\n" % "".join(body)
 
 
 QUIET_LOGS = {"Application": (event_xml(), None),
               "System": (event_xml(), None),
+              CFA_LOG: (event_xml(), None),
               "Microsoft-Windows-SMBClient/Connectivity":
                   (None, "Access is denied.")}
 
@@ -6642,6 +7332,20 @@ def aprx_texts(home, gdb, rate):
             ("Index/thumbnail.json", "not json at all")]
 
 
+# What the one Defender read answers on a workstation where Defender scans and
+# Controlled Folder Access is off. Each fake machine overrides what it needs.
+DEFENDER_NORMAL = {
+    "DisableRealtimeMonitoring": False, "DisableScanningNetworkFiles": False,
+    "EnableControlledFolderAccess": 0,
+    "ControlledFolderAccessProtectedFolders": [],
+    "ControlledFolderAccessAllowedApplications": [],
+    "AMRunningMode": "Normal", "AMServiceEnabled": True,
+    "RealTimeProtectionEnabled": True, "IsTamperProtected": True,
+    "Products": [{"displayName": "Windows Defender", "productState": 397568,
+                  "pathToSignedProductExe": "windowsdefender://"}],
+    "Errors": {}}
+
+
 def fake_healthy():
     """A workstation with nothing wrong with it."""
     home = r"C:\Users\editor"
@@ -6671,8 +7375,14 @@ def fake_healthy():
                  {r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe":
                       "GpuPreference=2;"},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
-                 {"ProfileImagePath": home}},
-        subkeys={r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
+                 {"ProfileImagePath": home},
+             SERVICES_KEY + r"\WdFilter":
+                 {"Start": 0, "Group": "FSFilter Anti-Virus"},
+             SERVICES_KEY + r"\WdFilter\Instances\WdFilter Instance":
+                 {"Altitude": "328010"}},
+        subkeys={SERVICES_KEY: ["Tcpip", "WdFilter"],
+                 SERVICES_KEY + r"\WdFilter\Instances": ["WdFilter Instance"],
+                 r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
                      ["S-1-5-21-1"],
                  ODBC_DRIVERS_KEY: ["ODBC Drivers", "SQL Server",
                                     "ODBC Driver 18 for SQL Server"]},
@@ -6695,12 +7405,12 @@ def fake_healthy():
         mem=(32.0, 12.0),
         disks={"c:\\": (500 * 1024 ** 3, 300 * 1024 ** 3)},
         power=(HIGH_PERFORMANCE_PLAN, "High performance"),
-        ps={"defender": ({"DisableRealtimeMonitoring": False,
-                          "HideExclusionsFromLocalAdmins": False,
-                          "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
-                                            r"C:\Users\*\AppData\Local\ESRI",
-                                            home + "\\AppData\\Roaming\\ESRI\\"],
-                          "ExclusionProcess": ["ArcGISPro.exe"]}, None),
+        ps={"defender": (dict(DEFENDER_NORMAL, **{
+                "HideExclusionsFromLocalAdmins": False,
+                "ExclusionPath": [r"%ProgramFiles%\ArcGIS\Pro",
+                                  r"C:\Users\*\AppData\Local\ESRI",
+                                  home + "\\AppData\\Roaming\\ESRI\\"],
+                "ExclusionProcess": ["ArcGISPro.exe"]}), None),
             "nic": ([{"name": "Ethernet", "description": "Example 1GbE",
                       "state": "Disabled"}], None),
             "smb": ({"EnableMultiChannel": True,
@@ -6746,8 +7456,17 @@ def fake_sick():
              r"HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache": {"Enabled": 1},
              r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1":
                  {"ProfileImagePath": "%USERPROFILE%",
-                  "CentralProfile": r"\\server\profiles\editor"}},
-        subkeys={r"HKCU\SOFTWARE\Microsoft\OneDrive\Accounts": ["Business1"],
+                  "CentralProfile": r"\\server\profiles\editor"},
+             SERVICES_KEY + r"\WdFilter": {"Start": 0},
+             SERVICES_KEY + r"\WdFilter\Instances\WdFilter Instance":
+                 {"Altitude": "328010"},
+             SERVICES_KEY + r"\CsAgent": {"Start": 1},
+             SERVICES_KEY + r"\CsAgent\Instances\CsAgent Instance":
+                 {"Altitude": "321410"}},
+        subkeys={SERVICES_KEY: ["CsAgent", "WdFilter"],
+                 SERVICES_KEY + r"\WdFilter\Instances": ["WdFilter Instance"],
+                 SERVICES_KEY + r"\CsAgent\Instances": ["CsAgent Instance"],
+                 r"HKCU\SOFTWARE\Microsoft\OneDrive\Accounts": ["Business1"],
                  ODBC_DRIVERS_KEY: ["SQL Server", "SQL Server Native Client 11.0",
                                     "ODBC Driver 17 for SQL Server"],
                  r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList":
@@ -6802,10 +7521,11 @@ def fake_sick():
         dns={"gisdb": (["10.20.0.15"], 900, None)},
         tcp_map={"gisdb": (False, 4000, "no answer within 4000 ms"),
                  "portal.example.org": (True, 2400, None)},
-        ps={"defender": ({"DisableRealtimeMonitoring": False,
-                          "ExclusionPath": [r"%APPDATA%\ESRI",
-                                            r"%ProgramFiles%\ArcGIS\Pro"],
-                          "ExclusionProcess": []}, None),
+        ps={"defender": (dict(DEFENDER_NORMAL, **{
+                "EnableControlledFolderAccess": 1,
+                "ExclusionPath": [r"%APPDATA%\ESRI",
+                                  r"%ProgramFiles%\ArcGIS\Pro"],
+                "ExclusionProcess": []}), None),
             "nic": ([{"name": "Wi-Fi", "description": "Example wireless",
                       "state": "Enabled"},
                      {"name": "Dock", "description": "Example USB dock",
@@ -6826,7 +7546,15 @@ def fake_sick():
                      "2026-09-02T14:40:02", ["0"], 1)), None),
                 "Microsoft-Windows-SMBClient/Connectivity": (event_xml(
                     ("Microsoft-Windows-SMBClient", 30999,
-                     "2026-09-02T14:29:55", [r"\\files\gis"], 3)), None)},
+                     "2026-09-02T14:29:55", [r"\\files\gis"], 3)), None),
+                CFA_LOG: (event_xml(
+                    ("Microsoft-Windows-Windows Defender", 1123,
+                     "2026-09-02T14:20:11",
+                     [("User", r"EXAMPLE\jdoe"),
+                      ("Path", home + r"\Documents\ArcGIS\Projects\a.aprx"),
+                      ("Process Name",
+                       r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe")],
+                     3)), None)},
         zips={projects + r"\Addresses.aprx":
                   (aprx_texts(".", "Addresses.gdb", 30), False)})
 
@@ -8158,6 +8886,515 @@ def _self_test_body():
           "a contextual exclusion limited to on-demand scans does not count "
           "for on-access scanning")
 
+    # ------------------------------------------------ PF-17 mode, DL-14, PF-51
+    print("-" * 70)
+    print("Defender running mode, Controlled Folder Access, antivirus filters")
+
+    ok_lists = {"ExclusionPath": base, "ExclusionProcess": ["ArcGISPro.exe"]}
+    windef = DEFENDER_NORMAL["Products"][0]
+    contoso = {"displayName": "Contoso AV", "productState": 0x041000,
+               "pathToSignedProductExe": r"C:\Program Files\Contoso\av.exe"}
+
+    def pf17(over=None, products=(), lists=ok_lists):
+        prefs = dict(DEFENDER_NORMAL, **lists)
+        prefs.update(over or {})
+        return decide_defender(prefs, None, base, exe, sysenv,
+                               describe_products(list(products),
+                                                 lambda p: True))
+
+    def seen(record):
+        return _join(record["observed"]) + "\n" + record["result"]
+
+    normal = pf17(products=[windef])
+    check(normal["status"] == "Pass"
+          and "Defender running mode: Normal" in seen(normal),
+          "Defender in Normal mode with the baseline excluded passes, and "
+          "says the mode it read")
+    check(pf17({"ExclusionPath": [], "ExclusionProcess": []})["status"]
+          == "Warn", "and in Normal mode missing exclusions still warn")
+    passive = pf17({"AMRunningMode": "Passive"}, [windef, contoso])
+    check(passive["status"] == "Info" and passive["measured"] is True
+          and "Contoso AV" in passive["result"]
+          and "cannot be read" in passive["result"],
+          "Defender in passive mode is Info that names the product Security "
+          "Center shows as on, and says Defender's exclusions cannot be read")
+    gap_lists = {"ExclusionPath": [], "ExclusionProcess": []}
+    check(pf17({"AMRunningMode": "Passive"}, [contoso],
+               gap_lists)["status"] == "Info"
+          and "NOT EXCLUDED" not in seen(
+              pf17({"AMRunningMode": "Passive"}, [contoso], gap_lists)),
+          "passive mode with no exclusions at all does not warn: another "
+          "product is the scanner  <-- pinned defect")
+    for text in ("SxS Passive Mode", "EDR Block Mode", "passive"):
+        check(pf17({"AMRunningMode": text}, [contoso],
+                   gap_lists)["status"] == "Info",
+              "the mode %r is read as passive, whatever its case, and "
+              "suppresses the exclusion warning" % text)
+    check("names no product" in pf17({"AMRunningMode": "EDR Block Mode"},
+                                     [])["result"]
+          and "Windows Defender" in pf17({"AMRunningMode": "Passive"},
+                                         [windef])["result"],
+          "a passive Defender with no other product on says so, and falls "
+          "back to the product Security Center lists")
+    empty = pf17({"AMRunningMode": ""}, [windef], gap_lists)
+    check(empty["status"] == "Info" and empty["measured"] is False,
+          "an empty running mode is Info and unmeasured, never a Warn off a "
+          "scanner nobody saw running  <-- pinned defect")
+    check("DisableRealtimeMonitoring" not in seen(decide_defender(
+        {"AMRunningMode": "Passive", "Errors": {}}, None, base, exe, sysenv,
+        [])), "a preference that was not read is not printed as a value")
+    missing = pf17({"AMRunningMode": None,
+                    "Errors": {"status": "CommandNotFoundException"}}, [],
+                   gap_lists)
+    check(missing["status"] == "Info" and missing["measured"] is False
+          and "not installed" in missing["result"],
+          "a Defender with no cmdlet (Server with the feature removed) is "
+          "Info: not installed")
+    dead = pf17({"AMRunningMode": None, "Errors": {
+        "status": "HRESULT 0x800106BA,Get-MpComputerStatus"}}, [contoso],
+        gap_lists)
+    check(dead["status"] == "Info" and dead["measured"] is True
+          and "Contoso AV" in seen(dead) and "not running" in dead["result"]
+          and "DisableRealtimeMonitoring = False" in seen(dead),
+          "a client whose Defender service is off, beside another product, "
+          "is Info that names it, and keeps the preferences it did read")
+    check(pf17({"AMRunningMode": "Not running"}, [], gap_lists)["measured"]
+          is False,
+          "Not running with no other product on is unmeasured")
+    boom = pf17({"AMRunningMode": None, "Errors": {"status": "Boom"}}, [],
+                gap_lists)
+    check(boom["status"] == "Info" and boom["measured"] is False,
+          "a status read that failed for any other reason is not read as "
+          "'not running'")
+    odd = pf17({"AMRunningMode": "Hybrid"}, [windef])
+    check(odd["status"] == "Pass" and "does not recognise" in seen(odd),
+          "an unrecognised mode keeps the exclusion verdict and adds an "
+          "Info note, and never falls back to Warn  <-- pinned defect")
+    check("not applicable" in seen(pf17(
+        {"Errors": {"products": "HRESULT 0x8004100e,Get-CimInstance"}}, [])),
+          "a Security Center namespace that is absent (Windows Server) is "
+          "not applicable")
+    check("not available" in seen(pf17({"Errors": {"products": "Boom"}}, []))
+          and "no product reported" in seen(pf17({}, [])),
+          "any other failure of that list is named, and an empty list says "
+          "so")
+    both = pf17(products=[windef, contoso])
+    check(both["status"] == "Pass" and "Contoso AV" in seen(both)
+          and "Windows Defender" in seen(both),
+          "a third-party product beside a working Defender keeps the "
+          "verdict and is named with Defender")
+    prefs_fault = decide_defender(
+        dict(DEFENDER_NORMAL, Errors={"prefs": "Boom"}), None, base, exe,
+        sysenv, [])
+    check(prefs_fault["status"] == "Info" and prefs_fault["measured"] is False
+          and "Boom" in seen(prefs_fault),
+          "a preferences read that threw is unmeasured and keeps the status "
+          "it did read")
+    legacy = decide_defender(dict(ok_lists), None, base, exe, sysenv)
+    check(legacy["status"] == "Pass"
+          and "running mode" not in seen(legacy),
+          "a read that never asked for the running mode claims none")
+    check("DisableScanningNetworkFiles = False" in seen(normal),
+          "DisableScanningNetworkFiles is shown as a fact and never graded")
+
+    def state_of(value, path=""):
+        return describe_products([{"displayName": "P", "productState": value,
+                                   "pathToSignedProductExe": path}],
+                                 lambda p: True)[0]
+
+    check(state_of(397568)["state"] == "on"
+          and state_of(397568)["current"] is True,
+          "productState 397568 (0x061100) is on and current: the middle-byte "
+          "rule reads it as off  <-- pinned defect")
+    check(state_of(0x061110)["current"] is False,
+          "0x061110 is on with signatures out of date")
+    check(state_of(0x2000)["state"] == "snoozed"
+          and state_of(0x3000)["state"] == "expired"
+          and state_of(0)["state"] == "off"
+          and state_of("x")["state"] == "unknown"
+          and state_of(True)["state"] == "unknown"
+          and state_of(0x4000)["state"] == "unknown",
+          "snoozed, expired and off are told apart, and a state that is "
+          "not a number or not one of them is not decoded")
+    check("not on (snoozed)" in seen(pf17(
+        {"AMRunningMode": "Passive"}, [dict(contoso, productState=0x2000)]))
+          and "state not decoded" in seen(pf17(
+              {"AMRunningMode": "Passive"},
+              [dict(contoso, productState="x")]))
+          and "signatures out of date" in seen(pf17(
+              {"AMRunningMode": "Passive"},
+              [dict(contoso, productState=0x061110)])),
+          "the report says snoozed, an undecoded state and old signatures "
+          "in words, and does not call a snoozed product off")
+    check(len(describe_products(contoso, lambda p: True)) == 1
+          and describe_products(None, lambda p: True) == []
+          and describe_products(["x"], lambda p: True) == []
+          and state_of(1)["name"] == "P"
+          and describe_products([{}], lambda p: True)[0]["name"]
+          == "unnamed product",
+          "a single product arrives as a bare object and is listed, and "
+          "nothing, a non-object or a nameless entry does not crash")
+    uri = describe_products([windef], lambda p: False)[0]
+    check(uri["stale"] is False and uri["defender"] is True,
+          "a windowsdefender:// path is a URI, never stale  <-- pinned defect")
+    asked = []
+    stale = describe_products(
+        [dict(contoso, pathToSignedProductExe='"C:\\Gone\\av.exe"')],
+        lambda p: asked.append(p) or False)[0]
+    check(stale["stale"] is True and asked == [r"C:\Gone\av.exe"],
+          "a product whose file path does not exist is stale, and the path is "
+          "unquoted before it is asked")
+    check(state_of(0x041000, "")["stale"] is False,
+          "a product with no file path is never stale")
+    stale_env = fake_healthy()
+    stale_env._ps["defender"] = (dict(DEFENDER_NORMAL, Products=[dict(
+        contoso, pathToSignedProductExe=r"%ProgramFiles%\Contoso\av.exe")]),
+        None)
+    check("program file is missing" in seen(probe_defender(stale_env, {})),
+          "the probe expands variables as the user and marks a missing file "
+          "stale")
+    stale_env._tree[_norm(r"C:\Program Files\Contoso")] = (
+        r"C:\Program Files\Contoso", [("av.exe", 10, 1, 0, False)])
+    check("program file is missing" not in seen(probe_defender(stale_env, {})),
+          "and a file that exists is not")
+    stale_env._tree[_norm(r"C:\Program Files\Contoso\av.exe")] = (
+        r"C:\Program Files\Contoso\av.exe", [])
+    del stale_env._tree[_norm(r"C:\Program Files\Contoso")]
+    check("program file is missing" not in seen(probe_defender(stale_env, {})),
+          "a folder that exists at that path is not stale either")
+
+    class CountingEnv(FakeEnv):
+        reads = 0
+
+        def defender_preferences(self):
+            CountingEnv.reads += 1
+            return FakeEnv.defender_preferences(self)
+
+    counted = fake_healthy()
+    counted.__class__ = CountingEnv
+    run(counted, opts_with())
+    check(CountingEnv.reads == 1,
+          "one run reads Defender once, and PF-17 and DL-14 share it")
+    shape, _why = Env().defender_preferences()
+    check(shape is None or ("Errors" in shape and "AMRunningMode" in shape
+                            and "Products" in shape),
+          "the Defender read always carries its status, product and error "
+          "fields, even when one part of it failed")
+
+    # ------------------------------------------------ DL-14
+    pro = r"C:\Program Files\ArcGIS\Pro\bin\ArcGISPro.exe"
+    docs_proj = r"C:\Users\editor\Documents\ArcGIS\Projects\Roads.aprx"
+    defender_provider = "Microsoft-Windows-Windows Defender"
+
+    def cfa_event(eid, process, path=docs_proj, positional=False,
+                  user=r"EXAMPLE\jdoe"):
+        if positional:
+            data = ["Microsoft Defender Antivirus", "4.18",
+                    "2026-09-02T14:20:11", user, "x", "y", path, process]
+        else:
+            data = [("Product Name", "Microsoft Defender Antivirus"),
+                    ("User", user), ("Path", path),
+                    ("Process Name", process)]
+        return (defender_provider, eid, "2026-09-02T14:20:11", data, 3)
+
+    def cfa_case(over=None, events=(), log_error=None):
+        machine = fake_healthy()
+        machine._ps["defender"] = (dict(DEFENDER_NORMAL, **(over or {})), None)
+        machine._events = {CFA_LOG: (event_xml(*events), log_error)}
+        record = probe_cfa(machine, {"recent": [(docs_proj, "t", "LOCAL")]})
+        return dict(record, observed=_join(record["observed"]))
+
+    block = {"EnableControlledFolderAccess": 1}
+    check(cfa_case()["status"] == "Pass",
+          "Controlled Folder Access off (mode 0) is a Pass")
+    for text in ("Passive", "SxS Passive Mode"):
+        idle = cfa_case(dict(block, AMRunningMode=text))
+        check(idle["status"] == "Pass"
+              and "not active" in idle["result"],
+              "mode 1 with Defender %r is a Pass that says it is not active"
+              % text)
+    for over, word in (({"AMRunningMode": None, "Errors": {
+            "status": "HRESULT 0x800106ba,x"}}, "not running"),
+                       ({"AMRunningMode": None, "Errors": {
+                           "status": "CommandNotFoundException"}},
+                        "not installed"),
+                       ({"RealTimeProtectionEnabled": False},
+                        "Real-time protection is off"),
+                       ({"RealTimeProtectionEnabled": None,
+                         "DisableRealtimeMonitoring": True},
+                        "Real-time protection is off")):
+        idle = cfa_case(dict(block, **over))
+        check(idle["status"] == "Pass" and word in idle["result"],
+              "mode 1 with %s is a Pass: it enforces nothing" % word)
+    hit = cfa_case(block, [cfa_event(1123, pro)])
+    check(hit["status"] == "Fail" and hit["dataloss"] is True
+          and "Roads.aprx" in hit["observed"] and "1 time" in hit["result"],
+          "mode 1 and a 1123 for ArcGISPro.exe is a Fail that names the "
+          "file it could not write  <-- pinned defect")
+    check(cfa_case(block, [cfa_event(1123, r"C:\Windows\notepad.exe")])[
+              "status"] != "Fail",
+          "a block of an unrelated program is not Pro's data loss  "
+          "<-- pinned defect")
+    conda = r"C:\Users\editor\AppData\Local\ESRI\conda\envs\x\python.exe"
+    check(cfa_case(block, [cfa_event(1123, conda)])["status"] == "Fail"
+          and cfa_case(block, [cfa_event(1123,
+                                         r"C:\Program Files\ArcGIS\Pro\bin"
+                                         r"\Python\envs\arcgispro-py3"
+                                         r"\python.exe")])["status"]
+          == "Fail",
+          "a python.exe under a conda folder or the Pro install folder "
+          "counts as Pro")
+    disk_only = cfa_case(block, [cfa_event(1127, pro)])
+    check(disk_only["status"] == "Warn" and "might" in disk_only["result"]
+          and "Blocks of Pro" not in disk_only["observed"],
+          "event 1127, a disk-sector write, is not a block of a project save")
+    sectors = cfa_case(dict(block, EnableControlledFolderAccess=3))
+    check(sectors["status"] == "Pass" and "disk sectors only" in
+          sectors["result"],
+          "mode 3 can only touch boot sectors: Pass, disk sectors only  "
+          "<-- pinned defect")
+    check(cfa_case(dict(block, EnableControlledFolderAccess=4))["status"]
+          == "Pass" and "disk sector" in cfa_case(
+              dict(block, EnableControlledFolderAccess=4))["result"],
+          "and so can mode 4, which records them")
+    might = cfa_case(block)
+    check(might["status"] == "Warn" and "might" in might["result"]
+          and might["dataloss"] is True
+          and "hidden" in might["observed"],
+          "mode 1, no event, a project under Documents and a hidden allowed "
+          "list is a Warn worded as might, and never says Pro is not allowed")
+    allowed = {"ControlledFolderAccessAllowedApplications": [
+        r"%ProgramFiles%\ArcGIS\Pro\bin\ArcGISPro.exe"]}
+    check(cfa_case(dict(block, **allowed))["status"] == "Pass",
+          "ArcGISPro.exe on the allowed list, with no block, is a Pass")
+    check(cfa_case(dict(block, ControlledFolderAccessAllowedApplications=[
+        "arcgispro.EXE"]))["status"] == "Pass",
+          "and so is a bare program name, whatever its case")
+    elsewhere = cfa_case(dict(block, ControlledFolderAccessAllowedApplications=[
+        r"C:\Other\app.exe"]))
+    check(elsewhere["status"] == "Warn"
+          and "is not listed" in elsewhere["observed"],
+          "a visible allowed list that does not name Pro warns, and says it "
+          "is not listed")
+    check(cfa_case(dict(block, ControlledFolderAccessAllowedApplications=[
+        "N/A: Must be an administrator to view exclusions"]))["status"]
+          == "Warn",
+          "the hidden-list sentinel is never read as a program path")
+    restart = cfa_case(dict(block, **allowed), [cfa_event(1123, pro)])
+    check(restart["status"] == "Warn" and "Restart Pro" in restart["result"],
+          "a block of Pro that is on the allowed list now is a Warn: restart "
+          "Pro  <-- pinned defect")
+    stale_block = cfa_case(dict(block, EnableControlledFolderAccess=0),
+                           [cfa_event(1123, pro)])
+    check(stale_block["status"] == "Pass"
+          and "Earlier blocks of Pro" in stale_block["observed"]
+          and "Roads.aprx" in stale_block["observed"],
+          "mode 0 with an old block is a Pass that still lists the past "
+          "blocks  <-- pinned defect")
+    audit = cfa_case(dict(block, EnableControlledFolderAccess=2),
+                     [cfa_event(1124, pro)])
+    check(audit["status"] == "Info" and "would be blocked" in audit["result"]
+          and audit["dataloss"] is True,
+          "mode 2 with a 1124 for Pro is Info: blocked if enforced")
+    check(cfa_case(dict(block, EnableControlledFolderAccess=2))["status"]
+          == "Pass"
+          and "Earlier blocks" in cfa_case(
+              dict(block, EnableControlledFolderAccess=2),
+              [cfa_event(1123, pro)])["observed"],
+          "mode 2 with nothing audited passes, and still lists earlier "
+          "blocks")
+    unread_log = cfa_case(block, log_error="Access is denied.")
+    check(unread_log["status"] == "Info" and unread_log["measured"] is False,
+          "mode 1 with an unreadable log is Info and unmeasured")
+    check("was not read" in cfa_case(log_error="Access is denied.")[
+              "observed"],
+          "mode 0 with an unreadable log still passes and says the history "
+          "was not read")
+    check(cfa_case(block, [cfa_event(1123, pro)], log_error=None)["status"]
+          == "Fail",
+          "a log that answers is read")
+    for over in ({"AMRunningMode": ""}, {"AMRunningMode": "Hybrid"},
+                 {"AMRunningMode": None, "Errors": {"status": "Boom"}}):
+        check(cfa_case(dict(block, **over))["measured"] is False,
+              "Controlled Folder Access with a running mode of %r is "
+              "unmeasured" % (over["AMRunningMode"],))
+    for value in (None, "x", 7, True):
+        check(cfa_case({"EnableControlledFolderAccess": value})["measured"]
+              is False,
+              "an unreadable or unknown mode %r is unmeasured" % (value,))
+    check(cfa_case({"Errors": {"prefs": "Boom"}})["measured"] is False
+          and decide_cfa(None, "boom", {"error": None, "rows": []}, [], [],
+                         pro, lambda t: t, "")["measured"] is False,
+          "a preferences read that failed is unmeasured")
+    guess = cfa_case(block, [cfa_event(1123, pro, positional=True)])
+    check(guess["status"] == "Warn" and "UNCONFIRMED layout" in guess["result"]
+          and "UNCONFIRMED layout" in guess["observed"],
+          "a block read by position only is a Warn marked UNCONFIRMED layout "
+          "and never a Fail")
+    check(cfa_case(block, [cfa_event(1123, pro, positional=True),
+                           cfa_event(1123, pro)])["status"] == "Fail",
+          "one named block beside a positional one is still a Fail")
+    secret = cfa_case(block, [cfa_event(1123, pro, path=
+                                        r"C:\Users\jdoe\Documents\a.aprx",
+                                        user=r"EXAMPLE\jdoe")])
+    check("jdoe" not in json.dumps(secret) and "<user>" in secret["observed"],
+          "the User field is never printed, and another profile's name is "
+          "taken out of a path  <-- pinned defect")
+    sick_doc = run(fake_sick(), opts_with(sde_server="gisdb"))
+    check("jdoe" not in json.dumps(sick_doc)
+          and "jdoe" not in "\n".join(render(sick_doc, verbose=True))
+          and "jdoe" not in render_html(sick_doc)
+          and r"C:\Users\editor\Documents" not in _join(
+              by_id(sick_doc["checks"], "DL-14")["observed"])
+          and "DL-14" in sick_doc["act_first"],
+          "no report format carries the User value, the profile name is "
+          "scrubbed from the paths, and the Fail reaches the act-first list")
+    no_events = cfa_log(None, "x", [])
+    check(no_events["error"] == "x" and cfa_log(
+        "not xml", None, [])["error"] == "the reply was not XML",
+          "a log that is not XML is an unread log")
+    parsed_log = cfa_log(event_xml(
+        cfa_event(1123, pro), cfa_event(1124, r"C:\Windows\notepad.exe"),
+        (defender_provider, 1123, "2026-09-02T14:20:11", ["only"], 3),
+        (defender_provider, 1127, "2026-09-02T14:20:11", [], 3)),
+        None, [r"C:\Program Files\ArcGIS\Pro"])
+    check(parsed_log["total"] == 3 and len(parsed_log["rows"]) == 1
+          and parsed_log["other"] == 1 and parsed_log["unparsed"] == 1,
+          "each event is Pro's, another program's or unparsed, and 1127 is "
+          "not asked about")
+    check(cfa_log("<Events><Event xmlns='http://schemas.microsoft.com/win/"
+                  "2004/08/events/event'><EventData/></Event><Event "
+                  "xmlns='http://schemas.microsoft.com/win/2004/08/events/"
+                  "event'><System><EventID>x</EventID></System></Event>"
+                  "</Events>", None, [])["total"] == 0,
+          "an event with no System block or a non-numeric id is skipped")
+
+    def cfa_direct(over=None, rows=(), candidates=(), defaults=(), **log_kw):
+        log = {"error": None, "rows": list(rows), "other": 0, "unparsed": 0,
+               "total": len(rows)}
+        log.update(log_kw)
+        prefs = dict(DEFENDER_NORMAL, EnableControlledFolderAccess=1)
+        prefs.update(over or {})
+        return decide_cfa(prefs, None, log, list(defaults), list(candidates),
+                          pro, lambda t: t, "")
+
+    check(cfa_direct(candidates=[])["measured"] is False,
+          "with no project folder known there is nothing to compare, and "
+          "the check says so")
+    check(cfa_direct(candidates=[r"D:\GIS\Roads"],
+                     defaults=[r"C:\Users\x\Documents"])["status"] == "Pass",
+          "a project outside every protected folder is a Pass")
+    listed = {"ControlledFolderAccessProtectedFolders": [r"D:\GIS"]}
+    check(cfa_direct(listed, candidates=[r"D:\GIS\Roads"])["status"] == "Warn",
+          "a folder the user added protects its subfolders too")
+    check(cfa_direct(dict(listed, ControlledFolderAccessProtectedFolders=[
+        "N/A: Must be an administrator to view exclusions", None]),
+        candidates=[r"D:\GIS\Roads"])["status"] == "Pass",
+          "a hidden protected list adds no folder")
+    check("UNCONFIRMED" not in _join(cfa_direct(
+        candidates=[r"D:\GIS"], unparsed=2, total=EVENT_MAX)["observed"])
+          and "carried no process name" in _join(cfa_direct(
+              candidates=[r"D:\GIS"], unparsed=2)["observed"])
+          and "the cap" in _join(cfa_direct(
+              candidates=[r"D:\GIS"], total=EVENT_MAX)["observed"]),
+          "events without a process name and a log at its cap are both "
+          "reported")
+    check(cfa_mode("1") == 1 and cfa_mode(" 3 ") == 3
+          and cfa_mode(True) is None and cfa_mode("x") is None
+          and cfa_mode(None) is None,
+          "the mode is read from a number or a digit string only")
+    check(scrub_profile(r"C:\Users\editor\Documents\a.aprx",
+                        r"C:\Users\editor") == r"%USERPROFILE%\Documents\a.aprx"
+          and scrub_profile(r"C:\Users\someone\x") == r"C:\Users\<user>\x"
+          and scrub_profile(r"D:\data\a", r"C:\Users\editor") == r"D:\data\a"
+          and scrub_profile(r"C:\Users\editor", r"C:\Users\editor")
+          == "%USERPROFILE%" and scrub_profile(None) == "",
+          "a profile path loses the account name, and another path is left "
+          "alone")
+    check(cfa_default_folders("", None, r"C:\Users\Public")[0]
+          == r"C:\Users\Public\Documents"
+          and cfa_default_folders(r"C:\Users\e", None, r"C:\Users\Public")[0]
+          == r"C:\Users\e\Documents"
+          and cfa_default_folders(r"C:\Users\e", r"D:\Docs",
+                                  r"C:\Users\Public")[0] == r"D:\Docs"
+          and len(cfa_default_folders(r"C:\Users\e", r"D:\Docs",
+                                      r"C:\Users\Public")) == 9,
+          "the protected defaults follow a redirected Documents folder and "
+          "add Public")
+
+    # ------------------------------------------------ PF-51
+    def filters(services):
+        """services: {name: (Start, [Altitude value per instance])}."""
+        reg, subkeys = {}, {SERVICES_KEY: sorted(services)}
+        for name, (start, altitudes) in services.items():
+            base_key = SERVICES_KEY + "\\" + name
+            reg[base_key] = {"Start": start, "Group": "FSFilter Anti-Virus"}
+            subkeys[base_key + r"\Instances"] = [
+                "i%d" % n for n in range(len(altitudes))]
+            for n, value in enumerate(altitudes):
+                reg[base_key + r"\Instances\i%d" % n] = {"Altitude": value}
+        return FakeEnv(reg=reg, subkeys=subkeys)
+
+    def names(record):
+        return _join(record["observed"])
+
+    only = probe_minifilters(filters({"WdFilter": (0, ["328010"])}), {})
+    check(only["status"] == "Pass" and "WdFilter" in names(only),
+          "WdFilter alone is a Pass")
+    pair = probe_minifilters(filters({"WdFilter": (0, ["328010"]),
+                                      "CsAgent": (1, ["321410"])}), {})
+    check(pair["status"] == "Info" and "CsAgent" in pair["result"]
+          and "WdFilter" in pair["result"]
+          and "registered in the antivirus altitude range" in pair["result"]
+          and "UNCONFIRMED" in pair["impact"] and pair.get("measured", True),
+          "WdFilter plus CsAgent is Info that names both as registered, "
+          "never as scanning, and calls any slowdown UNCONFIRMED")
+    quiet = probe_minifilters(filters({
+        "WdFilter": (0, ["328010"]), "Backup": (0, ["409800"]),
+        "Odd": (0, ["abc"]), "Gone": (4, ["321410"]),
+        "Ucpd": (0, ["385250.5"])}), {})
+    check(quiet["status"] == "Pass" and "Backup" not in names(quiet)
+          and "Odd" not in names(quiet) and "Gone" not in names(quiet)
+          and "Ucpd" not in names(quiet),
+          "an altitude outside the range, one that is not a number, a "
+          "service with Start 4 and 385250.5 are all ignored  "
+          "<-- pinned defect")
+    check(altitude_in_range("328010.5") == "328010.5"
+          and altitude_in_range("320000") == "320000"
+          and altitude_in_range("329999.5") == "329999.5"
+          and altitude_in_range("330000") is None
+          and altitude_in_range("319999.9") is None
+          and altitude_in_range("385250.5") is None,
+          "the range is 320000 up to 330000, and a fractional altitude is "
+          "read as a decimal, not cut to an integer")
+    check(altitude_in_range(328010) is None
+          and altitude_in_range(b"328010") is None
+          and altitude_in_range(None) is None
+          and altitude_in_range("  ") is None
+          and altitude_in_range("NaN") is None
+          and altitude_in_range("-Infinity") is None,
+          "a DWORD, bytes, nothing, blank text, NaN and infinity are "
+          "ignored and do not crash  <-- pinned defect")
+    two_instances = probe_minifilters(filters({
+        "WdFilter": (0, ["328010", "328011"])}), {})
+    check(two_instances["status"] == "Pass"
+          and names(two_instances).count("WdFilter") == 1,
+          "one service with two instances counts once")
+    check(probe_minifilters(filters({"WdFilter": (0, ["328010"]),
+                                     "Disabled": ("4", ["321410"])}),
+                            {})["status"] == "Pass",
+          "a Start value read as text is compared as text")
+    nothing = probe_minifilters(FakeEnv(), {})
+    check(nothing["status"] == "Info" and nothing["measured"] is False,
+          "no Services subkeys is unmeasured, never a Pass")
+    none_in_range = probe_minifilters(filters({"Tcpip": (0, ["40000"])}), {})
+    check(none_in_range["status"] == "Pass"
+          and "No filter driver" in none_in_range["result"],
+          "services read and none in the range is a Pass")
+    check(not [r for r in (only, pair, nothing) if r.get("dataloss")]
+          and all([r["category"] == "Security" for r in (only, pair)]),
+          "PF-51 is a performance finding in the Security group")
+
     check(decide_aprx("running", [])["status"] == "Info",
           "Pro running: the project file is not opened")
     check("not determined" in decide_aprx("unknown", [])["observed"],
@@ -8673,6 +9910,7 @@ def _self_test_body():
         "DL-04": "Warn", "DL-13": "Warn", "PF-02": "Info", "PF-03": "Info",
         "PF-17": "Warn", "PF-22": "Info",
         "PF-30": "Warn", "PF-31": "Warn", "PF-32": "Warn", "PF-33": "Warn",
+        "DL-14": "Fail", "PF-51": "Info",
     }
     for cid in sorted(expected_run):
         check(got.get(cid) == expected_run[cid],
