@@ -9067,15 +9067,31 @@ class Env(object):
             return None
         return read_file_version(_load_version_dll, path)
 
-    def subdirs(self, path):
-        """Immediate subdirectory names, newest first is not promised."""
+    def subdirs(self, path, prefix=""):
+        """Immediate subdirectory names, sorted; newest first is not promised.
+
+        prefix keeps only names that start with it, compared without case,
+        and is applied before an entry is looked at. The folder test comes
+        from the directory listing (DirEntry.is_dir), so a TEMP holding
+        90,000 entries costs one listing, not one stat per entry.
+        """
         if not self.isdir(path):
             return []
+        prefix = prefix.lower()
+        found = []
         try:
-            return sorted([n for n in os.listdir(path)
-                           if os.path.isdir(os.path.join(path, n))])
+            with os.scandir(path) as listing:
+                for entry in listing:
+                    if not entry.name.lower().startswith(prefix):
+                        continue
+                    try:
+                        if entry.is_dir():
+                            found.append(entry.name)
+                    except OSError:
+                        continue
         except OSError:
             return []
+        return sorted(found)
 
     def scan(self, root, depth=3, limit=5000):
         """Depth-bounded walk. Returns (entries, unreadable, truncated).
@@ -9134,12 +9150,14 @@ class Env(object):
                     # with lstat and the bit is set here, so a caller that
                     # must not follow links can tell one from a folder.
                     # Other reparse points (OneDrive placeholders) are not
-                    # links and keep the attributes stat gives them.
+                    # links: lstat follows them as stat does (Python 3.8 and
+                    # later on Windows), so one lstat per entry gives their
+                    # attributes and a second round trip is not needed.
                     link = os.lstat(path)
-                    is_link = (os.path.islink(path)
+                    is_link = (stat.S_ISLNK(link.st_mode)
                                or getattr(link, "st_reparse_tag", 0)
                                == IO_REPARSE_TAG_MOUNT_POINT)
-                    st = link if is_link else os.stat(path)
+                    st = link
                 except OSError as exc:
                     unreadable.append(said(path, exc))
                     continue
@@ -11440,10 +11458,20 @@ def probe_protemp(env, facts):
     temp = env.getenv("TEMP") or ""
     folders = []
     unreadable = 0
-    for name in env.subdirs(temp):
+    # A TEMP on a share is asked with a deadline first, as PF-33 asks.
+    if (temp and path_class(temp, onedrive_roots(env), env.network_drives())
+            == "NETWORK" and env.share_isdir(temp) is None):
+        return dict(
+            cid="PF-07", category="Cache", dataloss=True, status="Info",
+            measured=False, title="Leftover ArcGIS Pro session folders",
+            result="Could not check: TEMP is on a share that did not answer "
+                   "in time.",
+            observed="%s did not answer within %d ms, so its session folders "
+                     "were not listed." % (temp, SHARE_IO_TIMEOUT_MS),
+            expected="A TEMP folder that answers.",
+            fix="Check that the share is reachable, then run prostall again.")
+    for name in env.subdirs(temp, "arcgisprotemp"):
         low_name = name.lower()
-        if not low_name.startswith("arcgisprotemp"):
-            continue
         # the PF-07 script and its undo leave these behind on purpose
         if ".aside-" in low_name or ".rebuilt-" in low_name:
             continue
@@ -14947,9 +14975,10 @@ class FakeEnv(Env):
                 return True
         return False
 
-    def subdirs(self, path):
+    def subdirs(self, path, prefix=""):
         return sorted([name for name, _s, _a, _t, is_dir
-                       in self._tree.get(_norm(path), ("", []))[1] if is_dir])
+                       in self._tree.get(_norm(path), ("", []))[1]
+                       if is_dir and name.lower().startswith(prefix.lower())])
 
     def scan(self, root, depth=3, limit=5000):
         entries = []
@@ -25782,7 +25811,7 @@ def _self_test_body():
 
     tmp = tempfile.gettempdir()
     real_isdir, real_isfile = os.path.isdir, os.path.isfile
-    real_listdir, real_stat = os.listdir, os.stat
+    real_scandir, real_stat, real_lstat = os.scandir, os.stat, os.lstat
     os.path.isdir = raise_os
     try:
         dir_error = live.isdir(tmp)
@@ -25793,11 +25822,11 @@ def _self_test_body():
         file_error = live.isfile(tmp)
     finally:
         os.path.isfile = real_isfile
-    os.listdir = raise_os
+    os.scandir = raise_os
     try:
         list_error = live.subdirs(tmp)
     finally:
-        os.listdir = real_listdir
+        os.scandir = real_scandir
     check(dir_error is False and file_error is False and list_error == [],
           "a folder that vanishes or locks mid-read answers absence, never a "
           "traceback")
@@ -25810,19 +25839,64 @@ def _self_test_body():
         def stat_denies(path, *args, **kwargs):
             if str(path).endswith("a.txt"):
                 raise OSError("denied")
-            return real_stat(path, *args, **kwargs)
+            return real_lstat(path, *args, **kwargs)
 
-        os.stat = stat_denies
+        os.lstat = stat_denies
         try:
             walked, walked_bad, _ = live.scan(scan_root)
         finally:
-            os.stat = real_stat
+            os.lstat = real_lstat
         check([e.name for e in walked] == ["b.txt"] and len(walked_bad) == 1
               and "denied" in walked_bad[0],
               "a file whose attributes cannot be read is named as unreadable "
               "and the walk goes on")
+        os.makedirs(os.path.join(scan_root, "ArcGISProTemp1"))
+        os.makedirs(os.path.join(scan_root, "other"))
+        stat_calls = []
+
+        def counted(real):
+            def call(path, *args, **kwargs):
+                stat_calls.append(path)
+                return real(path, *args, **kwargs)
+            return call
+
+        os.stat, os.lstat = counted(real_stat), counted(real_lstat)
+        try:
+            counted_entries = live.scan(scan_root)[0]
+            scan_stats = len([p for p in stat_calls
+                              if os.path.basename("%s" % p) in (
+                                  "a.txt", "b.txt", "ArcGISProTemp1",
+                                  "other")])
+            del stat_calls[:]
+            named = live.subdirs(scan_root, "arcgisprotemp")
+            listing_stats = [p for p in stat_calls
+                             if os.path.basename("%s" % p).lower()
+                             in ("a.txt", "b.txt", "other")]
+        finally:
+            os.stat, os.lstat = real_stat, real_lstat
+        check(len(counted_entries) == 4 and scan_stats <= 4,
+              "the walk reads each entry's attributes once, not twice  "
+              "<-- pinned defect")
+        check(named == ["ArcGISProTemp1"] and listing_stats == []
+              and live.subdirs(scan_root) == ["ArcGISProTemp1", "other"],
+              "a folder listing filtered by name never stats an entry it "
+              "leaves out, and an unfiltered one still lists every folder  "
+              "<-- pinned defect")
     finally:
         shutil.rmtree(scan_root, ignore_errors=True)
+    share_temp = r"\\fs01\home\Temp"
+    hung_temp = FakeEnv(envvars={"TEMP": share_temp},
+                        tree={share_temp: [("ArcGISProTemp9", 0, 1, 0, True)]},
+                        stalled=[share_temp])
+    hung_07 = make_check(**probe_protemp(hung_temp, {}))
+    live_temp = FakeEnv(envvars={"TEMP": share_temp},
+                        tree={share_temp: [("ArcGISProTemp9", 0, 1, 0, True)]})
+    check(hung_07["status"] == "Info" and hung_07["measured"] is False
+          and hung_temp.share_dir_reads == [share_temp]
+          and "ArcGISProTemp9" in _join(make_check(**probe_protemp(
+              live_temp, {}))["observed"]),
+          "a TEMP on a share that does not answer in time is not listed, "
+          "and one that answers still is  <-- pinned defect")
 
     # The children start isolated (-I), as prostall.bat starts the parent. A
     # broken PYTHONHOME is set for them, so a child that would read it fails.
