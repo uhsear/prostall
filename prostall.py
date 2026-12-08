@@ -3878,13 +3878,14 @@ def decide_disk(volumes, unread=()):
 
 
 def decide_path_length(projects, rows, long_paths, policy, unreadable,
-                       truncated):
+                       truncated, skipped=()):
     """PF-56. Project and geodatabase paths against the Windows path limit.
 
     projects: the project files covered. rows: (kind, path) with kind
     project, gdb or file, each a plain path (no \\\\?\\ prefix). long_paths and
     policy are the LongPathsEnabled values, None when absent. unreadable and
-    truncated describe the listings.
+    truncated describe the listings. skipped names the folders on a share
+    that did not answer, each never a Pass.
 
     LongPathsEnabled is reported and changes nothing: Esri recommends staying
     under 260 characters even with it on. The 200-character margin is this
@@ -3927,7 +3928,7 @@ def decide_path_length(projects, rows, long_paths, policy, unreadable,
             result="%d project or geodatabase path(s) are longer than "
                    "prostall allows (%d characters, or %d for a file)."
                    % (len(over), PATH_WARN_CHARS, PATH_FILE_MAX),
-            observed=lines + facts, expected=expected,
+            observed=lines + list(skipped) + facts, expected=expected,
             impact="Windows stops at 260 characters unless a program opts "
                    "in to long paths. Esri error 001409 (failed to write to "
                    "the output location) comes from an output path over 260 "
@@ -3938,10 +3939,12 @@ def decide_path_length(projects, rows, long_paths, policy, unreadable,
                 "recommends staying under 260 characters even when long "
                 "paths are enabled, so LongPathsEnabled does not remove the "
                 "need. prostall will not move projects for you.")
-    if unreadable or truncated:
-        why = (["%d folder(s) were unreadable" % unreadable]
-               if unreadable else []) + (["a listing stopped at its limit"]
-                                         if truncated else [])
+    if unreadable or truncated or skipped:
+        why = ((["%d folder(s) were unreadable" % unreadable]
+                if unreadable else [])
+               + (["a listing stopped at its limit"] if truncated else [])
+               + (["%d folder(s) on a share did not answer" % len(skipped)]
+                  if skipped else []))
         return dict(
             cid="PF-56", category="Storage", status="Info", measured=False,
             title=title,
@@ -3949,7 +3952,7 @@ def decide_path_length(projects, rows, long_paths, policy, unreadable,
                    "incomplete.",
             observed=["Longest path seen: %d characters." % longest,
                       "Not everything was covered: %s." % "; ".join(why)]
-                     + facts,
+                     + list(skipped) + facts,
             expected=expected)
     return dict(
         cid="PF-56", category="Storage", status="Pass", title=title,
@@ -10764,6 +10767,14 @@ class Env(object):
                                   self.share_timeout_ms)
         return found if done else None
 
+    def share_scan(self, root, depth=3, limit=5000):
+        """scan, or None when the share did not finish within
+        share_timeout_ms."""
+        self._note_slow()
+        done, found = run_bounded(lambda: self.scan(root, depth, limit),
+                                  self.share_timeout_ms)
+        return found if done else None
+
     def read_zip_json(self, path, max_entries=APRX_MAX_ENTRIES,
                       max_entry=APRX_MAX_ENTRY_BYTES, max_total=APRX_MAX_BYTES):
         """([(name, text)], truncated, None) or ([], False, reason).
@@ -11469,19 +11480,32 @@ def probe_path_length(env, facts):
     cannot see the very paths over 259 characters this check is after."""
     recent = facts.get("recent") or []
     projects = [path for path, _when, _cls in recent]
+    dead = set(facts.get("unreachable") or [])
     rows = []
     homes = []
+    skipped = []
     gdbs = 0
     unreadable = 0
     truncated = False
-    for path in projects:
+    for path, _when, cls in recent:
         rows.append(("project", path))
         home = ntpath.dirname(path.replace("/", "\\"))
         if home.lower() in homes:
             continue
         homes.append(home.lower())
-        entries, bad, cut = env.scan(to_long_path(home) if home else home,
-                                     depth=1, limit=GDB_LIST_LIMIT)
+        if share_root(home) in dead:
+            skipped.append("%s: not listed, its share did not answer in PF-03"
+                           % home)
+            continue
+        # A share folder is listed under the share deadline, as PF-22 does.
+        listing = env.share_scan if cls == "NETWORK" else env.scan
+        found = listing(to_long_path(home) if home else home,
+                        depth=1, limit=GDB_LIST_LIMIT)
+        if found is None:
+            skipped.append("%s: the share did not answer within %d ms"
+                           % (home, env.share_timeout_ms))
+            continue
+        entries, bad, cut = found
         unreadable += len(bad)
         truncated = truncated or cut
         for e in entries:
@@ -11495,8 +11519,12 @@ def probe_path_length(env, facts):
             if gdbs > GDB_LIST_MAX:
                 truncated = True
                 continue
-            files, bad, cut = env.scan(to_long_path(gdb), depth=1,
-                                       limit=GDB_LIST_LIMIT)
+            found = listing(to_long_path(gdb), depth=1, limit=GDB_LIST_LIMIT)
+            if found is None:
+                skipped.append("%s: the share did not answer within %d ms"
+                               % (gdb, env.share_timeout_ms))
+                continue
+            files, bad, cut = found
             unreadable += len(bad)
             truncated = truncated or cut
             rows.extend([("file", from_long_path(f.path)) for f in files])
@@ -11504,7 +11532,7 @@ def probe_path_length(env, facts):
         projects, rows,
         _int_value(env.reg(LONG_PATHS_KEY, "LongPathsEnabled"), 0, 1),
         _int_value(env.reg(LONG_PATHS_POLICY_KEY, "LongPathsEnabled"), 0, 1),
-        unreadable, truncated)
+        unreadable, truncated, skipped)
 
 
 def probe_offline_files(env, facts):
@@ -12488,6 +12516,18 @@ def probe_addins(env, facts):
 def probe_logs(env, facts):
     folder = source = None
     ignored = []
+    dead = set(facts.get("unreachable") or [])
+    network = env.network_drives()
+
+    def folder_state(path):
+        """True or False, or None when its share did not answer: one PF-03
+        found dead is not read again, and any other share read is bounded."""
+        if share_root(path) in dead:
+            return None
+        if is_network_path(path, network):
+            return env.share_isdir(path)
+        return env.isdir(path)
+
     for label, key in (("HKLM", PRO_SETTINGS_MACHINE),
                        ("HKCU", PRO_SETTINGS_USER)):
         value = expand_vars(env, ("%s" % (env.reg(key, "EventLogLocation")
@@ -12497,7 +12537,9 @@ def probe_logs(env, facts):
         # Pro creates ArcGIS\Diagnostics itself, so the location is usable
         # when the folder the registry names is there, whether or not a log
         # has been written yet. An unusable HKLM value falls back to HKCU.
-        if env.isdir(value):
+        # A share that did not answer is kept: falling back would measure a
+        # folder Pro does not write to.
+        if folder_state(value) is not False:
             folder = ntpath.join(value, "ArcGIS", "Diagnostics")
             source = "%s EventLogLocation" % label
             break
@@ -12513,12 +12555,19 @@ def probe_logs(env, facts):
     if not folder:
         return decide_logs(None, None, None, False, 0, 0, None, shortcut_off,
                            ignored, [])
-    cls = path_class(folder, onedrive_roots(env), env.network_drives())
-    exists = env.isdir(folder)
+    cls = path_class(folder, onedrive_roots(env), network)
+    exists = bool(folder_state(folder))
     logs = []
     problems = []
+    found = None
     if exists:
-        entries, problems, cut = env.scan(folder, depth=1, limit=5000)
+        listing = env.share_scan if cls == "NETWORK" else env.scan
+        found = listing(folder, depth=1, limit=5000)
+        # a share that stops answering mid-run reads as a folder that did not
+        # open, which decide_logs reports as not measured
+        exists = found is not None
+    if found:
+        entries, problems, cut = found
         logs = [e for e in entries if not e.isdir
                 and e.name.lower().startswith("arcgisprolog-")]
         if cut:
@@ -15404,6 +15453,12 @@ class FakeEnv(Env):
         if share_root(path) in self._stalled:
             return None
         return self.isdir(path)
+
+    def share_scan(self, root, depth=3, limit=5000):
+        self.share_dir_reads.append(root)
+        if share_root(from_long_path(root)) in self._stalled:
+            return None
+        return self.scan(root, depth, limit)
 
     def time_listdir(self, path, limit=SHARE_LIST_LIMIT):
         self.listed.append(path)
@@ -21656,6 +21711,48 @@ def _self_test_body():
     check(pl_many["status"] == "Info" and "limit" in pl_many["observed"],
           "more .gdb folders than the run opens is Info for PF-56 as well, "
           "and two projects in one folder list it once")
+    # PF-56 on a share: PF-03's dead list is honoured and a live share is
+    # read under the deadline, as PF-22 and PF-33 do.
+    dead_home = r"\\deadsrv\gis\Proj"
+
+    class ScanSpy(FakeEnv):
+        def scan(self, root, depth=3, limit=5000):
+            self.plain_scans = getattr(self, "plain_scans", []) + [root]
+            return FakeEnv.scan(self, root, depth, limit)
+    pl_dead_env = ScanSpy(stalled=[dead_home],
+                          tree={dead_home: [("Proj.aprx", 1, 1, 0, False)]})
+    pl_dead = make_check(**probe_path_length(pl_dead_env, {
+        "recent": [(dead_home + r"\Proj.aprx", "x", "NETWORK")],
+        "unreachable": [share_root(dead_home)]}))
+    check(pl_dead["status"] == "Info" and pl_dead["measured"] is False
+          and dead_home in pl_dead["observed"]
+          and not getattr(pl_dead_env, "plain_scans", [])
+          and pl_dead_env.share_dir_reads == [],
+          "PF-56 never lists a project folder on a share PF-03 found dead, "
+          "names it, and is not a Pass  <-- pinned defect")
+    hung_home = r"\\slowsrv\gis\Proj"
+    pl_hung_env = ScanSpy(stalled=[hung_home],
+                          tree={hung_home: [("Proj.aprx", 1, 1, 0, False)]})
+    pl_hung = make_check(**probe_path_length(pl_hung_env, {
+        "recent": [(hung_home + r"\Proj.aprx", "x", "NETWORK")]}))
+    check(pl_hung["status"] == "Info" and "did not answer" in
+          pl_hung["observed"]
+          and not getattr(pl_hung_env, "plain_scans", [])
+          and len(pl_hung_env.share_dir_reads) == 1,
+          "and a project folder on a share is listed once, under the share "
+          "deadline, so a share that stops answering is Info  "
+          "<-- pinned defect")
+    live_home = r"\\files\gis\Proj"
+    pl_live_env = ScanSpy(tree={live_home: [("Proj.aprx", 1, 1, 0, False),
+                                            ("P.gdb", 0, 1, 0, True)],
+                                live_home + r"\P.gdb": [
+                                    ("a.gdbtable", 1, 1, 0, False)]})
+    pl_live = make_check(**probe_path_length(pl_live_env, {
+        "recent": [(live_home + r"\Proj.aprx", "x", "NETWORK")]}))
+    check(pl_live["status"] == "Pass"
+          and len(pl_live_env.share_dir_reads) == 2,
+          "a share that answers is measured, the project folder and its "
+          ".gdb each under the deadline")
 
     # ------------------------------------------------------ end to end, sick
     print("-" * 70)
@@ -24183,6 +24280,16 @@ def _self_test_body():
               "and None, which is not False, when the share does not answer  "
               "<-- pinned defect")
         del quick.isdir
+        listed = quick.share_scan(share_dir, depth=1, limit=10)
+        check(listed is not None and [e.name for e in listed[0]] == ["f.txt"],
+              "the bound scan returns the listing of a folder that answers")
+        quick.scan = lambda root, depth=3, limit=5000: time.sleep(5)
+        started = time.time()
+        check(quick.share_scan(share_dir) is None
+              and time.time() - started < 2,
+              "and None at the deadline when the share does not answer  "
+              "<-- pinned defect")
+        del quick.scan
         import zipfile
         real_zipfile = zipfile.ZipFile
 
@@ -28459,6 +28566,29 @@ def _self_test_body():
     check(on_share["status"] == "Warn" and "network share"
           in on_share["result"] and "network" in on_share["impact"],
           "a recent log on a share warns, and names the share")
+    share_tree = {r"\\fs\logs": [], r"\\fs\logs\ArcGIS\Diagnostics": [
+        ("ArcGISProLog-1~1", 100, 1, 0, False)]}
+    for label, kw, facts in (
+            ("found dead by PF-03", {}, {"unreachable": [r"\\fs\logs"]}),
+            ("that stops answering", {"stalled": [r"\\fs\logs"]}, {})):
+        quiet_env = logs_env(
+            reg={PRO_SETTINGS_USER: {"EventLogLocation": r"\\fs\logs"}},
+            tree=share_tree, **kw)
+        quiet = make_check(**probe_logs(quiet_env, facts))
+        check(quiet["status"] == "Info" and quiet["measured"] is False
+              and r"\\fs\logs\ArcGIS\Diagnostics" in quiet["observed"]
+              and (not facts or quiet_env.share_dir_reads == []),
+              "a log folder on a share %s is Info, never read without the "
+              "deadline, and Pro's own folder is not swapped for another  "
+              "<-- pinned defect" % label)
+    bounded_env = logs_env(
+        reg={PRO_SETTINGS_USER: {"EventLogLocation": r"\\fs\logs"}},
+        tree=share_tree)
+    logs_of(bounded_env)
+    check(bounded_env.share_dir_reads == [
+        r"\\fs\logs", r"\\fs\logs\ArcGIS\Diagnostics",
+        r"\\fs\logs\ArcGIS\Diagnostics"],
+          "a live log share is checked and listed under the share deadline")
     big_old = logs_of(logs_env(tree={local_logs: [
         ("ArcGISProLog-9~9", 2 * 1024 ** 3, 40, 0, False)]}))
     check(big_old["status"] == "Info" and "2.00 GB" in big_old["result"],
