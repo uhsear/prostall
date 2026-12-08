@@ -7880,8 +7880,9 @@ def defender_mode(prefs):
 
     Classes: legacy (the status was never asked for), normal, passive (also
     SxS passive and EDR block), not_running, not_installed, unrecognized (a
-    string this tool does not know) and unknown (empty, or a read that threw
-    something else). The match is on the AMRunningMode enum text, which
+    string this tool does not know), unknown (a read that worked and gave an
+    empty mode) and unread (the status read threw something else, so the
+    mode was not measured). The match is on the AMRunningMode enum text, which
     Windows does not localise. The strings "SxS Passive Mode" and "Not
     running" are UNCONFIRMED: no Microsoft page fetched lists them.
     """
@@ -7897,7 +7898,7 @@ def defender_mode(prefs):
             return "not_installed", raw
         if DEFENDER_NOT_RUNNING_CODE in fault:
             return "not_running", raw
-        return "unknown", raw
+        return "unread", raw
     low = raw.lower()
     if "passive" in low or "edr block" in low:
         return "passive", raw
@@ -8032,6 +8033,22 @@ def decide_defender(prefs, error, base_paths, pro_exe, system_env,
         return _decide_exclusions(prefs, error, base_paths, pro_exe,
                                   system_env)
     mode, raw = defender_mode(prefs)
+    if mode == "unread":
+        # A failed read says nothing about which product scans files.
+        reason = error or "Get-MpComputerStatus failed (%s)" % (
+            prefs.get("Errors") or {}).get("status")
+        return dict(
+            cid="PF-17", category="Security", status="Info", measured=False,
+            title="Antivirus exclusions (Microsoft Defender)",
+            result="Could not check: Defender's status could not be read, so "
+                   "whether it is the scanner, and its exclusions, were not "
+                   "graded.",
+            observed=["Defender status: not read: %s" % reason]
+                     + _center_lines(prefs, products),
+            expected="A readable Defender status.",
+            fix="Run Get-MpComputerStatus in Windows PowerShell to see "
+                "whether Defender is running. If the reason above names "
+                "Constrained Language Mode, ask IT to read it.")
     if mode in ("passive", "not_running", "not_installed", "unknown"):
         return _defender_inactive(prefs, mode, raw, products)
     fault = (prefs.get("Errors") or {}).get("prefs")
@@ -12737,6 +12754,9 @@ def probe_defender(env, facts):
             prefs.get("Products"),
             lambda path: (env.isfile(expand_vars(env, path))
                           or env.isdir(expand_vars(env, path))))
+        if defender_mode(prefs)[0] == "unread":
+            error = powershell_reason(env, "Get-MpComputerStatus failed (%s)"
+                                      % prefs["Errors"]["status"])
     return decide_defender(prefs, error, base, exe, defender_system_env(env),
                            products)
 
@@ -19632,6 +19652,28 @@ def _self_test_body():
     check(boom["status"] == "Info" and boom["measured"] is False,
           "a status read that failed for any other reason is not read as "
           "'not running'")
+    check(defender_mode({"Errors": {"status": "Boom"}})[0] == "unread"
+          and defender_mode({"Errors": {}, "AMRunningMode": ""})[0]
+          == "unknown"
+          and "Could not check" in boom["result"]
+          and "not the scanner" not in boom["result"]
+          and "which antivirus product" not in boom["fix"],
+          "a failed status read is unread, not a claim that Defender is not "
+          "the scanner, and gives no advice to find another product  "
+          "<-- pinned defect")
+    clm_defender = FakeEnv(ps={
+        "language_mode": ("ConstrainedLanguage", None),
+        "defender": ({"Errors": {"prefs": "CouldNotAutoloadMatchingModule",
+                                 "status": "CouldNotAutoloadMatchingModule"},
+                      "Products": [{"displayName": "Windows Defender",
+                                    "productState": 397568}]}, None)})
+    clm_17 = make_check(**probe_defender(clm_defender, {}))
+    check(clm_17["status"] == "Info" and clm_17["measured"] is False
+          and "Constrained Language Mode" in clm_17["observed"]
+          and "CouldNotAutoloadMatchingModule" in clm_17["observed"]
+          and "not the scanner" not in clm_17["result"],
+          "under Constrained Language Mode a failed status read names CLM "
+          "and never says Defender is not the scanner  <-- pinned defect")
     odd = pf17({"AMRunningMode": "Hybrid"}, [windef])
     check(odd["status"] == "Pass" and "does not recognise" in seen(odd),
           "an unrecognised mode keeps the exclusion verdict and adds an "
