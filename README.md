@@ -852,6 +852,10 @@ nobody will run twice.
 
 ## Output
 
+While it runs, prostall writes one line to stderr, such as `checking: Windows Offline Files ...`,
+before a check starts its first child program or share read, so a slow run is not silent. The
+lines never go into the report, and `--json` turns them off.
+
 The console report has three parts. Every check prints its status and one plain sentence saying
 what it found. A `PROBLEM` or `WARNING` also says why it matters, lists the evidence, and points at
 its step in the to-do list. `OK`, `INFO` and `NOT CHECKED` print just the sentence; `--verbose`

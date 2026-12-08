@@ -10284,6 +10284,17 @@ class Env(object):
             return "did not finish within %d seconds" % exc.timeout
         return "%s: %s" % (type(exc).__name__, exc)
 
+    # Set by main: called with the title of the check being run, once, before
+    # its first child process or share read, so a slow run is not silent.
+    progress = None
+    checking = None
+    _noted = None
+
+    def _note_slow(self):
+        if self.progress and self.checking and self.checking != self._noted:
+            self._noted = self.checking
+            self.progress(self.checking)
+
     def _run(self, argv, timeout=SUBPROCESS_TIMEOUT_S, env=None):
         """(returncode, stdout text, first stderr line) of one bounded child.
 
@@ -10291,6 +10302,7 @@ class Env(object):
         """
         import subprocess   # imported here so a plain non-Windows run never
                             # spawns anything
+        self._note_slow()
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=env)
         try:
@@ -10583,6 +10595,7 @@ class Env(object):
         The reason is a Stalled when the share did not answer within
         share_timeout_ms, and the read is abandoned there.
         """
+        self._note_slow()
         started = time.time()
         seen = [0]
 
@@ -10604,6 +10617,7 @@ class Env(object):
 
     def share_isdir(self, path):
         """True or False, or None when the share did not answer in time."""
+        self._note_slow()
         done, found = run_bounded(lambda: self.isdir(path),
                                   self.share_timeout_ms)
         return found if done else None
@@ -10615,6 +10629,7 @@ class Env(object):
         The reason is a Stalled when the share did not finish the read within
         share_timeout_ms. Any other error from the read is raised.
         """
+        self._note_slow()
         done, found = run_bounded(
             lambda: self._zip_json(path, max_entries, max_entry, max_total),
             self.share_timeout_ms)
@@ -13064,7 +13079,9 @@ def run_checks(env, opts):
 
         def body(target, probe=probe):
             add_check(target, **probe())
+        env.checking = title
         safe_check(checks, cid, category, title, body, dataloss=dataloss)
+    env.checking = None
     return checks, facts
 
 
@@ -26136,6 +26153,45 @@ def _self_test_body():
               "%s run: the fix offer prints exactly when a fix exists  "
               "<-- pinned defect" % label)
     check(sick_doc["fixable"], "and the sick run does have one")
+    class SlowEvents(FakeEnv):
+        """A stand-in whose event-log read stands for a child process."""
+
+        def events(self, log, query, count):
+            self._note_slow()
+            return FakeEnv.events(self, log, query, count)
+
+    def slow_machine():
+        machine = fake_healthy()
+        machine.__class__ = SlowEvents
+        return machine
+
+    code, out, err = with_env(slow_machine, [])
+    note_lines = [l for l in err.splitlines()
+                  if l.startswith("checking: ")]
+    titles = ["checking: %s ..." % t for _c, _g, t, _d, _p
+              in registrations(fake_healthy(), {}, opts_with())]
+    check("checking: Crashes and freezes in the Windows event log ..."
+          in note_lines
+          and len(note_lines) == len(set(note_lines)) >= 2
+          and all([l in titles for l in note_lines])
+          and "checking: " not in out,
+          "before a check starts a child process, one note names it on "
+          "stderr, once per check, and never in the report  "
+          "<-- pinned defect")
+    child_notes = []
+    noting = Env()
+    noting.progress = child_notes.append
+    noting.checking = "A check that starts a child"
+    noting._run([sys.executable, "-c", "pass"])
+    noting._run([sys.executable, "-c", "pass"])
+    noting.checking = None
+    noting._run([sys.executable, "-c", "pass"])
+    check(child_notes == ["A check that starts a child"],
+          "the real child-process call gives the note once per check, and "
+          "none outside a check")
+    code, out, err = with_env(slow_machine, ["--json"])
+    check("checking: " not in err + out,
+          "with --json no progress note is written")
     code, out, err = with_env(fake_healthy, ["--json"])
     check("almost every probe" not in err
           and out.strip() == json.dumps(json.loads(out), indent=1,
@@ -31158,6 +31214,12 @@ def _main(argv):
     make_output_safe(sys.stdout)
 
     env = Env()
+    if not args.json:
+        # stderr, so the notes never land in the report on stdout or a file
+        def note(title):
+            print("checking: %s ..." % title, file=sys.stderr)
+            sys.stderr.flush()
+        env.progress = note
     if not env.windows:
         # stderr, not stdout: --json must emit a document and nothing else,
         # or the caller parsing it gets a note where the report should be.
