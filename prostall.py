@@ -14166,11 +14166,23 @@ _CACHE_LOCAL = (
     # a trailing backslash would put the dated folder inside the cache
     "    $cache = $cache.TrimEnd('\\')\n"
     # A rename or move across a share, or out of OneDrive, is not offered:
-    # $cache becomes $null and each script below skips it.
-    "    if ($cache -like '\\\\*' -or $cache -match '\\\\OneDrive( -|\\\\|$)' "
-    "-or\n"
-    "        ($cache -match '^[A-Za-z]:' -and (New-Object IO.DriveInfo "
-    "($cache.Substring(0, 1))).DriveType -eq 'Network')) {\n"
+    # $cache becomes $null and each script below skips it. A mapped drive's
+    # share is read with Get-PSDrive: Constrained Language Mode blocks
+    # IO.DriveInfo, and a test that cannot run refuses the move.
+    "    $onShare = $cache -like '\\\\*' -or $cache -match "
+    "'\\\\OneDrive( -|\\\\|$)'\n"
+    "    if (-not $onShare -and $cache -match '^[A-Za-z]:') {\n"
+    "        try {\n"
+    "            $onShare = \"$((Get-PSDrive -Name $cache.Substring(0, 1) "
+    "-PSProvider FileSystem -ErrorAction SilentlyContinue).DisplayRoot)\" "
+    "-like '\\\\*'\n"
+    "        } catch {\n"
+    "            Write-Warning \"Could not tell whether $cache is on a network "
+    "drive ($($_.Exception.Message)), so this script leaves it alone.\"\n"
+    "            $cache = $null\n"
+    "        }\n"
+    "    }\n"
+    "    if ($cache -and $onShare) {\n"
     "        Write-Warning \"The cache is on the network or in OneDrive "
     "($cache), so this script leaves it alone. Set a local cache folder in "
     "Project > Options > Display.\"\n"
@@ -14186,14 +14198,19 @@ _CACHE_GUARD = (
     "        $full = $p.TrimEnd('\\')\n"
     "        if ($full -match '^[A-Za-z]:$' -or $full -match "
     "'^\\\\\\\\[^\\\\]+\\\\[^\\\\]+$') { return 'it is a drive or share root' }\n"
-    "        $shell = @([Environment]::GetFolderPath('Desktop'), "
-    "[Environment]::GetFolderPath('MyDocuments'), $env:USERPROFILE, "
+    # The shell folders come from the registry and the prefix test from -eq,
+    # which ignores case: Constrained Language Mode blocks
+    # [Environment]::GetFolderPath and [StringComparison].
+    "        $known = Get-ItemProperty -LiteralPath "
+    "'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+    "User Shell Folders' -ErrorAction SilentlyContinue\n"
+    "        $shell = @($known.Desktop, $known.Personal, $env:USERPROFILE, "
     "$env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer) |\n"
     "                 Where-Object { $_ }\n"
     "        foreach ($s in $shell) {\n"
     "            $s = $s.TrimEnd('\\')\n"
-    "            if ($s -eq $full -or $s.StartsWith($full + '\\', "
-    "[StringComparison]::OrdinalIgnoreCase)) {\n"
+    "            if ($s -eq $full -or ($s.Length -gt $full.Length -and "
+    "$s.Substring(0, $full.Length + 1) -eq ($full + '\\'))) {\n"
     "                return \"it is, or holds, $s\"\n"
     "            }\n"
     "        }\n"
@@ -14210,7 +14227,13 @@ _CACHE_GUARD = (
     "        if ($walkErr) { return \"$($walkErr.Count) folder(s) in it could "
     "not be read, so a project in them would not be seen\" }\n"
     "    }\n"
-    "    $why = if ($cache) { & $cacheUnsafe $cache }\n"
+    # A guard that fails part way refuses the move rather than allowing it.
+    "    $why = $null\n"
+    "    if ($cache) {\n"
+    "        try { $why = & $cacheUnsafe $cache }\n"
+    "        catch { $why = \"the check that keeps it off a profile or project "
+    "folder could not run ($($_.Exception.Message))\" }\n"
+    "    }\n"
     % (CACHE_SCAN_DEPTH - 1))
 
 # Each file moves on its own, so one that is locked is reported and left
@@ -16476,6 +16499,17 @@ def _self_test_body():
         check(tally() - start == cases - 1,
               "%s ran the %d case(s) its SKIP line stands for on other hosts"
               % (block, cases))
+
+    def run_child(argv, **kwargs):
+        """subprocess.run with the output decoded as Env._run decodes it.
+        Windows PowerShell writes a pipe in the OEM codepage, so text mode,
+        which reads the ANSI one, garbles a non-ASCII TEMP or profile."""
+        import subprocess
+        done = subprocess.run(argv, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, **kwargs)
+        done.stdout, done.stderr = [decode_output(raw).replace("\r\n", "\n")
+                                    for raw in (done.stdout, done.stderr)]
+        return done
 
     def raises(fn, label, kind=ValueError):
         try:
@@ -27438,7 +27472,6 @@ def _self_test_body():
     if not pin_ps:
         skip(2, "the pin script is run only where powershell.exe is found")
     else:
-        import subprocess
         pin_box = tempfile.mkdtemp(prefix="prostall-pin-")
         try:
             real_root = os.path.join(pin_box, "ArcGIS", "Projects")
@@ -27449,13 +27482,16 @@ def _self_test_body():
             gone_root = os.path.join(pin_box, "gone", "ArcGIS", "Projects")
             pin_run = cleanup_scripts(make_check(**decide_placeholders(
                 [gone_root, real_root], 9, ["x"])))[0][2]
-            ran_pin = subprocess.run(
+            ran_pin = run_child(
                 [pin_ps, "-NoProfile", "-NonInteractive", "-Command", pin_run],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120)
+                timeout=120)
             said = ran_pin.stdout + ran_pin.stderr
-            check("There is no folder at %s" % gone_root in said
-                  and "everything under %s" % gone_root not in said,
+            # Write-Warning wraps at 120 columns when redirected, even inside
+            # a path, so the text is compared with every space taken out.
+            squash = lambda text: "".join(text.split())
+            check(squash("There is no folder at %s" % gone_root) in squash(said)
+                  and squash("everything under %s" % gone_root)
+                  not in squash(said),
                   "run against a folder that is not there, the pin script "
                   "says so and claims nothing  <-- pinned defect")
             undo_line = [line.split("To undo, run: ", 1)[1]
@@ -27467,11 +27503,9 @@ def _self_test_body():
                 skip(1, "attrib +P did not set the pinned bit here (%s)"
                         % said.strip().replace("\n", " | "))
             else:
-                subprocess.run(
+                run_child(
                     [pin_ps, "-NoProfile", "-NonInteractive", "-Command",
-                     undo_line[0] if undo_line else "exit 1"],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    universal_newlines=True, timeout=120)
+                     undo_line[0] if undo_line else "exit 1"], timeout=120)
                 check(len(undo_line) == 1
                       and not pinned(real_root)
                       and not pinned(os.path.join(real_root, "Roads", "a.txt")),
@@ -27734,7 +27768,7 @@ def _self_test_body():
           "PF-06 and PF-30 measure the administrator's cache folder, not the "
           "Cache Path the user set  <-- pinned defect")
     check(admin_gp and "$cache = 'D:\\AdminCache'\n" in admin_gp[0]
-          and "Get-ItemProperty" not in admin_gp[0]
+          and "-Name 'Cache Path'" not in admin_gp[0]
           and all(["$cache = 'D:\\AdminCache'\n" in code
                    for code in admin_doc_scripts[:2] + admin_doc_scripts[-2:-1]]),
           "and the PF-30 script and the optional cache scripts are built from "
@@ -27743,7 +27777,7 @@ def _self_test_body():
           == [r"D:\AdminCache"],
           "and AP-01 renames that folder, never the registry one  "
           "<-- pinned defect")
-    check("Get-ItemProperty" in _gp_cache_script()
+    check("-Name 'Cache Path'" in _gp_cache_script()
           and "'HKCU:\\Software\\ESRI\\ArcGISPro\\Settings'"
           in _whole_cache_script(),
           "with no measured folder the scripts still read Cache Path when "
@@ -27755,12 +27789,20 @@ def _self_test_body():
                      ("all", _everything_script()),
                      ("one", cleanup_scripts(spaced_check)[0][2])]
     check(all(["$cacheUnsafe" in code and "$why" in code
-               and "GetFolderPath('MyDocuments')" in code
-               and "GetFolderPath('Desktop')" in code
+               and "Explorer\\User Shell Folders'" in code
+               and "$known.Desktop, $known.Personal" in code
                and "$env:USERPROFILE" in code and "$env:OneDrive," in code
                for name, code in cache_scripts]),
           "every script that renames the cache folder checks for a drive "
           "root, a shell folder and the profile first")
+    check(not [t for t in ("[Environment]", "[StringComparison]",
+                           "New-Object", "IO.DriveInfo")
+               if t in _CACHE_LOCAL + _CACHE_GUARD]
+          and "catch { $why = " in _CACHE_GUARD
+          and "catch {\n            Write-Warning" in _CACHE_LOCAL,
+          "and those checks use no .NET type that Constrained Language Mode "
+          "blocks, and refuse the move when they cannot run  <-- pinned "
+          "defect")
     check(all(["|".join([s[1:] for s in WORK_SUFFIXES]) in code
                and "-Depth %d " % (CACHE_SCAN_DEPTH - 1) in code
                for name, code in cache_scripts]),
@@ -27879,7 +27921,7 @@ def _self_test_body():
     # asserted on a host with no powershell.exe, and the skip is printed.
     ps_exe = shutil.which("powershell") if os.name == "nt" else None
     if not ps_exe:
-        skip(17, "the generated PowerShell is parsed and run only where "
+        skip(20, "the generated PowerShell is parsed and run only where "
                 "powershell.exe is found")
     else:
         import subprocess
@@ -27892,7 +27934,7 @@ def _self_test_body():
                 with io.open(path, "w", encoding="ascii") as handle:
                     handle.write(u"%s\n" % code)
                 names.append(path)
-            parse = subprocess.run(
+            parse = run_child(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
                  "try { $bad = 0; foreach ($f in Get-ChildItem -LiteralPath "
                  "'%s' -Filter *.ps1) { $t = $null; $e = $null; "
@@ -27901,9 +27943,7 @@ def _self_test_body():
                  "$bad++; Write-Output ('BAD ' + $f.Name + ' ' + "
                  "$e[0].Message) } }; Write-Output ('PARSED ' + %d + ' BAD ' "
                  "+ $bad) } catch { Write-Output 'UNAVAILABLE' }"
-                 % (box.replace("'", "''"), len(names))],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120)
+                 % (box.replace("'", "''"), len(names))], timeout=120)
             parsed_all = "PARSED %d BAD 0" % len(names) in parse.stdout
             if "PARSED" in parse.stdout:
                 check(parsed_all, "every generated script parses as "
@@ -27922,11 +27962,9 @@ def _self_test_body():
                 with io.open(os.path.join(cache, "rebuilt", "new.bin"),
                              "w") as handle:
                     handle.write(u"new")
-                undo = subprocess.run(
+                undo = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     moved["undo"]], stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, universal_newlines=True,
-                    timeout=120)
+                     moved["undo"]], timeout=120)
                 beside = os.listdir(os.path.join(box, name))
                 kept = [d for d in beside if ".rebuilt-" in d]
                 check(not undo.stderr.strip()
@@ -27941,11 +27979,9 @@ def _self_test_body():
                       "'%s' puts the old folder back after Pro rebuilt it, "
                       "keeps the rebuilt one beside it, and nests nothing  "
                       "<-- pinned defect" % name.replace(u"\u2019", "'"))
-                again = subprocess.run(
+                again = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     moved["undo"]], stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, universal_newlines=True,
-                    timeout=120)
+                     moved["undo"]], timeout=120)
                 check("Undo stopped" in again.stdout + again.stderr
                       and os.path.isfile(os.path.join(cache, "g0.cache")),
                       "and running the undo a second time stops with a "
@@ -27964,10 +28000,9 @@ def _self_test_body():
                        .replace("@REBUILT@", _ps_quote(gp_cache + ".gp-rebuilt-"))
                        .replace("@DEST@", _ps_quote(gp_aside))
                        .replace("@CACHE@", _ps_quote(gp_cache)))
-            gp_run = subprocess.run(
+            gp_run = run_child(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command", gp_undo],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120)
+                timeout=120)
             gp_kept = [d for d in os.listdir(os.path.join(box, "gp"))
                        if ".gp-rebuilt-" in d]
 
@@ -27985,13 +28020,12 @@ def _self_test_body():
                   "rebuilt one is kept and nothing is overwritten  "
                   "<-- pinned defect")
             # The cache guard itself, run on folders made here.
-            def guard_says(folder):
-                code = ("& {\n    $cache = %s\n" % _ps_quote(folder)
-                        + _CACHE_GUARD + "    Write-Output \"WHY=$why\"\n}")
-                done = subprocess.run(
+            def guard_says(folder, mode="", guard=_CACHE_GUARD, env=None):
+                code = ("%s& {\n    $cache = %s\n" % (mode, _ps_quote(folder))
+                        + guard + "    Write-Output \"WHY=$why\"\n}")
+                done = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
-                     code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    universal_newlines=True, timeout=120)
+                     code], timeout=120, env=env)
                 return done.stdout.strip()
             absent = os.path.join(box, "no such cache")
             check(guard_says(absent) == "WHY=",
@@ -28011,10 +28045,9 @@ def _self_test_body():
             shut = os.path.join(locked, "shut")
             os.makedirs(shut)
             who = os.environ.get("USERNAME", "")
-            denied = subprocess.run(
+            denied = run_child(
                 ["icacls", shut, "/deny", "%s:(OI)(CI)(RX)" % who],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=60)
+                timeout=60)
             try:
                 if denied.returncode == 0 and who:
                     check("could not be read" in guard_says(locked),
@@ -28026,6 +28059,31 @@ def _self_test_body():
                 subprocess.run(["icacls", shut, "/remove:d", who],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=60)
+            # Constrained Language Mode, which AppLocker and WDAC enforce,
+            # set first in a normal session, with the profile in the sandbox.
+            clm = ("$ExecutionContext.SessionState.LanguageMode = "
+                   "'ConstrainedLanguage'\n")
+            fake_profile = os.path.join(box, "profile")
+            os.makedirs(os.path.join(fake_profile, "Documents"))
+            as_profile = dict(os.environ, USERPROFILE=fake_profile)
+            check(guard_says(fake_profile, clm, env=as_profile)
+                  == "WHY=it is, or holds, %s" % fake_profile,
+                  "in Constrained Language Mode the guard still runs and "
+                  "refuses the profile folder  <-- pinned defect")
+            check(guard_says(fake_profile, clm, _CACHE_GUARD.replace(
+                "param($p)\n", "param($p)\n        throw 'planted'\n"))
+                  .endswith("could not run (planted)"),
+                  "and a guard that fails part way refuses the move")
+            whole_out = run_child(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
+                 clm + _whole_cache_script(fake_profile).replace(
+                     _PRO_CLOSED, "")], timeout=120, env=as_profile)
+            check(os.path.isdir(os.path.join(fake_profile, "Documents"))
+                  and "Not touching" in whole_out.stdout + whole_out.stderr
+                  and not [d for d in os.listdir(box)
+                           if d.startswith("profile.")],
+                  "and the whole-cache script run in that mode leaves the "
+                  "profile folder where it is  <-- pinned defect")
             # The all-at-once script, with a cache on a share, run with
             # LOCALAPPDATA and APPDATA pointed into the sandbox and the
             # Pro-running guard left out. It must not touch the real folders,
@@ -28044,10 +28102,9 @@ def _self_test_body():
                                                   _ps_quote(roaming)))
                      + _everything_script(r"\\srv\share\cache").replace(
                          _PRO_CLOSED, ""))
-            every_run = subprocess.run(
+            every_run = run_child(
                 [ps_exe, "-NoProfile", "-NonInteractive", "-Command", every],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=120, env=sandboxed)
+                timeout=120, env=sandboxed)
             every_out = every_run.stdout + every_run.stderr
             check("UNSAFE" not in every_out
                   and "leaves it alone" in every_out
@@ -28088,12 +28145,11 @@ def _self_test_body():
                 return sorted(found)
 
             def pf07_run(code):
-                done = subprocess.run(
+                done = run_child(
                     [ps_exe, "-NoProfile", "-NonInteractive", "-Command",
                      "if ($env:TEMP -ne %s) { 'UNSAFE'; exit 3 }\n%s"
                      % (_ps_quote(pf07_temp), code)],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    universal_newlines=True, timeout=120,
+                    timeout=120,
                     env=dict(os.environ, TEMP=pf07_temp, TMP=pf07_temp))
                 return done.stdout + done.stderr
 
@@ -28131,7 +28187,7 @@ def _self_test_body():
                   "exactly as they were")
         finally:
             shutil.rmtree(box, ignore_errors=True)
-        ran(ps_start, 17, "the PowerShell script block")
+        ran(ps_start, 20, "the PowerShell script block")
 
     # ------------------------------ Pro 3.8 settings: names and sources
     print("-" * 70)

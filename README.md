@@ -1115,6 +1115,9 @@ so a profile called `o'brien` still gives a line that parses.
 not asked again. Under Constrained Language Mode the UTF-8 output setting is
   skipped, so a non-ASCII adapter name can print wrongly. The reads themselves are unchanged. That
   mode was tested only by switching a normal session to it, not on a machine that enforces it.
+  The pasteable fix scripts are written for FullLanguage, and some of them stop with an error in
+  that mode. The checks that keep a cache script off a profile, Documents, OneDrive or network
+  folder use no blocked type. If such a check cannot run, the script leaves the cache alone.
   `wevtutil` output is decoded as UTF-8 with replacement characters, so a non-ASCII event field can
   be garbled.
 - A character that the console code page cannot hold prints as a `\uXXXX` escape when output is
