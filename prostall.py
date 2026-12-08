@@ -28953,6 +28953,18 @@ def _self_test_body():
             {})["status"] == "Warn",
               "and a per-user Pro install gives the release when PF-04 did "
               "not run")
+        for hive, other, key in (("user", "machine", LICENSING_KEYS[1][1]),
+                                 ("machine", "user", LICENSING_KEYS[0][1])):
+            one_hive = probe_licensing(FakeEnv(reg={
+                PRO_REG_KEY: {"RealVersion": "3.8.0"},
+                key: {"AUTHORIZATION_TYPE": "CONCURRENT_USE"}}), {})
+            text = one_hive["result"] + _join(one_hive["observed"])
+            check(one_hive["status"] == "Warn"
+                  and "%s AUTHORIZATION_TYPE" % hive in text
+                  and "%s AUTHORIZATION_TYPE" % other not in text,
+                  "Concurrent Use in the %s hive only is blamed on the %s "
+                  "hive, so the probe reads each key into its own slot  "
+                  "<-- pinned defect" % (hive, hive))
 
         # ------------------------------------------------ PF-41, clock skew
         skew_now = 1700000000.0
@@ -30850,6 +30862,12 @@ def _self_test_body():
     check(make_check(**probe_media(FakeEnv(envvars={"SystemDrive": "C:"}),
                                    {}))["measured"] is False,
           "a stand-in with no disk read answers not measured, never a verdict")
+    failed_read = probe_media(FakeEnv(envvars={"SystemDrive": "C:"},
+                                      ps={"physical_disks": (None, "boom")}),
+                              {})
+    check("The disk type was not read: boom" in _join(failed_read["observed"]),
+          "the reason the disk read failed reaches the evidence line  "
+          "<-- pinned defect")
 
     # the disk and BitLocker reads: letters travel in the environment
     st_seen = []
