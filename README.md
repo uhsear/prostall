@@ -1051,13 +1051,10 @@ so a profile called `o'brien` still gives a line that parses.
   in another letter case is not a timer.
 - An entry inside a project that cannot be decoded or parsed is not counted, so a project with one
   such entry beside readable ones can still pass.
-- One malformed project makes PF-22 `Skipped` for all projects. A `defaultFolder` that is not a
-  string, or a document nested thousands of levels deep, is enough.
-- The 32 MB project cap trusts the sizes in the zip header. A project that understates its size, or
-  an entry that is encrypted or uses an unsupported compression, can use more memory than the cap
-  or leave PF-22 `Skipped`.
-- Reading a project file that is a dehydrated OneDrive placeholder makes OneDrive download it,
-  although `--apply` was not given.
+- A damaged, encrypted or malformed project is named as unreadable in PF-22, with the reason, and
+  the other projects are still read. A `defaultFolder` that is not text is ignored.
+- The 32 MB project cap trusts the sizes in the zip header. A project that understates its size can
+  use more memory than the cap.
 - The name lookup for the two TCP probes is not bounded by `--timeout`, only the connects are.
 - It starts `powershell.exe`, `wevtutil`, `tasklist` and `powercfg` by name, and Windows also
   searches the current directory for a program name, so run it from a folder you control.

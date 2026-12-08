@@ -8455,7 +8455,9 @@ def scan_aprx(path, texts, onedrive, network_drives=()):
     texts: (entry name, JSON text) from inside the .aprx. defaultFolder and
     defaultGeoDatabase are resolved against the project folder before they
     are classified: Pro stores "." for a home folder that is the project
-    folder itself, and "." on its own is never a share.
+    folder itself, and "." on its own is never a share. A value that is not
+    text is ignored. JSON nested too deep raises RecursionError, which
+    probe_aprx records against this one project.
     """
     folder = ntpath.dirname(path)
     out = {"path": path, "home": None, "gdb": None, "refresh": [],
@@ -8486,7 +8488,7 @@ def scan_aprx(path, texts, onedrive, network_drives=()):
             for key, slot in (("defaultFolder", "home"),
                               ("defaultGeoDatabase", "gdb")):
                 raw = doc.get(key)
-                if raw and out[slot] is None:
+                if raw and isinstance(raw, str) and out[slot] is None:
                     full = ntpath.normpath(ntpath.join(folder, raw))
                     out[slot] = (raw, full,
                                  path_class(full, onedrive, network_drives))
@@ -12833,7 +12835,13 @@ def probe_aprx(env, facts):
         if error:
             projects.append({"path": path, "error": error})
             continue
-        found = scan_aprx(path, texts, onedrive, network)
+        try:
+            found = scan_aprx(path, texts, onedrive, network)
+        except (TypeError, ValueError, RecursionError) as exc:
+            # One malformed project is reported; the others are still read.
+            projects.append({"path": path, "error": "%s: %s"
+                             % (type(exc).__name__, exc)})
+            continue
         found["truncated"] = truncated
         projects.append(found)
     return decide_aprx(state, projects, max(len(recent) - APRX_MAX_PROJECTS, 0))
@@ -24312,6 +24320,31 @@ def _self_test_body():
           and skip_record["status"] == "Info",
           "PF-22 does not open a project on a share PF-03 found dead, still "
           "reads the others, and says what it skipped  <-- pinned defect")
+    odd_home = r"C:\P\odd.aprx"
+    deep_doc = r"C:\P\deep.aprx"
+    good_doc = r"C:\P\good.aprx"
+    odd_env = FakeEnv(zips={
+        odd_home: ([("GISProject.json", '{"defaultFolder": 5, '
+                     '"defaultGeoDatabase": ["x"]}')], False),
+        deep_doc: ([("Map/map.json", "[" * 100000 + "]" * 100000)], False),
+        good_doc: (aprx_texts(".", "good.gdb", 30), False)})
+    odd_record = attempt(probe_aprx, odd_env, {
+        "pro_running": False,
+        "recent": [(p, "t", "LOCAL") for p in (odd_home, deep_doc,
+                                               good_doc)]})
+    odd_record = (make_check(**odd_record) if isinstance(odd_record, dict)
+                  else {"status": repr(odd_record), "observed": ""})
+    odd_scan = attempt(scan_aprx, odd_home,
+                       [("x.json", '{"defaultFolder": 5}')], [])
+    check(isinstance(odd_scan, dict) and odd_scan["home"] is None,
+          "a defaultFolder that is not text is ignored, not a TypeError  "
+          "<-- pinned defect")
+    check(odd_record["status"] == "Warn"
+          and "Hydrants" in odd_record["observed"]
+          and deep_doc in odd_record["observed"]
+          and "RecursionError" in odd_record["observed"],
+          "JSON nested too deep is reported against its own project, and the "
+          "other projects are still read and decided  <-- pinned defect")
     open_env = fake_healthy()
     probe_aprx(open_env, {"pro_running": False, "recent": [twins[0]]})
     check(open_env.zip_reads == [twins[0][0]],
