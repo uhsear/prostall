@@ -29836,8 +29836,10 @@ def _self_test_body():
                 fake_profile = os.path.join(box, "profile")
                 os.makedirs(os.path.join(fake_profile, "Documents"))
                 as_profile = dict(os.environ, USERPROFILE=fake_profile)
-                check(guard_says(fake_profile, clm, env=as_profile)
-                      == "WHY=it is, or holds, %s" % fake_profile,
+                # The answer names the first folder that matches. That is the
+                # Desktop inside the profile unless OneDrive has moved it.
+                check(guard_says(fake_profile, clm, env=as_profile).startswith(
+                          "WHY=it is, or holds, %s" % fake_profile),
                       "in Constrained Language Mode the guard still runs and "
                       "refuses the profile folder  <-- pinned defect")
                 check(guard_says(fake_profile, clm, _CACHE_GUARD.replace(
