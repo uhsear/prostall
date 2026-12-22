@@ -1668,7 +1668,6 @@ def decide_backup(config_path, settings, home_class, pro_version=None,
     interval, interval_from, interval_locked = effective_setting(
         "Projects", "CreateProjectBackupsIntervalMinutes", "5", settings,
         admin_view, unreadable)
-    limit = cfg(settings, "SaveProProjectLimit")
 
     def said(source, locked):
         if locked:
@@ -30063,7 +30062,7 @@ def _self_test_body():
                 said = [guard_run(shared["Local"], LOCALAPPDATA=shared["Local"]),
                         guard_run(shared["Roaming"], APPDATA=shared["Roaming"]),
                         guard_run(shared["ProgData"],
-                                  ProgramData=shared["ProgData"])]
+                                  PROGRAMDATA=shared["ProgData"])]
                 check([s.startswith("WHY=it is, or holds, ") for s in said]
                       == [True, True, True]
                       and guard_run(os.path.join(shared["Local"], "ESRI", "Cache"),
