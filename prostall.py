@@ -24845,14 +24845,23 @@ def _self_test_body():
                   "<-- pinned defect")
         finally:
             globals()["self_test"] = real_self_test
+        live_env = Env
+        asked_admin = []
+
         def run_main(argv):
             """main with stdout and stderr captured: (code, stdout, stderr).
+
+            The admin helper is replaced, so a run that loses --no-elevate
+            fails the check below and never raises a UAC prompt.
 
             Stdout is captured too, because a run that fails to write its report
             has already printed it, and that report names this machine's user and
             project paths. A self-test must not print those.
             """
             real_out, real_err = sys.stdout, sys.stderr
+            real_elevated = live_env.read_defender_elevated
+            live_env.read_defender_elevated = lambda self: (
+                asked_admin.append(argv), (None, "not asked by the self-test"))[1]
             sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
             try:
                 try:
@@ -24862,6 +24871,7 @@ def _self_test_body():
                 return code, sys.stdout.getvalue(), sys.stderr.getvalue()
             finally:
                 sys.stdout, sys.stderr = real_out, real_err
+                live_env.read_defender_elevated = real_elevated
 
         def quiet_main(argv):
             code, _out, err = run_main(argv)
@@ -24977,7 +24987,11 @@ def _self_test_body():
             handle = io.open(wall, "w", encoding="utf-8")
             handle.write("not a directory")
             handle.close()
-            code, message = quiet_main(["--report", os.path.join(wall, "out")])
+            code, message = quiet_main(["--report", os.path.join(wall, "out"),
+                                        "--no-elevate"])
+            check(asked_admin == [],
+                  "the unwritable --report run asks for no admin prompt  "
+                  "<-- pinned defect")
             check(code == 64 and "could not write the report" in message,
                   "a report directory that cannot be created is a usage error "
                   "naming the reason, not a traceback over a finished diagnostic")
